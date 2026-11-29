@@ -8,11 +8,15 @@
 # The Vita's USB link is served by deci4p_host.py (host0: is HOST0, input through its control
 # socket); the CP's mini-USB console is logged with host timestamps. Each launch gets
 # OUT/launch-N/ with its slice of console.log (timestamped), deci4p.log and actions.log.
+# An ordered shutdown that invokes the existing force-off fallback records
+# a host notification in OUT/power-events.jsonl.
 #
 #   HOST0=DIR        the directory served as host0: (required)
 #   OUT=DIR          where the logs go (default devkit-run-DATE-TIME)
 #   INSTALL=1        first run host0:/promoter.bin (devkit/vpk_promoter/stage.py staged HOST0)
 #   STOP=REGEX       console lines that end a launch and force the DevKit off (an assert ...)
+#   LAST_EVENT_TIMEOUT=SECONDS   end a launch after this long without console or loader activity
+#   NO_PROGRESS=1    suppress boot and launch progress lines
 #   GRAB="T..."      an HDMI frame T seconds after each launch: grab-T.png (CAPDEV: the V4L2
 #                    device, default the MacroSilicon USB capture card)
 #   AUDIO="T SECS"   SECS seconds of HDMI audio from T seconds: audio-T.wav (AUDDEV: the ALSA
@@ -34,6 +38,11 @@ set -u
 TOOLS=$(cd "$(dirname "$0")/.." && pwd)
 SECS=$1; shift
 : "${HOST0:?HOST0=DIR is required}"
+if [ -n "${LAST_EVENT_TIMEOUT:-}" ] &&
+   { [[ ! "$LAST_EVENT_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || ! [ "$LAST_EVENT_TIMEOUT" -gt 0 ]; }; then
+    echo "LAST_EVENT_TIMEOUT must be a positive integer" >&2
+    exit 2
+fi
 OUT=${OUT:-devkit-run-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -47,6 +56,7 @@ CON= STAMP= DECI=
 jobs_=()
 echo $$ > "$OUT/session.pid"
 step() { echo "== $(date +%T) $*"; }
+progress() { [ "${NO_PROGRESS:-0}" = 1 ] || step "$@"; }
 console() { timeout --foreground "$1" python3 -u "$TOOLS/devkit/devkit_console.py" "${@:2}" 2>&1 | grep -v '^\[CP\]' | tail -1; }
 count() { local c; c=$(grep -ac "$1" "$DECI_LOG" 2>/dev/null); echo "${c:-0}"; }
 input() { echo "$1" | timeout 5 python3 "$TOOLS/devkit/psp2_input.py" "$SOCK" 2>&1; }
@@ -67,7 +77,7 @@ usb_wait() { # usb_wait present|gone TENTHS
 retail_reset() {
     # retail-cp takes power words as TTYP7 input and asks Syscon for a cold reset: the Vita
     # drops off USB and comes back. Nothing else may hold its port meanwhile.
-    step "retail: Syscon cold reset"
+    progress "retail: Syscon cold reset"
     # All of its output: the console reads DfMgr's replay to the end after "power: on".
     timeout --foreground 240 python3 -u "$TOOLS/devkit/devkit_console.py" --retail --log "$OUT/reset.log" \
         --power reset --wait off --wait on --timeout 200 > "$OUT/reset.out" 2>&1
@@ -89,8 +99,16 @@ off() {
     fi
     console 20 --log "$OUT/cp-off.log" --power off --wait off --timeout 15
     [ -n "$link" ] && { kill $link 2>/dev/null; wait $link 2>/dev/null; }
-    console 15 --state --timeout 5 | grep -q 'state off' ||
+    if ! console 15 --state --timeout 5 | grep -q 'state off'; then
+        python3 -c '
+import json
+import time
+print(json.dumps(dict(kind="target_forced_power_off", source="session", operation="off",
+                      fallback="force-off", reason="graceful_off_not_confirmed",
+                      utc_us=time.time_ns() // 1000, time_monotonic_ns=time.monotonic_ns())))
+' >> "$OUT/power-events.jsonl" || :
         console 30 --power force-off --wait off --timeout 10
+    fi
 }
 force_off() {
     # A process stopped in an assert can hold the shutdown: kill it first.
@@ -119,11 +137,11 @@ trap abort INT TERM
 boot() {
     rm -f "$SOCK"
     if [ -n "${RETAIL:-}" ]; then
-        step "retail: waiting for the Vita's USB (054c:04cd)"
+        progress "retail: waiting for the Vita's USB (054c:04cd)"
         usb_wait present 1200 || { step "the Vita's USB (054c:04cd) did not appear"; return 1; }
         [ -n "${NORESET:-}" ] || retail_reset || return 1
     else
-        step power up
+        progress power up
         # A cycle is refused (0x2007) when the Vita is off already: then power it on.
         console 20 --power cycle --timeout 5 | grep -q accepted || { sleep 3; console 20 --power on --timeout 5; }
         for i in $(seq 1 50); do lsusb -d 054c:04cd > /dev/null || break; sleep 0.2; done
@@ -145,17 +163,17 @@ boot() {
     if [ -z "${RETAIL:-}" ] && [ -z "${INSTALL:-}" ]; then
         # A launch while the boot still starts its modules (~8 s after power-up) can stall it:
         # the first launch comes 25 s after the link, as the promoter's does.
-        step "waiting for the boot"
+        progress "waiting for the boot"
         while [ $(( $(date +%s) - linked )) -lt 25 ]; do sleep 1; done
     fi
     if [ -n "${RETAIL:-}" ]; then
         # retail-cp loads the Target Manager services once the shell is up (about 15 s after a
         # reset): launch after LOADP (0x24000) is announced.
-        step "retail: waiting for LOADP"
+        progress "retail: waiting for LOADP"
         for i in $(seq 1 1200); do grep -aq 'protocol 0x24000' "$OUT/deci4p.log" 2>/dev/null && break; sleep 0.1; done
     fi
     if [ -n "${INSTALL:-}" ]; then
-        step install
+        progress install
         for i in $(seq 1 1500); do
             grep -aq 'vpk-promoter\] finished' "$CONSOLE_SRC" && break
             kill -0 $DECI 2>/dev/null || break
@@ -177,9 +195,65 @@ exited() {
         BEGIN { own[pid] = 1 }
         $4 == "created" { if (pid == "" || ($6 in own)) { own[$7] = 1; last = "created" } }
         $4 == "exited" || $4 == "killed" { if (pid == "" || ($6 in own)) last = $4 }
-        END { exit last == "exited" ? 0 : 1 }'
+        END { exit last == "exited" || last == "killed" ? 0 : 1 }'
+}
+kill_launch() {
+    local before_kill kills result i j fallback=
+    before_kill=$(size deci4p.log)
+    kills=$(count 'LOADP process killed')
+    if [ -z "${KILL:-}" ] && [[ "$current" =~ ^[A-Z0-9]{9}$ && "${pid:-}" =~ ^0x[0-9a-f]{1,8}$ ]] &&
+       [[ "$reply" == *'LOADP reply 0x01 to 0x00 result 0x0 '* ]] &&
+       (( pid > 0x10005 && pid < 0xffffffff )); then
+        fallback=$pid
+    fi
+    input "kill $current" > /dev/null
+    for i in $(seq 1 100); do
+        [ "$(count 'LOADP process killed')" -gt "$kills" ] && return 0
+        if [ -n "$fallback" ]; then
+            result=$(tail -c +$(( before_kill + 1 )) "$DECI_LOG" | awk -v title="$current" '
+                $2 == "LOADP" && $3 == "request" { match_kill = ($4 == "0x08" && $5 == "kill" && $6 == title) }
+                match_kill && $2 == "LOADP" && $3 == "reply" && $4 == "0x09" && $6 == "0x08" { print $8; exit }')
+            if [ "$result" = 0x30012 ]; then
+                # Only reuse the native PID while its original process is still live.
+                # Once it starts load-exec, title-based cleanup keeps its existing behavior.
+                if tail -c +$(( d0 + 1 )) "$DECI_LOG" | awk -v pid="$fallback" '
+                    $2 == "LOADP" && $3 == "process" {
+                        if (($4 == "killed" || $4 == "exited") && $6 == pid) gone = 1
+                        if ($4 == "event" && $5 == "0x84" && $7 == pid) gone = 1
+                    }
+                    END { exit gone ? 1 : 0 }'; then
+                    step "title kill refused, retrying launch PID $fallback"
+                    input "kill $fallback" > /dev/null
+                    for j in $(seq 1 100); do
+                        tail -c +$(( before_kill + 1 )) "$DECI_LOG" |
+                            grep -aqE "LOADP process (killed 0x82|exited 0x81): $fallback " && return 0
+                        sleep 0.1
+                    done
+                    return 1
+                fi
+            fi
+            [ -z "$result" ] || fallback=
+        fi
+        sleep 0.1
+    done
+    return 1
 }
 due() { [ $(( $(date +%s) - start )) -ge "$1" ]; }
+idle_due() {
+    [ -n "${LAST_EVENT_TIMEOUT:-}" ] || return 1
+    local now console_size deci_size
+    now=$(date +%s%N)
+    console_size=$(size "${CONSOLE_SRC##*/}")
+    deci_size=$(size deci4p.log)
+    if [ "$console_size" -ne "$last_console" ] ||
+       { [ "$deci_size" -gt "$last_deci" ] &&
+         tail -c +$(( last_deci + 1 )) "$DECI_LOG" | head -c $(( deci_size - last_deci )) |
+            grep -aqE 'LOADP (process|module) '; }; then
+        last_event=$now
+    fi
+    last_console=$console_size last_deci=$deci_size
+    [ $(( (now - last_event) / 1000000000 )) -ge "$LAST_EVENT_TIMEOUT" ]
+}
 
 boot || exit 1
 n=0
@@ -193,7 +267,7 @@ for launch in "$@"; do
     current=${KILL:-}
     [ -z "$current" ] && current=$(sed -n 's/.*-titleid \([A-Z0-9]\{9\}\).*/\1/p' <<< "$launch")
     [ -z "$current" ] && [[ "$launch" =~ ^[A-Z0-9]{9}$ ]] && current=$launch
-    step "launch $n: $launch"
+    progress "launch $n: $launch"
     replies=$(count 'LOADP reply')
     input "launch $launch" > /dev/null
     # A title launch replies once SceAppMgr has started it: ~3 s on a booted Vita, longer while
@@ -205,6 +279,10 @@ for launch in "$@"; do
     stopped=
     case "$reply" in *"result 0x0 "*) ;; *) step "launch refused"; stopped=1 ;; esac
     start=$(date +%s)
+    idle_expired=
+    if [ -n "${LAST_EVENT_TIMEOUT:-}" ]; then
+        last_console=$(size "${CONSOLE_SRC##*/}") last_deci=$(size deci4p.log) last_event=$(date +%s%N)
+    fi
     declare -A done_at=()
     jobs_=()
     while [ -z "$stopped" ] && ! due "$SECS"; do
@@ -247,16 +325,20 @@ for launch in "$@"; do
         elif exited; then
             step "the process exited after $(( $(date +%s) - start )) s"
             break
+        elif idle_due; then
+            idle_expired=1
+            break
         fi
         sleep 1
     done
     if [ -z "$stopped" ] && ! exited; then
-        step "end after $SECS s"
+        if [ -n "$idle_expired" ]; then
+            step "end after $LAST_EVENT_TIMEOUT s without console or loader activity"
+        else
+            step "end after $SECS s"
+        fi
         if [ -n "$current" ]; then
-            kills=$(count 'LOADP process killed')
-            input "kill $current" > /dev/null
-            for i in $(seq 1 100); do [ "$(count 'LOADP process killed')" -gt "$kills" ] && break; sleep 0.1; done
-            [ "$(count 'LOADP process killed')" -gt "$kills" ] || { step "kill not confirmed"; stopped=1; }
+            kill_launch || { step "kill not confirmed"; stopped=1; }
             sleep 2
         fi
     fi

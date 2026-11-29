@@ -1,6 +1,6 @@
 // psp2prof: a whole-system CPU profiler for a DevKit with taiHEN (tested on firmware 3.65).
 //
-// A kernel thread on core 3 reads every core's program counter from the outside, through each
+// A kernel thread on core 3 (samplercore=N moves it) reads every core's program counter from the outside, through each
 // Cortex-A9's CoreSight debug block (DBGPCSR), so a core with its interrupts masked is sampled
 // too. Each sample carries the thread and process the core runs (SceKernelThreadMgr's per-CPU
 // blocks) and, while that thread is in a syscall, the syscall number and the user PC and LR
@@ -88,6 +88,9 @@ extern int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset
 
 #define KERNEL_PID 0x10005
 #define CPU_AFFINITY(n) (0x10000 << (n))
+// The core the sampler thread runs on (request samplercore=N, default 3): its own samples are the
+// sampler, so the capture's core mask normally leaves it out, and it is never snapshotted.
+static uint32_t sampler_core = 3;
 #define DIR "host0:/psp2prof/"
 
 // The four debug blocks, 0x2000 apart from 0xE3310000 (the PMU in the page after each).
@@ -839,8 +842,8 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
     stack_mask = stack ? open_stacks(stack_cores) : 0;
     sampling = 1;
     sampler_thid = ksceKernelCreateThread("psp2prof_sampler", sampler, 0x10000100, 0x1000, 0,
-                                          CPU_AFFINITY(3), NULL);
-    last_sampler = sampler_thid; // named after it is gone (its own samples on core 3)
+                                          CPU_AFFINITY(sampler_core), NULL);
+    last_sampler = sampler_thid; // named after it is gone (its own samples on its core)
     if (sampler_thid < 0 || ksceKernelStartThread(sampler_thid, 0, NULL) < 0) {
         ksceKernelPrintf("[psp2prof] the sampler thread failed: 0x%08X\n", sampler_thid);
         sampler_thid = -1;
@@ -1313,14 +1316,14 @@ static uint32_t number(const char *text) {
     }
 }
 
-// "seconds=S hz=H cores=MASK name=NAME" (defaults 4, 1000, 0x7, capture), for stacks
+// "seconds=S hz=H cores=MASK samplercore=N name=NAME" (defaults 4, 1000, 0x7, 3, capture), for stacks
 // "stack=BYTES stackhz=H stackcores=MASK" (defaults 0: none, 100, the cores), for waits
 // "waits=PID waitshz=H" (defaults 0: none, 200), and for PMU counts "pmu=E0,E1,..." (up to six
 // event numbers, 0x for hex) "pmucores=MASK" (the cores by default); a name keeps
 // [A-Za-z0-9._-] only.
 static void request(char *text) {
     uint32_t seconds = 4, hz = 1000, cores = 0x7, stack = 0, stack_hz = 100, stack_cores = 0;
-    uint32_t waits = 0, waits_hz = 200, pmu_cores = 0;
+    uint32_t waits = 0, waits_hz = 200, pmu_cores = 0, core = 3;
     char name[48] = "capture";
     pmu_nevents = 0;
     for (char *p = text; *p;) {
@@ -1337,6 +1340,8 @@ static void request(char *text) {
             stack = number(p + 6);
         } else if (!strncmp(p, "stackhz=", 8)) {
             stack_hz = number(p + 8);
+        } else if (!strncmp(p, "samplercore=", 12)) {
+            core = number(p + 12);
         } else if (!strncmp(p, "stackcores=", 11)) {
             stack_cores = number(p + 11);
         } else if (!strncmp(p, "waits=", 6)) {
@@ -1374,17 +1379,19 @@ static void request(char *text) {
     stack_cores = stack_cores ? stack_cores : cores;
     pmu_cores = pmu_cores ? pmu_cores : cores;
     if (!seconds || seconds > 600 || hz < 10 || hz > 10000 || !cores || cores > 0xF || !name[0] ||
+        core > 3 || (sampler_thid >= 0 && core != sampler_core) ||
         (stack && (stack < 64 || stack > STACK_MAX || stack % 256 || !stack_hz || stack_hz > hz ||
-                   stack_cores & ~cores & 0xFu || stack_cores & 8u)) ||
+                   stack_cores & ~cores & 0xFu || stack_cores & (1u << core))) ||
         (waits && (!waits_hz || waits_hz > hz)) || (pmu_nevents && pmu_cores & ~cores & 0xFu)) {
         ksceKernelPrintf("[psp2prof] refused: seconds 1..600, hz 10..10000, cores 0x1..0xF; stack "
-                         "256..%u in 256s, stackhz 1..hz, stackcores within cores, not core 3; "
-                         "waitshz 1..hz; pmucores within cores\n",
+                         "256..%u in 256s, stackhz 1..hz, stackcores within cores, not the "
+                         "sampler's core; samplercore 0..3; waitshz 1..hz; pmucores within cores\n",
                          STACK_MAX);
         return;
     }
-    ksceKernelPrintf("[psp2prof] capturing %s: %u s at %u Hz, cores 0x%X\n", name, seconds, hz,
-                     cores);
+    sampler_core = core;
+    ksceKernelPrintf("[psp2prof] capturing %s: %u s at %u Hz, cores 0x%X, sampler on core %u\n", name,
+                     seconds, hz, cores, core);
     if (stack) {
         ksceKernelPrintf("[psp2prof] with stacks: %u bytes at %u Hz, cores 0x%X\n", stack, stack_hz,
                          stack_cores);

@@ -48,12 +48,15 @@ def main():
     parser.add_argument('--hz', type=int, default=1000, help='samples a second per core (10..10000)')
     parser.add_argument('--cores', type=lambda v: int(v, 0), default=0x7,
                         help='core mask (default 0x7; core 3 runs the sampler, so its samples are the sampler)')
+    parser.add_argument('--sampler-core', type=int, default=3,
+                        help='core the sampler thread runs on (default 3); leave it out of --cores, e.g. '
+                             '--sampler-core 0 --cores 0xE to see core 3')
     parser.add_argument('--name', default='capture', help='[A-Za-z0-9._-] only')
     parser.add_argument('--stack', type=int, default=0,
                         help='stack bytes a snapshot, 256..16384 in 256s (default 0: no stacks)')
     parser.add_argument('--stack-hz', type=int, default=100, help='snapshots a second per core')
     parser.add_argument('--stack-cores', type=lambda v: int(v, 0), default=0,
-                        help='cores to snapshot (default: --cores; never core 3)')
+                        help="cores to snapshot (default: --cores; never the sampler's core)")
     parser.add_argument('--waits', type=lambda v: int(v, 0), default=0,
                         help="a process ID: its threads' states, running or blocked, read "
                              '--waits-hz times a second (profile/waits.py reports them)')
@@ -80,7 +83,8 @@ def main():
             f'{n:#04x} {name}' for n, name in sorted(PMU_EVENT_NAMES.items())))
     pmu = (f' pmu={",".join(f"{e:#x}" for e in events)} pmucores={args.pmu_cores or args.cores:#x}'
            if events else '')
-    pending.write_text(f'seconds={args.seconds} hz={args.hz} cores={args.cores:#x}{stack}{waits}'
+    core = f' samplercore={args.sampler_core}' if args.sampler_core != 3 else ''
+    pending.write_text(f'seconds={args.seconds} hz={args.hz} cores={args.cores:#x}{core}{stack}{waits}'
                        f'{pmu} name={args.name}\n')
     pending.rename(request)
     end = time.monotonic() + args.seconds + args.timeout

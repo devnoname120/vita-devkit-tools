@@ -1,0 +1,15 @@
+diff --git a/decoder/source/ptm/trc_pkt_decode_ptm.cpp b/decoder/source/ptm/trc_pkt_decode_ptm.cpp
+--- a/decoder/source/ptm/trc_pkt_decode_ptm.cpp
++++ b/decoder/source/ptm/trc_pkt_decode_ptm.cpp
+@@ -655,7 +655,10 @@ ocsd_err_t TrcPktDecodePtm::traceInstrToWP(bool &bWPFound, const waypoint_trace_t
+                 if(traceWPOp == TRACE_TO_ADDR_EXCL)
+                     bWPFound = (m_output_elem.en_addr == nextAddrMatch);
+                 else
+-                    bWPFound = (curr_op_address == nextAddrMatch);
++                    // PFT allows the waypoint to point into the final instruction.
++                    // A 32-bit Thumb instruction can use either halfword address.
++                    bWPFound = (curr_op_address <= nextAddrMatch &&
++                                nextAddrMatch < m_output_elem.en_addr);
+             }
+             else
+                 bWPFound = (m_instr_info.type != OCSD_INSTR_OTHER);

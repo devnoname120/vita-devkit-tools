@@ -1,0 +1,20 @@
+# DevKit exports used to submit recorded VDM and configure Razor HUD for replay.
+version: 2
+firmware: 3.60
+modules:
+  SceGxm:
+    nid: 0x0D0AA0CB
+    libraries:
+      SceGxmInternalForReplay:
+        kernel: false
+        nid: 0xA64BEF47
+        functions:
+          sceGxmRazorReplayReserveVdm: 0xEFA222AF
+  SceRazorHud:
+    nid: 0x0000009B
+    libraries:
+      SceRazorHudInternalForReplay:
+        kernel: false
+        nid: 0x058BA5A4
+        functions:
+          sceRazorHudDisable: 0x7C4895CA

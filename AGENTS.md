@@ -322,7 +322,7 @@ RUN="60=python3 \$TOOLS/profile/vita_prof.py --socket \$SOCK --deci-log \$DECI_L
 ### 6. Profile the GPU (Razor)
 
 The app records Razor data itself. Add `razor/recorder/razor.cpp`, link
-`SceRazorCapture_stub_weak`, `ScePamgr_stub`, `ScePower_stub`, `SceGxm_stub` and
+`SceRazorCapture_stub_weak`, `ScePamgr_stub`, `ScePower_stub`, `SceGxm_stub`, `SceSysmodule_stub` and
 `SceGpuEs4User_stub` (VitaSDK has none: build it from `razor/recorder/SceGpuEs4User.yml` with
 `vita-libs-gen` and `make`), and call the hooks (`razor/recorder/razor.h` lists the options):
 
@@ -339,6 +339,10 @@ SGX's performance counters on, as the HUD does.
 
 - `group=`: 0 parameter buffer, 1 USSE and texture activity, 2 primitive, vertex and pixel
   counts, 3 TA and ISP memory traffic.
+- `trace-group=0..53` selects a full GPU trace group instead of `group=`;
+  `sample-us=` sets the sampling period (default 3 for trace groups, 40 for live groups).
+  `python3 razor/rzlv.py --list-groups` lists names. Full trace groups fill the buffer much
+  faster; [GPU instrumentation](razor/README.md) documents rates and completeness.
 - `start=` and `frames=` count `razor::frame()` calls: start past the loading.
 - `capture=host0:/frame.sgx,capture-frame=N` saves one frame's snapshot (draws, programs,
   memory; call `register_buffer()` for every `sceGxmMapMemory` buffer). It pauses the GPU:
@@ -438,7 +442,9 @@ python3 razor/sgx_capture.py $HOST0/frame.sgx --json runs/gpu/frame.json --extra
 - **Check it's complete.** `collection_state` must be `stopped` and `trace_complete` true.
   Otherwise the app never called `razor::stop()`, the start failed, or entries overflowed.
 - **The timeline.** `gpu.json` opens in https://ui.perfetto.dev and shows each GPU core's
-  TA and 3D jobs on the kernel clock.
+  TA and 3D jobs, counter metrics, native bookmarks and correlated draw/tile intervals on
+  the kernel clock. `--counter-csv FILE` exports signals and metrics; `--event-csv FILE`
+  exports native draw/tile correlation. Missing native identities remain unknown.
 - **Reading it.** A GPU busy for nearly the whole frame means GPU-bound; long gaps mean
   the CPU isn't feeding it.
 

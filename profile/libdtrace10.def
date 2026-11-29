@@ -1,0 +1,26 @@
+LIBRARY libdtrace10.dll
+EXPORTS
+    dtrace_open
+    dtrace_close
+    dtrace_errno
+    dtrace_errmsg
+    dtrace_version
+    dtrace_setopt
+    dtrace_getopt
+    dtrace_program_strcompile
+    dtrace_program_fcompile
+    dtrace_program_info
+    dtrace_stmt_iter
+    dtrace_probe_info
+    dtrace_stability_name
+    dtrace_class_name
+    ctf_type_name
+    dtrace_program_header
+    dtrace_check_environment
+    dtrace_provider_modules
+    dtrace_program_link
+    dtrace_dof_create
+    dtrace_getopt_dof
+    dtrace_geterr_dof
+    dtrace_handle_err
+    dtrace_dof_destroy

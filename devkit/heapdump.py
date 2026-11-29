@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Report an identified SceLibc mspace through a bounded DBGP snapshot."""
+import argparse
+import json
+import math
+from pathlib import Path
+import signal
+import sys
+import time
+from types import SimpleNamespace
+
+from core_heap import (ADDRESS_LIMIT, STATE_SIZE, exported_mspaces, heap_report,
+                       mspace_address, segment_descriptions, state_top)
+from core_heap_text import SDK_HEAP_MODES, heap_sdk_text
+from core_libraries import decode_libraries
+from dbgp import DBGP, MODULE, DebugPort
+from deci4p_client import Pipe
+from process_snapshot import snapshot
+
+
+READ_SIZE = 0x10000
+
+
+class LiveReads:
+    """Limit the stopped process interval and bytes read across all selected heaps."""
+
+    def __init__(self, port, max_bytes, seconds, interrupted):
+        self.port = port
+        self.remaining = max_bytes
+        self.deadline = time.monotonic() + seconds
+        self.interrupted = interrupted
+        self.blocks = []
+
+    def call(self, operation, *args):
+        if self.interrupted():
+            raise KeyboardInterrupt
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('The heap snapshot reached its time limit')
+        timeout = self.port.pipe.timeout
+        self.port.pipe.timeout = min(timeout, left)
+        try:
+            return operation(*args)
+        finally:
+            self.port.pipe.timeout = timeout
+
+    def read(self, address, size):
+        end = address + size
+        if not 0 < address < end <= ADDRESS_LIMIT or not any(
+                row['base'] <= address and end <= row['base'] + row['size'] for row in self.blocks):
+            raise ValueError('The heap range is outside the selected process memory blocks')
+        if size > self.remaining:
+            raise ValueError('The heap snapshot reached its byte limit')
+        self.remaining -= size
+        return b''.join(self.call(self.port.read, address + offset, min(READ_SIZE, size - offset))
+                        for offset in range(0, size, READ_SIZE))
+
+    def capture(self, address):
+        segments = []
+
+        def remember(start, size):
+            data = self.read(start, size)
+            segments.append(SimpleNamespace(address=start, data=data))
+            return data
+
+        raw = remember(address, STATE_SIZE)
+        if state_top(raw, address):
+            for base, size, _ in segment_descriptions(raw, address, remember):
+                remember(base, size)
+        return SimpleNamespace(segments=segments)
+
+
+def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interrupted, bins=False, sdk_text=None):
+    process = next((row for row in snapshot(pipe) if row['pid'] == pid), None)
+    if interrupted():
+        raise KeyboardInterrupt
+    if process is None:
+        raise ValueError(f'PID {pid:#x} is absent from the process snapshot')
+    if not process['attributes'] & 0x10000:
+        raise ValueError(f'PID {pid:#x} is not marked as debuggable')
+    port = DebugPort(pipe, pid)
+    port.attach()
+    resume = False
+    samples = []
+    try:
+        reads = LiveReads(port, max_bytes, seconds, interrupted)
+        resume = reads.call(port.suspend)
+        selected = dict.fromkeys(addresses, 'supplied address')
+        if not addresses or listing:
+            libraries = decode_libraries(reads.call(port.request, MODULE, 0x10), expected_pid=pid)
+            defaults = exported_mspaces(libraries)
+            if not listing and len(defaults) != 1:
+                raise ValueError('Expected one exported SceLibc malloc state. Supply --mspace.')
+            for address in defaults:
+                selected.setdefault(address, 'SceLibc export')
+        if not listing:
+            reads.blocks = reads.call(port.memory_blocks)
+            samples = [(address, reads.capture(address)) for address in selected]
+    finally:
+        try:
+            port.detach(resume)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f'Could not confirm debugger detach for PID {pid:#x}: {error}') from error
+    if interrupted():
+        raise KeyboardInterrupt
+    result = dict(pid=pid, name=process['name'],
+                  mspaces=[dict(address=address, source=source) for address, source in selected.items()])
+    if sdk_text:
+        result['reports'] = [heap_sdk_text(capture, None, address, mode=sdk_text) for address, capture in samples]
+    elif not listing:
+        result['reports'] = [heap_report(capture, None, address, check=check, bins=bins)
+                             for address, capture in samples]
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('socket', type=Path, help='control socket of deci4p_host.py')
+    parser.add_argument('pid', type=lambda value: int(value, 0), help='the exact debuggable process ID')
+    parser.add_argument('--mspace', action='append', type=mspace_address, default=[], metavar='ADDRESS',
+                        help='report an application-supplied mspace address; repeat to select multiple')
+    parser.add_argument('--list', action='store_true', help='list exported and explicitly supplied addresses')
+    parser.add_argument('--check', action='store_true', help='include adjacent chunk consistency checks')
+    parser.add_argument('--bins', action='store_true', help='include chunk and free-list consistency checks')
+    parser.add_argument('--sdk-text', nargs='?', const='both', choices=SDK_HEAP_MODES,
+                        help='render stock SceLibc heap text instead of JSON')
+    parser.add_argument('--max-bytes', type=lambda value: int(value, 0), default=4 << 20,
+                        help='maximum snapshot bytes across all selected heaps (default 4 MiB)')
+    parser.add_argument('--seconds', type=float, default=8, help='stop-time budget for reading, in seconds')
+    args = parser.parse_args()
+    if not 0 < args.pid < ADDRESS_LIMIT:
+        parser.error('PID must be a nonzero 32-bit process ID')
+    if not STATE_SIZE <= args.max_bytes <= 32 << 20 or not math.isfinite(args.seconds) or not 0 < args.seconds <= 30:
+        parser.error('Choose a byte limit from 568 to 32 MiB and a stop-time limit up to 30 seconds')
+    if args.list and (args.check or args.bins or args.sdk_text):
+        parser.error('--check, --bins and --sdk-text require reading a selected heap')
+    if args.sdk_text and (args.check or args.bins):
+        parser.error('--sdk-text selects text output and its own check mode')
+    cancelled = 0
+
+    def stop(signum, frame):
+        nonlocal cancelled
+        cancelled = signum
+
+    handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with Pipe(args.socket, DBGP, timeout=min(5, args.seconds)) as pipe:
+            result = inspect(pipe, args.pid, args.mspace, listing=args.list, check=args.check,
+                             max_bytes=args.max_bytes, seconds=args.seconds, interrupted=lambda: bool(cancelled),
+                             bins=args.bins, sdk_text=args.sdk_text)
+        if args.sdk_text:
+            sys.stdout.write(''.join(result['reports']))
+        else:
+            print(json.dumps(result, indent=2))
+    except KeyboardInterrupt:
+        sys.exit(128 + (cancelled or signal.SIGINT))
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError) as error:
+        sys.exit(f'heapdump: {error}')

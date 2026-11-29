@@ -1,8 +1,9 @@
 #pragma once
 // Sony Razor GPU recording for a GXM app on a DevKit or a retail Vita: live GPU metrics (.rzlv,
 // razor/rzlv.py) and frame snapshots (.sgx, razor/sgx_capture.py). Add razor.cpp to the app and
-// link SceRazorCapture_stub_weak, ScePamgr_stub, ScePower_stub, SceGxm_stub and
-// SceGpuEs4User_stub, which VitaSDK lacks: build it from SceGpuEs4User.yml beside this file
+// link SceRazorCapture_stub_weak, ScePamgr_stub, ScePower_stub, SceGxm_stub,
+// SceSysmodule_stub and SceGpuEs4User_stub. VitaSDK lacks SceGpuEs4User_stub:
+// build it from SceGpuEs4User.yml beside this file
 // (vita-libs-gen SceGpuEs4User.yml OUT && make -C OUT). With no live= or capture= option the
 // hooks make no Razor calls.
 //
@@ -19,15 +20,19 @@
 // user VA 0x40000000, as the HUD does; a retail Vita needs retail-cp, which loads pamgr and
 // accepts a PhyCont block of the recorder's instead.
 //
-// Snapshots load librazorcapture_es4.suprx from ur0:data/; copy it there from DevKit firmware's
-// vs0:sys/external. A retail Vita rejects that encrypted SELF (0x800f0516): give it an fSELF of
-// the decrypted ELF instead (vita-make-fself -c librazorcapture_es4.elf librazorcapture_es4.suprx).
+// Snapshots use librazorcapture_es4.suprx from ur0:data/ when installed, with a fallback to
+// the DevKit's native RazorCapture sysmodule. A retail Vita needs a compatible fSELF at the
+// ur0:data/ path (vita-make-fself -c librazorcapture_es4.elf librazorcapture_es4.suprx).
 //
 // Options, comma-separated:
 //   live=PATH        .rzlv output; enables live metrics (host0:/gpu.rzlv)
 //   group=N          the PA counter selects of the HUD's metrics group: 0 parameter buffer,
 //                    1 USSE/texture activity (default), 2 primitive/vertex/pixel counts,
 //                    3 TA/ISP memory bytes; every group carries the TA/3D busy counters
+//   trace-group=N    full GPU trace configuration 0..53; mutually exclusive with group=
+//                    (razor/rzlv.py --list-groups lists names). Enables counted and sampled records.
+//   sample-us=N      sampling period in microseconds: default 40 for group=, 3 for trace-group=
+//                    (10/3/1 are low/medium/high rates); must fit 32..65535 PA ticks
 //   start=N          start after this many frame() calls (default 120)
 //   frames=N         frames to trace (default 120; 0: until stop()); a full buffer ends the
 //                    window early
@@ -36,7 +41,12 @@
 //   cpu              CPU wall spans from begin_cpu_work()/end_cpu_work() (one thread only)
 //   capture=PATH     .sgx snapshot of the frame after capture-frame=N (default 120); a
 //                    snapshot pauses the GPU, so leave it off while measuring
+//   capture-native-frame=N  schedule the snapshot by the native GXM heartbeat index from
+//                            title startup; requires capture= and excludes capture-frame=
 //   salvage=PATH     snapshot on a GPU lockup
+//
+// Full trace groups fill the buffer much faster than live groups; frames= is an upper bound.
+// razor/README.md describes decoding, native correlation and capture completeness.
 #include <cstddef>
 #include <cstdint>
 #include <string_view>

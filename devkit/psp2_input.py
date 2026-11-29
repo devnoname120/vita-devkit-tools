@@ -41,6 +41,11 @@ Commands:
     spawn PATH [ARG...]      start a SELF as a bare process, without SceAppMgr
     kill PID_OR_TITLEID      end a process or a running title
     launchstatus             whether LOADP is open, and the last launch's result
+    events loading|debug|console|cache|run|file-serving|operations|monitor
+                             stream events as JSON Lines until Ctrl-C
+    events console from INDEX
+                             replay the retained cache, then stream live console events
+                             run combines console and loading in wire order
     pdump PID [full|mini]    a stopped (crashed) process's core file to host0:, through DBGP
     pdumpstatus              whether a pdump is under way, and the last one's core file
     power WORD               a retail Vita (the retail-cp plugin, retail-cp/) only: reset
@@ -75,6 +80,25 @@ def main():
     parser.add_argument('command', nargs='*',
                         help='one command; with none, commands are read from stdin')
     args = parser.parse_args()
+
+    if args.command and args.command[0] == 'events':
+        from deci4p_client import EVENT_CHANNELS, subscribe
+
+        history = len(args.command) == 4 and args.command[1:3] == ['console', 'from']
+        if len(args.command) != 2 and not history:
+            parser.error('events expects ' + '|'.join(EVENT_CHANNELS))
+        try:
+            options = dict(from_index=int(args.command[3], 0)) if history else {}
+            with subscribe(args.socket, args.command[1], **options) as sock, sock.makefile('rb') as lines:
+                for line in lines:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError) as error:
+            print(f'{args.socket}: {error}', file=sys.stderr)
+            return 1
+        return 0
 
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -1,4 +1,5 @@
 #include "razor.h"
+#include "gpu_groups.h"
 #include <psp2/gxm.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/modulemgr.h>
@@ -8,6 +9,7 @@
 #include <psp2/pamgr.h>
 #include <psp2/power.h>
 #include <psp2/razor_capture.h>
+#include <psp2/sysmodule.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -25,6 +27,7 @@ extern "C" {
 int sceGxmAddRazorGpuCaptureBuffer(void* base, uint32_t size);
 int sceGxmRemoveRazorGpuCaptureBuffer(void* base);
 SceBool sceRazorGpuCaptureIsInProgress(void);
+void sceRazorGpuCaptureSetTrigger(uint32_t frame, const char* filename);
 int sceKernelPaRegisterShared(uint32_t first, uint32_t second);
 void* sceGxmGetTopContextInternal(void);
 // libgpu_es4's SGXGetMiscInfo (SceGpuEs4User 0x09BB98B2): VitaSDK has no stub for it, so
@@ -45,7 +48,7 @@ struct SceKernelPaTraceBufferParam {
 struct SceKernelPaGpuTraceParam {
   uint32_t mode;
   uint16_t period[2];
-  uint32_t selectsA[4], selectsB[4], reserved[8];
+  uint32_t selectsA[4], selectsB[4], sampleConfig[8];
 };
 
 static_assert(sizeof(SceKernelPaTraceBufferParam) == 0x14);
@@ -62,8 +65,6 @@ constexpr const char* CaptureModule = "ur0:data/librazorcapture_es4.suprx";
 // group, selectsB bits 24, 25 and 26 are each core's vertex, fragment and firmware busy.
 constexpr uint32_t PaKey[2] = {0x7a207888, 0x7a207777};
 constexpr uintptr_t DevKitTraceWindow = 0x40000000;
-constexpr uint32_t GroupSelects[4][2] = {
-    {0x00000000, 0x07014100}, {0x00000000, 0x07ff2929}, {0x1f000000, 0x070f1f1f}, {0x00000000, 0x07010100}};
 // The PA samples the SGX's performance counters, which are off until the driver gets
 // SGX_MISC_INFO_REQUEST_SET_HWPERF_STATUS (PowerVR's sgxapi_km.h): SceRazorHud sends it
 // (its FUN_810065dc) with each group's eight counter groups and bits, the same table rows
@@ -76,14 +77,6 @@ struct SgxSetHwPerfStatus {
   uint32_t group[8], bit[8];
 };
 static_assert(sizeof(SgxSetHwPerfStatus) == 0x4c);
-constexpr uint32_t HwPerfGroup[4][8] = {
-    {3, 3, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0x64, 0x44, 1, 0}, {0, 0, 0, 0x2c, 0x2c, 0x2c, 0, 0}, {0, 0, 0, 0, 0, 0x36, 0x36, 0}};
-constexpr uint32_t HwPerfBit[4][8] = {{0, 8, 0x1c, 0x1c, 0x1c, 8, 0x12, 0},
-                                      {0x1c, 0x1c, 0x1c, 0x1c, 0, 0, 0, 0},
-                                      {0x1c, 0x1c, 0x1c, 0xf, 0xa, 1, 0x18, 0},
-                                      {0x1c, 0x1c, 0x1c, 0x1c, 0x1c, 0x12, 6, 0}};
-constexpr uint16_t SamplePeriod = 0x3408; // PA ticks: 40 us at 333 MHz
-constexpr uint32_t PaGpuMode = 2;
 // The PA writes into the buffer for the whole window and stops when it is full; the trace is
 // read only afterwards, so the measured frames do no host I/O for it.
 constexpr unsigned TraceSlack = 64u << 10;
@@ -119,12 +112,16 @@ static_assert(sizeof(SceneRecord) == 216);
 constexpr unsigned MaxSceneRecords = 2048;
 struct State {
   bool initialized = false, live = false, finished = false, hwperf = false;
+  bool perfLoaded = false;
   bool captureTriggered = false, captureBusy = false;
+  bool captureSysmodule = false;
   std::atomic<bool> capture{false};
   const char* capturePath = nullptr;
   const char* livePath = nullptr;
   unsigned captureFrame = 120, liveStartFrame = 120, liveFrames = 120;
   unsigned frame = 0, group = 1, sequence = 0;
+  bool traceGroup = false;
+  unsigned sampleUs = 40;
   bool cpuTrace = false;
   uint32_t cpuDropped = 0;
   std::vector<CpuWorkRecord> cpuWork;
@@ -140,7 +137,7 @@ struct State {
   std::vector<ClockRecord> clocks;
 } state;
 // item[,item...]: live=PATH, group=N, start=N, frames=N, trace-mib=N, scenes, cpu,
-// capture=PATH, capture-frame=N, salvage=PATH (razor.h).
+// capture=PATH, capture-frame=N, capture-native-frame=N, salvage=PATH (razor.h).
 struct Options {
   std::vector<std::pair<std::string, std::string>> values;
   std::vector<std::string> flags;
@@ -159,7 +156,8 @@ struct Options {
       const std::string_view name = item.substr(0, equals);
       bool known = false;
 
-      for (const std::string_view k : {"live", "group", "start", "frames", "trace-mib", "capture", "capture-frame", "salvage"})
+      for (const std::string_view k : {"live", "group", "trace-group", "sample-us", "start", "frames", "trace-mib",
+                                       "capture", "capture-frame", "capture-native-frame", "salvage"})
         known |= equals != std::string_view::npos && name == k;
 
       for (const std::string_view k : {"scenes", "cpu"})
@@ -289,8 +287,9 @@ int set_hwperf(bool on) {
   info.status = on ? 3 : 0;
 
   for (unsigned n = 0; on && n < 8; ++n) {
-    info.group[n] = HwPerfGroup[state.group][n];
-    info.bit[n] = HwPerfBit[state.group][n];
+    const auto& group = state.traceGroup ? detail::TraceGroups[state.group] : detail::LiveGroups[state.group];
+    info.group[n] = group.groups[n];
+    info.bit[n] = group.bits[n];
   }
 
   return SGXGetMiscInfo(sceGxmGetTopContextInternal(), &info);
@@ -363,7 +362,16 @@ bool begin_live() {
                     state.cpuTrace ? "native-owner-prepresent" : "disabled", state.sceneTrace ? "application draws; excludes driver internal work" : "disabled");
   record("META", metadata, unsigned(length));
 
-  int result = sceKernelPaRegisterShared(PaKey[0], PaKey[1]);
+  // Match SceRazorHud's attempt to load PERF before registering. retail-cp can
+  // already supply pamgr without the user module, so the shared-key call below
+  // determines whether instrumentation services are available in that case.
+  int result = sceSysmoduleIsLoaded(SCE_SYSMODULE_PERF);
+  if (result != SCE_SYSMODULE_LOADED) {
+    result = sceSysmoduleLoadModule(SCE_SYSMODULE_PERF);
+    report(result, "load PERF instrumentation services");
+    state.perfLoaded = result == 0;
+  }
+  result = sceKernelPaRegisterShared(PaKey[0], PaKey[1]);
   report(result, "register with pamgr");
 
   if (result >= 0) {
@@ -372,17 +380,32 @@ bool begin_live() {
     if (sceKernelPaGetTraceBufferStatus() & 1)
       sceKernelPaStopByKey(state.paKey);
 
-    SceKernelPaGpuTraceParam gpu{PaGpuMode, {SamplePeriod, SamplePeriod}, {}, {}, {}};
+    const auto& selected = state.traceGroup ? detail::TraceGroups[state.group] : detail::LiveGroups[state.group];
+    const uint32_t frequency = sceKernelPaGetTimebaseFrequency();
+    const uint64_t requestedPeriod = uint64_t(frequency) * state.sampleUs;
+    if (!frequency || requestedPeriod < 32 || requestedPeriod > UINT16_MAX) {
+      result = int(0x80020005);
+      report(result, "sample-us outside the PA period range (32..65535 ticks)");
+      record("STAT", &result, sizeof(result));
+      return false;
+    }
+    const uint16_t period = uint16_t(requestedPeriod);
+    SceKernelPaGpuTraceParam gpu{selected.mode, {period, period}, {}, {}, {}};
 
     for (unsigned core = 0; core < 4; ++core) {
-      gpu.selectsA[core] = GroupSelects[state.group][0];
-      gpu.selectsB[core] = GroupSelects[state.group][1];
+      gpu.selectsA[core] = selected.selectsA;
+      gpu.selectsB[core] = selected.selectsB;
     }
 
     // The SGX's counters first: the PA only samples them.
     const int hwperf = set_hwperf(true);
     state.hwperf = hwperf == 0;
     std::fprintf(stderr, "razor: switch the SGX performance counters on = %d (PVRSRV_ERROR, 0: ok)\n", hwperf);
+    if (!state.hwperf) {
+      result = int(0x80020005);
+      record("STAT", &result, sizeof(result));
+      return false;
+    }
     // SceRazorHud's order: the buffer, the GPU trace, both bookmark channels, then start.
     result = setup_trace_buffer();
     report(result, "set up the PA trace buffer");
@@ -398,12 +421,19 @@ bool begin_live() {
       result = sceKernelPaSetBookmarkChannelEnableByKey(state.paKey, fifo, 0xffff);
 
     if (result >= 0) {
+      // GPCF v1 preserves the actual masks on all cores and the SGX selectors.
+      // PACF remains a supported input format for older recorder captures.
       struct Config {
-        uint32_t group, mode, selectsA, selectsB, period, traceBytes, paMHz, gpuMHz;
-      } config{state.group, PaGpuMode, gpu.selectsA[0], gpu.selectsB[0], SamplePeriod, state.traceBytes,
-               sceKernelPaGetTimebaseFrequency(), uint32_t(scePowerGetGpuClockFrequency())};
-      static_assert(sizeof(Config) == 32);
-      record("PACF", &config, sizeof(config));
+        uint32_t version, traceGroup, group, mode, period, traceBytes, paMHz, gpuMHz;
+        uint32_t selectsA[4], selectsB[4], groups[8], bits[8];
+      } config{1, unsigned(state.traceGroup), state.group, selected.mode, period, state.traceBytes,
+               frequency, uint32_t(scePowerGetGpuClockFrequency()), {}, {}, {}, {}};
+      static_assert(sizeof(Config) == 128);
+      std::memcpy(config.selectsA, gpu.selectsA, sizeof(config.selectsA));
+      std::memcpy(config.selectsB, gpu.selectsB, sizeof(config.selectsB));
+      std::memcpy(config.groups, selected.groups, sizeof(config.groups));
+      std::memcpy(config.bits, selected.bits, sizeof(config.bits));
+      record("GPCF", &config, sizeof(config));
       result = sceKernelPaStartByKey(state.paKey);
     }
   }
@@ -473,6 +503,10 @@ void close_live() {
     report(sceKernelPaUnregister(state.paKey), "unregister from pamgr");
     state.paKey = -1;
   }
+  if (state.perfLoaded) {
+    report(sceSysmoduleUnloadModule(SCE_SYSMODULE_PERF), "unload PERF instrumentation services");
+    state.perfLoaded = false;
+  }
 
   if (state.traceBlock >= 0) {
     sceKernelFreeMemBlock(state.traceBlock);
@@ -508,25 +542,63 @@ void initialize(const char* text) noexcept {
     state.scenes.reserve(MaxSceneRecords);
 
   const char* salvage = options.option("salvage");
+  const bool nativeCapture = options.option("capture-native-frame") != nullptr;
+
+  if (nativeCapture && (!state.capturePath || options.option("capture-frame"))) {
+    std::fprintf(stderr, "razor: capture-native-frame= requires capture= and is exclusive with capture-frame=\n");
+    state.finished = true;
+    return;
+  }
 
   if (!state.capturePath && !state.livePath && !salvage)
     return;
 
+  const unsigned nativeFrame = options.number("capture-native-frame", UINT32_MAX, UINT32_MAX - 1);
+  if (nativeCapture && nativeFrame == UINT32_MAX) {
+    state.finished = true;
+    return;
+  }
   state.captureFrame = options.number("capture-frame", 120, UINT32_MAX - 1);
   state.liveStartFrame = options.number("start", 120, UINT32_MAX - 1);
   state.liveFrames = options.number("frames", 120, UINT32_MAX - 1);
-  state.group = options.number("group", 1, 3);
+  state.traceGroup = options.option("trace-group") != nullptr;
+  if (state.traceGroup && options.option("group")) {
+    std::fprintf(stderr, "razor: group= and trace-group= are mutually exclusive\n");
+    state.finished = true;
+    return;
+  }
+  state.group = state.traceGroup ? options.number("trace-group", 0, 53) : options.number("group", 1, 3);
+  state.sampleUs = options.number("sample-us", state.traceGroup ? 3 : 40, 196);
+  if (!state.sampleUs) {
+    std::fprintf(stderr, "razor: sample-us must be positive\n");
+    state.finished = true;
+    return;
+  }
   state.traceBytes = options.number("trace-mib", 8, 64) << 20;
 
   if (!state.traceBytes)
     state.traceBytes = 8u << 20;
   if (state.capturePath || salvage) {
-    const SceUID result = sceKernelLoadStartModule(CaptureModule, 0, nullptr, 0, nullptr, nullptr);
-    report(result, "load ur0:data/librazorcapture_es4.suprx before GXM");
-    state.captureModule = result;
-    state.capture.store(result >= 0, std::memory_order_relaxed);
+    state.captureModule = sceKernelLoadStartModule(CaptureModule, 0, nullptr, 0, nullptr, nullptr);
+    if (state.captureModule < 0) {
+      const int result = sceSysmoduleLoadModule(SCE_SYSMODULE_RAZOR_CAPTURE);
+      state.captureSysmodule = result >= 0;
+      if (!state.captureSysmodule)
+        report(state.captureModule, "load ur0:data/librazorcapture_es4.suprx before GXM");
+      report(result, "load native RazorCapture sysmodule before GXM");
+    } else {
+      report(state.captureModule, "load ur0:data/librazorcapture_es4.suprx before GXM");
+    }
+    const bool loaded = state.captureModule >= 0 || state.captureSysmodule;
+    state.capture.store(loaded, std::memory_order_relaxed);
 
-    if (result >= 0 && salvage)
+    if (loaded && nativeCapture) {
+      sceRazorGpuCaptureSetTrigger(nativeFrame, state.capturePath);
+      state.captureTriggered = true;
+      std::fprintf(stderr, "razor: capture native frame %u -> %s\n", nativeFrame, state.capturePath);
+    }
+
+    if (loaded && salvage)
       sceRazorGpuCaptureEnableSalvage(salvage);
   }
 }
@@ -664,10 +736,15 @@ void stop() noexcept {
 void terminate() noexcept {
   stop();
 
-  if (state.capture.exchange(false, std::memory_order_relaxed))
-    report(sceKernelStopUnloadModule(state.captureModule, 0, nullptr, 0, nullptr, nullptr),
-           "unload capture after GXM");
+  if (state.capture.exchange(false, std::memory_order_relaxed)) {
+    if (state.captureSysmodule)
+      report(sceSysmoduleUnloadModule(SCE_SYSMODULE_RAZOR_CAPTURE), "unload native RazorCapture sysmodule after GXM");
+    else
+      report(sceKernelStopUnloadModule(state.captureModule, 0, nullptr, 0, nullptr, nullptr),
+             "unload capture after GXM");
+  }
   state.captureModule = -1;
+  state.captureSysmodule = false;
 
   std::vector<CpuWorkRecord>().swap(state.cpuWork);
   std::vector<SceneRecord>().swap(state.scenes);

@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.16)
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain")
+endif()
+project(psp2_power_probe C)
+include("$ENV{VITASDK}/share/vita.cmake")
+
+add_executable(psp2_power_probe probe.c)
+target_link_libraries(psp2_power_probe ScePower_stub SceLibKernel_stub)
+vita_create_self(psp2_power_probe.self psp2_power_probe)

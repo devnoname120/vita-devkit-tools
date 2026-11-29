@@ -33,16 +33,28 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'devkit'))
+from error_names import describe  # noqa: E402
 
 PROTOCOL_DTRACEP0 = 0x29000
 PIPE_FRAME = struct.Struct('<I')
 
 # DTRACEP requests (the byte at payload +0); replies are request + 1.
 CMD_HELLO, CMD_OPEN, CMD_CLOSE, CMD_MORE, CMD_UPLOAD = 0, 2, 4, 6, 8
+CMD_MODULE_INFO, CMD_PROCESS_INFO = 0x50, 0x52
 CMD_MESSAGE = 0x80
 # DTRACEIOC_n travels as 0x20 + 2 * (its index among the defined ioctls 1, 2, 4..13, 15..21).
 IOCTLS = [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21]
 IOC_BUFSNAP, IOC_ENABLE, IOC_EPROBE, IOC_CONF, IOC_STATUS, IOC_GO, IOC_STOP = 4, 6, 8, 10, 11, 12, 13
+IOC_AGGSNAP, IOC_AGGDESC = 7, 15
+IOC_PROBES, IOC_PROBEMATCH, IOC_FORMAT = 2, 5, 16
+IOC_PROVIDER, IOC_PROBEARG, IOC_DOFGET = 1, 9, 17
+IOC_ALLPROBES, IOC_ALLPROBEMATCH, IOC_ALLEPROBES = 19, 20, 21
+DTRACE_ESRCH = 0x80010003
+DTRACE_ENOENT = 0x80010002
+DTRACE_E2BIG = 0x80010007
 
 
 def ioctl_cmd(n):
@@ -50,22 +62,32 @@ def ioctl_cmd(n):
 
 
 # sys/dtrace.h (Sony's, #pragma pack(4)).
+DOF_HEADER = struct.Struct('<16sIIIIQQQQ')
+DOF_SECTION = struct.Struct('<IIIIQQ')
+DOF_VARIABLE = struct.Struct('<IIBBHBBBBI')
+DTRACE_DOF_LOAD_LIMIT = 384 * 1024  # Firmware rejects load sizes at or above this value.
+DTRACEP_INLINE_DOF = 0xff9c
+DTRACEP_UPLOAD_CHUNK = 0xffd8
 DOF_SECT_ECBDESC, DOF_SECT_PROBEDESC, DOF_SECT_ACTDESC = 3, 4, 5
 DOF_SECT_DIFOHDR, DOF_SECT_DIF, DOF_SECT_STRTAB = 6, 7, 8
+DOF_SECT_VARTAB = 9
+DOF_SECT_URELHDR = 12
 DOF_SECT_OPTDESC, DOF_SECT_INTTAB = 14, 19
 DOF_SECF_LOAD = 1
 DOF_SECIDX_NONE = 0xFFFFFFFF
-DTRACEACT_DIFEXPR, DTRACEACT_USTACK = 1, 0x101
-DTRACEOPT_BUFSIZE, DTRACEOPT_BUFPOLICY, DTRACEOPT_DYNVARSIZE = 0, 1, 2
+DTRACEACT_DIFEXPR, DTRACEACT_EXIT, DTRACEACT_USTACK = 1, 2, 0x101
+DTRACEOPT_BUFSIZE, DTRACEOPT_BUFPOLICY, DTRACEOPT_DYNVARSIZE, DTRACEOPT_AGGSIZE = 0, 1, 2, 3
 # The profile actions use no dynamic variables, but dtracep reserves the 1-MiB default for
 # them; on a retail console its whole heap is 4 MiB (the DevKit's is 16).
 DYNVARSIZE = 8 * 1024
-DTRACEOPT_BUFPOLICY_SWITCH = 2
+DTRACEOPT_BUFPOLICY_RING, DTRACEOPT_BUFPOLICY_FILL, DTRACEOPT_BUFPOLICY_SWITCH = 0, 1, 2
 DIF_OP_AND, DIF_OP_MOV, DIF_OP_CMP, DIF_OP_BA, DIF_OP_BE, DIF_OP_BNE, DIF_OP_BGEU, DIF_OP_BLU = \
     3, 14, 15, 17, 18, 19, 23, 25
+DIF_OP_ADD = 7
 DIF_OP_RET, DIF_OP_SETX, DIF_OP_LDGA, DIF_OP_LDGS, DIF_OP_CALL, DIF_OP_PUSHTV, DIF_OP_FLUSHTS = \
     35, 37, 40, 41, 47, 49, 51
-DIF_TYPE_CTF, CTF_K_INTEGER = 0, 1
+DIF_TYPE_CTF, DIF_TYPE_STRING = 0, 1
+CTF_K_INTEGER = 1
 DIF_VAR_UREGS = 2
 DIF_VAR_TIMESTAMP, DIF_VAR_ARG0, DIF_VAR_PID, DIF_VAR_TID = 0x101, 0x106, 0x116, 0x117
 DIF_SUBR_COPYIN, DIF_TF_BYREF = 8, 1
@@ -74,8 +96,55 @@ DIF_SUBR_COPYIN, DIF_TF_BYREF = 8, 1
 MAX_STACK_BYTES, MAX_REGISTER_BUFSIZE = 32768, 512 * 1024
 RAW_CAPTURE_VERSION = 1
 EPROBEDESC = struct.Struct('<IIQIi')         # epid, probe id, uarg, size, nrecs
+PROBEDESC = struct.Struct('<I64s64s128s64s')
+PROVIDERDESC = struct.Struct('<64s15Bx2Ii')
+PROBEARG = struct.Struct('<Iii128s128s')
+MAX_PROBE_ARGUMENTS = 32  # Stock libdtrace's _dtrace_argmax.
+PROBELIST = struct.Struct('<I')
+EPROBELIST = struct.Struct('<II')
+PROCESSINFO = struct.Struct('<7I32sI')
+MODULEINFO = struct.Struct('<4IBxH4I28s4I')
+MODULESEGMENT = struct.Struct('<5I')
+MODULEUNWIND = struct.Struct('<4I')
+MODULEPATH = struct.Struct('<2I')
+STABILITIES = ('Internal', 'Private', 'Obsolete', 'External', 'Unstable',
+               'Evolving', 'Stable', 'Standard')
+DEPENDENCIES = ('Unknown', 'CPU', 'Platform', 'Group', 'ISA', 'Common')
+# The complete 3.65 probe inventory includes thousands of syscall probes.
+# Leave room for their descriptors while bounding the target allocation.
+MAX_PROBE_LIST_BYTES = 2 * 1024 * 1024
+FORMATDESC = struct.Struct('<QiH2x')
+NOTIFICATION = struct.Struct('<B3xi8xiI')  # command, token, test value, message size
+AGGDESC = struct.Struct('<QqiIIIiI')
 RECDESC = struct.Struct('<HHIIHHQQ')         # action, pad, size, offset, alignment, format,
 #                                              arg, uarg: 0x20 bytes
+MAX_ENABLED_RECORDS = (0x10000 - 0x40) // RECDESC.size
+DTRACE_STATUS = struct.Struct('<10Q??6x')
+
+
+class DtraceStatus(NamedTuple):
+    dynamic_drops: int
+    dynamic_rinsing_drops: int
+    dynamic_dirty_drops: int
+    speculation_drops: int
+    speculation_busy_drops: int
+    speculation_unavailable_drops: int
+    errors: int
+    filled_buffers: int
+    stack_overflows: int
+    double_errors: int
+    killed: bool
+    exiting: bool
+
+
+class RecordDescriptor(NamedTuple):
+    action: int
+    size: int
+    offset: int
+    alignment: int
+    format_id: int
+    arg: int
+    uarg: int
 BUFDESC = struct.Struct('<QIIQIIQ')          # size, cpu, errors, drops, data, pad, oldest
 
 
@@ -97,33 +166,54 @@ class Dof:
         self.sections.append((kind, align, entsize, data))
         return len(self.sections) - 1
 
-    def difo(self, code, ints=(), byte_size=0):
-        """A DIF object returning a 64-bit integer; returns its DIFOHDR section index."""
+    def difo(self, code, ints=(), byte_size=0, *, return_type=None, strings=None, variables=b''):
+        """Add code and its linked tables, returning the DIFOHDR section index."""
         links = [self.add(DOF_SECT_DIF, 4, 4, struct.pack(f'<{len(code)}I', *code))]
         if ints:
             links.append(self.add(DOF_SECT_INTTAB, 8, 8, struct.pack(f'<{len(ints)}Q', *ints)))
-        rtype = struct.pack('<BBBBI', DIF_TYPE_CTF, CTF_K_INTEGER,
-                            DIF_TF_BYREF if byte_size else 0, 0, byte_size or 8)
+        if strings is not None:
+            links.append(self.add(DOF_SECT_STRTAB, 1, 0, strings))
+        if variables:
+            links.append(self.add(DOF_SECT_VARTAB, 4, DOF_VARIABLE.size, variables))
+        if return_type is None:
+            return_type = struct.pack('<BBBBI', DIF_TYPE_CTF, CTF_K_INTEGER,
+                                      DIF_TF_BYREF if byte_size else 0, 0, byte_size or 8)
         return self.add(DOF_SECT_DIFOHDR, 4, 0,
-                        rtype + struct.pack(f'<{len(links)}I', *links))
+                        return_type + struct.pack(f'<{len(links)}I', *links))
 
     def image(self):
-        header_size, section_size = 64, 32
+        header_size, section_size = DOF_HEADER.size, DOF_SECTION.size
         offset = header_size + section_size * len(self.sections)
         headers, body = [], bytearray()
         for kind, align, entsize, data in self.sections:
             start = offset + len(body)
             pad = (-start) % align
             body += bytes(pad)
-            headers.append(struct.pack('<IIIIQQ', kind, align, DOF_SECF_LOAD, entsize,
-                                       offset + len(body), len(data)))
+            headers.append(DOF_SECTION.pack(kind, align, DOF_SECF_LOAD, entsize,
+                                            offset + len(body), len(data)))
             body += data
         body += bytes((-len(body)) % 8)
         total = offset + len(body)
         ident = bytes([0x7F, ord('D'), ord('O'), ord('F'), 1, 1, 2, 2, 8, 8]) + bytes(6)
-        header = ident + struct.pack('<IIIIQQQQ', 0, header_size, section_size,
-                                     len(self.sections), header_size, total, total, 0)
+        header = DOF_HEADER.pack(ident, 0, header_size, section_size,
+                                 len(self.sections), header_size, total, total, 0)
         return header + b''.join(headers) + bytes(body)
+
+
+def error_dof():
+    """Build the SDK's internal dtrace:::ERROR enabling."""
+    dof = Dof()
+    strings = dof.add(DOF_SECT_STRTAB, 1, 0, b'\0dtrace\0ERROR\0')
+    probes = dof.add(DOF_SECT_PROBEDESC, 4, 0, struct.pack('<6I', strings, 1, 0, 0, 8, 0))
+    actions = bytearray()
+    for argument in range(1, 6):
+        expression = dof.difo([dif_var(DIF_OP_LDGS, DIF_VAR_ARG0 + argument, 1), dif(DIF_OP_RET, rd=1)])
+        actions += struct.pack('<IIIIQQ', expression, DOF_SECIDX_NONE, DTRACEACT_DIFEXPR, 0, 0, 0)
+    action_list = dof.add(DOF_SECT_ACTDESC, 8, 32, actions)
+    # DT_ECB_ERROR tells consumers to decode this enabling separately from
+    # ordinary clauses in the user's D program, including ERROR clauses.
+    dof.add(DOF_SECT_ECBDESC, 8, 0, struct.pack('<IIIIQ', probes, DOF_SECIDX_NONE, action_list, 0, 1))
+    return dof.image()
 
 
 # What each sample records, in order (arg1 is the user PC, arg0 the kernel PC).
@@ -255,10 +345,27 @@ class DtraceError(Exception):
     pass
 
 
+class DtraceIoctlError(DtraceError):
+    def __init__(self, operation, result):
+        self.result = result & 0xFFFFFFFF
+        super().__init__(f'{operation}: {describe(self.result)}')
+
+
+def wire_text(raw):
+    return raw.partition(b'\0')[0].decode('utf-8', 'replace')
+
+
+def wire_name(text, width):
+    raw = text.encode('utf-8')
+    if len(raw) >= width or b'\0' in raw:
+        raise ValueError(f'DTRACEP name exceeds its {width}-byte field')
+    return raw
+
+
 class Dtracep:
     """One DTRACEP port through deci4p_host's pipe."""
 
-    def __init__(self, path, protocol=PROTOCOL_DTRACEP0, verbose=False):
+    def __init__(self, path, protocol=PROTOCOL_DTRACEP0, verbose=False, on_notification=None):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(str(path))
         self.sock.sendall(f'pipe {protocol:#x}\n'.encode())
@@ -272,11 +379,13 @@ class Dtracep:
             raise DtraceError(line.decode().strip())
         self.buffer = bytearray()
         self.verbose = verbose
+        self.on_notification = on_notification
         self.handle = 0
 
     def send(self, cmd, tag, body=b''):
         payload = struct.pack('<BxxxI8x', cmd, tag) + body
-        payload += bytes((-len(payload)) % 8)
+        alignment = 4 if cmd == CMD_OPEN else 8
+        payload += bytes((-len(payload)) % alignment)
         self.sock.sendall(PIPE_FRAME.pack(len(payload)) + payload)
 
     def receive(self, timeout):
@@ -284,6 +393,8 @@ class Dtracep:
         while True:
             if len(self.buffer) >= PIPE_FRAME.size:
                 size = PIPE_FRAME.unpack_from(self.buffer)[0]
+                if not 16 <= size <= 0x10000:
+                    raise DtraceError('Invalid DTRACEP frame extent')
                 if len(self.buffer) >= PIPE_FRAME.size + size:
                     payload = bytes(self.buffer[4:4 + size])
                     del self.buffer[:4 + size]
@@ -299,31 +410,55 @@ class Dtracep:
 
     def request(self, cmd, body=b'', tag=None, timeout=10):
         self.send(cmd, self.handle if tag is None else tag, body)
+        deadline = time.monotonic() + timeout
         while True:
-            reply = self.receive(timeout)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise DtraceError(f'No DTRACEP reply to request {cmd:#x}')
+            reply = self.receive(left)
             if reply[0] == CMD_MESSAGE:
-                length = struct.unpack_from('<I', reply, 0x14)[0]
-                text = reply[0x18:0x18 + length].decode('utf-8', 'replace')
+                notice = self.notification(reply)
                 if self.verbose:
-                    print(f'dtracep message: {text}', file=sys.stderr)
+                    print(f'dtracep message: {notice["message"]}', file=sys.stderr)
+                if self.on_notification is not None:
+                    self.on_notification(notice)
                 continue
             if reply[0] != (cmd + 1) & 0xFF:
                 raise DtraceError(f'reply {reply[0]:#x} to request {cmd:#x}')
             return reply
 
+    @staticmethod
+    def notification(raw):
+        if len(raw) <= NOTIFICATION.size:
+            raise DtraceError('Truncated DTRACEP notification')
+        command, token, value, length = NOTIFICATION.unpack_from(raw)
+        if command != CMD_MESSAGE:
+            raise DtraceError('Invalid DTRACEP notification command')
+        end = NOTIFICATION.size + length
+        message = raw[NOTIFICATION.size:end]
+        # The packet factory zeroes its storage and eight-byte alignment.
+        # A relay may omit that padding while keeping the terminated text.
+        if (length > 255 or len(raw) not in (end + 1, (end + 8) & ~7)
+                or b'\0' in message or any(raw[end:])):
+            raise DtraceError('Invalid DTRACEP notification string extent')
+        return dict(token=token, value=value, message=wire_text(message))
+
     def hello(self, version=1):
         reply = self.request(CMD_HELLO, struct.pack('<I', version), tag=0)
         status, answer = struct.unpack_from('<Ii', reply, 0x10)
         if status:
-            raise DtraceError(f'hello refused: {status:#x}')
+            raise DtraceError(f'hello refused: {describe(status)}')
         return answer
 
     def open(self, path='/dev/dtrace/dtrace'):
-        name = path.encode() + b'\0'
-        reply = self.request(CMD_OPEN, struct.pack('<II', 0, len(name)) + name, tag=0)
+        name = wire_name(path, 0x100) + b'\0'
+        # Match the SDK's device open flags and pre-handle request token.
+        reply = self.request(CMD_OPEN, struct.pack('<II', 0x8002, len(name)) + name, tag=0xffffffff)
+        if len(reply) < 0x14:
+            raise DtraceError('Truncated DTRACEP OPEN reply')
         handle = struct.unpack_from('<i', reply, 0x10)[0]
         if handle < 0:
-            raise DtraceError(f'open {path}: {handle & 0xFFFFFFFF:#x}')
+            raise DtraceError(f'open {path}: {describe(handle)}')
         self.handle = handle
         return handle
 
@@ -335,55 +470,417 @@ class Dtracep:
     def ioctl(self, n, arg=b''):
         """A fixed-size ioctl: returns (rv, the argument as the kernel left it)."""
         reply = self.request(ioctl_cmd(n), arg)
+        if len(reply) < 0x14:
+            raise DtraceError('Truncated DTRACEP ioctl reply')
         return struct.unpack_from('<i', reply, 0x10)[0], reply[0x14:0x14 + len(arg)]
 
-    def ioctl_data(self, n, arg, echo):
+    def ioctl_data(self, n, arg, echo, *, errors_with_data=()):
         """An ioctl with trailing output: returns (rv, arg, data). BUFSNAP's reply echoes the
         argument before the data (echo), EPROBE's carries the data alone."""
         reply = self.request(ioctl_cmd(n), arg)
-        rv, more, length = struct.unpack_from('<iII', reply, 0x10)
+        if len(reply) < 0x14:
+            raise DtraceError('Truncated DTRACEP ioctl reply')
+        rv, = struct.unpack_from('<i', reply, 0x10)
+        if rv < 0 and (rv & 0xffffffff) not in errors_with_data:
+            return rv, b'', b''
         start = 0x1C + (len(arg) if echo else 0)
         out_arg = reply[0x1C:0x1C + len(arg)] if echo else b''
-        data = bytearray(reply[start:start + length])
-        while more:
-            reply = self.request(CMD_MORE)
+        data = bytearray()
+        while True:
+            if len(reply) < start:
+                raise DtraceError('Truncated DTRACEP data header')
             more, length = struct.unpack_from('<II', reply, 0x14)
-            data += reply[0x1C:0x1C + length]
-        return rv, out_arg, bytes(data)
+            if more not in (0, 1) or length > len(reply) - start or (more and not length):
+                raise DtraceError('Invalid DTRACEP data extent')
+            data += reply[start:start + length]
+            if not more:
+                return rv, out_arg, bytes(data)
+            reply = self.request(CMD_MORE)
+            if len(reply) < 0x14 or struct.unpack_from('<i', reply, 0x10)[0]:
+                raise DtraceError('DTRACEP continuation failed')
+            start = 0x1C
 
     def check(self, what, rv):
         # The reply carries the ioctl's rv (ENABLE: the probes matched) or, when
         # dtrace_ioctl fails, its negative error.
         if rv < 0:
-            raise DtraceError(f'{what}: {rv & 0xFFFFFFFF:#x}')
+            raise DtraceIoctlError(what, rv)
         return rv
 
     def enable(self, dof):
-        if len(dof) + 0x40 > 0x10000:
-            raise DtraceError(f'DOF of {len(dof)} bytes needs the upload path')
-        reply = self.request(ioctl_cmd(IOC_ENABLE), struct.pack('<I', 0) + dof)
+        if len(dof) < DOF_HEADER.size:
+            raise DtraceError('Truncated DOF header')
+        _, _, _, stride, count, start, load_size, *_ = DOF_HEADER.unpack_from(dof)
+        if not DOF_HEADER.size <= load_size <= len(dof) or load_size >= DTRACE_DOF_LOAD_LIMIT:
+            raise DtraceError('Invalid DOF load size for the DevKit')
+        # Inline ENABLE puts the DOF four bytes off an eight-byte boundary.
+        # The 3.65 user SETX relocator checks its actual integer-slot address.
+        sections_end = start + count * stride
+        user_relocations = (stride == DOF_SECTION.size and DOF_HEADER.size <= start <= sections_end <= load_size
+                            and any(kind == DOF_SECT_URELHDR and flags & DOF_SECF_LOAD
+                                    for kind, _, flags, _, _, _ in DOF_SECTION.iter_unpack(dof[start:sections_end])))
+        inline = dof[:load_size]
+        if user_relocations or load_size > DTRACEP_INLINE_DOF:
+            for offset in range(0, load_size, DTRACEP_UPLOAD_CHUNK):
+                chunk = inline[offset:offset + DTRACEP_UPLOAD_CHUNK]
+                reply = self.request(CMD_UPLOAD, struct.pack('<II', load_size, len(chunk)) + chunk)
+                if len(reply) < 0x14:
+                    raise DtraceError('Truncated DTRACEP upload acknowledgement')
+                result, = struct.unpack_from('<I', reply, 0x10)
+                if result:
+                    raise DtraceError(f'DOF upload at offset {offset:#x} failed: {result:#010x}')
+            inline = b''
+        # Sony's ENABLE always reserves a DOF header in the request. A staged
+        # program uses a zero flag and an empty inline header.
+        reply = self.request(ioctl_cmd(IOC_ENABLE), bytes(4) + inline + bytes(DOF_HEADER.size))
         return struct.unpack_from('<i', reply, 0x10)[0]
 
-    def eprobe(self, epid):
-        # dtepd_nrecs in is the capacity: the kernel copies at most that many records (libdtrace
-        # asks once for the count, then again); the argument itself stays one record long.
-        arg = EPROBEDESC.pack(epid, 0, 0, 0, 64) + bytes(RECDESC.size)
-        rv, _, data = self.ioctl_data(IOC_EPROBE, arg, echo=False)
-        self.check(f'EPROBE {epid}', rv)
-        if len(data) < EPROBEDESC.size:
-            raise DtraceError(f'EPROBE {epid}: {len(data)} bytes')
-        _, probe, _, size, nrecs = EPROBEDESC.unpack_from(data)
-        recs = [RECDESC.unpack_from(data, EPROBEDESC.size + i * RECDESC.size)
-                for i in range(nrecs)]
-        return probe, size, [(action, rsize, offset) for action, _, rsize, offset, *_ in recs]
+    def status(self):
+        reply = self.request(ioctl_cmd(IOC_STATUS), bytes(4))
+        if len(reply) < 0x14:
+            raise DtraceError('Truncated DTRACEP status reply')
+        result, = struct.unpack_from('<i', reply, 0x10)
+        self.check('STATUS', result)
+        if len(reply) < 0x14 + DTRACE_STATUS.size:
+            raise DtraceError('Truncated native DTrace status')
+        return DtraceStatus(*DTRACE_STATUS.unpack_from(reply, 0x14))
+
+    def probe(self, identifier):
+        rv, raw = self.ioctl(IOC_PROBES, PROBEDESC.pack(identifier, b'', b'', b'', b''))
+        self.check(f'PROBES {identifier}', rv)
+        probe = self.probe_description(raw)
+        if probe['id'] != identifier:
+            raise DtraceError(f'Probe {identifier} is unavailable')
+        return probe
+
+    @staticmethod
+    def probe_description(raw):
+        if len(raw) != PROBEDESC.size:
+            raise DtraceError('Invalid DTRACEP probe descriptor extent')
+        identifier, *parts = PROBEDESC.unpack(raw)
+        strings = [wire_text(part) for part in parts]
+        return dict(zip(('id', 'provider', 'module', 'function', 'name'), (identifier, *strings)))
+
+    @staticmethod
+    def probe_selector(selector):
+        parts = selector.split(':')
+        widths = (64, 64, 128, 64)
+        if len(parts) > len(widths):
+            raise ValueError('A probe selector has at most provider:module:function:name')
+        parts = [''] * (len(widths) - len(parts)) + parts
+        return tuple(wire_name(value, width) for value, width in zip(parts, widths))
+
+    def probes(self, selector):
+        fields = self.probe_selector(selector)
+        command = IOC_PROBEMATCH if any(fields) else IOC_PROBES
+        identifier = 0
+        while True:
+            rv, raw = self.ioctl(command, PROBEDESC.pack(identifier, *fields))
+            if (rv & 0xffffffff) == DTRACE_ESRCH:
+                return
+            self.check('Probe enumeration', rv)
+            probe = self.probe_description(raw)
+            if not max(1, identifier) <= probe['id'] < 0xffffffff:
+                raise DtraceError('DTRACEP probe enumeration did not advance')
+            yield probe
+            identifier = probe['id'] + 1
+
+    def provider(self, name):
+        raw_name = wire_name(name, 64)
+        if not raw_name:
+            raise ValueError('A DTrace provider name is required')
+        rv, raw = self.ioctl(IOC_PROVIDER, PROVIDERDESC.pack(raw_name, *([0] * 18)))
+        self.check(f'PROVIDER {name}', rv)
+        if rv or len(raw) != PROVIDERDESC.size:
+            raise DtraceError('Invalid DTRACEP provider descriptor extent')
+        returned, *fields = PROVIDERDESC.unpack(raw)
+        if returned.rstrip(b'\0') != raw_name:
+            raise DtraceError('DTRACEP returned the wrong provider')
+        attributes = {}
+        for index, part in enumerate(('provider', 'module', 'function', 'name', 'args')):
+            name_id, data_id, dependency = fields[index * 3:index * 3 + 3]
+            if max(name_id, data_id) >= len(STABILITIES) or dependency >= len(DEPENDENCIES):
+                raise DtraceError('Unknown native DTrace provider attribute')
+            attributes[part] = dict(name=STABILITIES[name_id], data=STABILITIES[data_id],
+                                    dependency=DEPENDENCIES[dependency])
+        flags, uid, zone = fields[15:]
+        return dict(name=name, attributes=attributes, privileges=dict(flags=flags, uid=uid, zone=zone))
+
+    def probe_argument(self, identifier, index):
+        if not 0 < identifier < 0xffffffff or not 0 <= index <= 0x7fffffff:
+            raise ValueError('Invalid DTrace probe ID or argument index')
+        arg = PROBEARG.pack(identifier, index, 0, b'', b'')
+        rv, raw = self.ioctl(IOC_PROBEARG, arg)
+        self.check(f'PROBE_ARG {identifier}[{index}]', rv)
+        if rv or len(raw) != PROBEARG.size:
+            raise DtraceError('Invalid DTRACEP probe-argument extent')
+        returned, number, mapping, native_type, translated_type = PROBEARG.unpack(raw)
+        if returned != identifier or number not in (index, -1):
+            raise DtraceError('DTRACEP returned the wrong probe argument')
+        if number == -1:
+            return None
+        if mapping < 0 or b'\0' not in native_type or b'\0' not in translated_type:
+            raise DtraceError('Invalid DTRACEP probe-argument descriptor')
+        return dict(index=index, mapping=mapping, native_type=wire_text(native_type),
+                    translated_type=wire_text(translated_type))
+
+    def probe_arguments(self, identifier):
+        for index in range(MAX_PROBE_ARGUMENTS):
+            argument = self.probe_argument(identifier, index)
+            if argument is None:
+                return
+            yield argument
+
+    def all_probes(self, selector=':::'):
+        fields = self.probe_selector(selector)
+        command = IOC_ALLPROBEMATCH if any(fields) else IOC_ALLPROBES
+        capacity = 0
+        while True:
+            request = PROBELIST.pack(capacity) + PROBEDESC.pack(0, *fields)
+            rv, _, data = self.ioctl_data(command, request, echo=False, errors_with_data=(DTRACE_E2BIG,))
+            error = rv & 0xffffffff
+            if error == DTRACE_ESRCH:
+                return
+            self.check_bulk('Bulk probe enumeration', rv)
+            if len(data) < PROBELIST.size:
+                raise DtraceError('Truncated DTRACEP probe list')
+            count, = PROBELIST.unpack_from(data)
+            if error != DTRACE_E2BIG:
+                break
+            if count <= capacity or PROBELIST.size + (count + 1) * PROBEDESC.size > MAX_PROBE_LIST_BYTES:
+                raise DtraceError('Invalid DTRACEP bulk probe capacity')
+            capacity = count
+        if len(data) != PROBELIST.size + count * PROBEDESC.size:
+            raise DtraceError('Invalid DTRACEP probe list extent')
+        identifier = 0
+        for offset in range(PROBELIST.size, len(data), PROBEDESC.size):
+            probe = self.probe_description(data[offset:offset + PROBEDESC.size])
+            if not identifier < probe['id'] < 0xffffffff:
+                raise DtraceError('DTRACEP bulk probe IDs did not advance')
+            identifier = probe['id']
+            yield probe
+
+    @staticmethod
+    def check_bulk(operation, rv):
+        error = rv & 0xffffffff
+        if rv and error != DTRACE_E2BIG:
+            raise DtraceError(f'{operation}: {describe(error)}')
+
+    def all_eprobes(self, *, metadata=False, include_user_arg=False):
+        probes, records = 0, 0
+        last_extent = 0
+        while True:
+            request = EPROBELIST.pack(probes, records) + bytes(EPROBEDESC.size + RECDESC.size)
+            rv, _, data = self.ioctl_data(IOC_ALLEPROBES, request, echo=False,
+                                         errors_with_data=(DTRACE_E2BIG,))
+            self.check_bulk('Bulk enabled-probe enumeration', rv)
+            if len(data) < EPROBELIST.size:
+                raise DtraceError('Truncated DTRACEP enabled-probe list')
+            count, total_records = EPROBELIST.unpack_from(data)
+            if not rv:
+                break
+            extent = (len(request) + count * (EPROBEDESC.size + RECDESC.size)
+                      + total_records * RECDESC.size)
+            if not last_extent < extent <= MAX_PROBE_LIST_BYTES:
+                raise DtraceError('Invalid DTRACEP bulk enabled-probe capacity')
+            probes, records = count, total_records
+            last_extent = extent
+        offset = EPROBELIST.size
+        layouts = {}
+        seen_records = 0
+        for _ in range(count):
+            if offset + EPROBEDESC.size > len(data):
+                raise DtraceError('Truncated DTRACEP enabled-probe descriptor')
+            epid, probe, user_arg, size, nrecs = EPROBEDESC.unpack_from(data, offset)
+            offset += EPROBEDESC.size
+            end = offset + max(nrecs, 1) * RECDESC.size
+            if not epid or not probe or epid in layouts or nrecs < 0 or end > len(data):
+                raise DtraceError('Invalid DTRACEP enabled-probe descriptor')
+            layout = (probe, size, self.records(data, offset, nrecs, metadata=metadata))
+            layouts[epid] = (*layout, user_arg) if include_user_arg else layout
+            seen_records += nrecs
+            offset = end
+        if offset != len(data) or seen_records != total_records:
+            raise DtraceError('Invalid DTRACEP enabled-probe list extent')
+        return layouts
+
+    def option_dof(self):
+        # The first reply reports the full load size in its DOF header.
+        capacity = DOF_HEADER.size
+        for _ in range(2):
+            header = bytes(40) + struct.pack('<Q', capacity) + bytes(16)
+            rv, _, data = self.ioctl_data(IOC_DOFGET, header, echo=False)
+            self.check('DOF_GET', rv)
+            if rv or len(data) < DOF_HEADER.size:
+                raise DtraceError('Truncated DTRACEP option DOF')
+            required = DOF_HEADER.unpack_from(data)[6]
+            if not DOF_HEADER.size <= required < DTRACE_DOF_LOAD_LIMIT:
+                raise DtraceError('Invalid DTRACEP option DOF size')
+            if required <= capacity:
+                if len(data) != required:
+                    raise DtraceError('Invalid DTRACEP option DOF extent')
+                return data
+            capacity = required
+        raise DtraceError('DTRACEP option DOF changed size during read')
+
+    def process_info(self, pid):
+        if not 0 < pid <= 0xffffffff:
+            raise ValueError('Invalid DTrace PID')
+        reply = self.request(CMD_PROCESS_INFO, struct.pack('<I', pid), tag=0)
+        start = 0x10
+        end = start + PROCESSINFO.size
+        if len(reply) < end + 1:
+            raise DtraceError('Truncated DTRACEP process descriptor')
+        returned, state, parent, fingerprint, affinity, parameter, entry, name, size = (
+            PROCESSINFO.unpack_from(reply, start))
+        if returned == 0:
+            return None
+        if returned != pid or state > 5 or size > 256 or end + size >= len(reply):
+            raise DtraceError('Invalid DTRACEP process descriptor')
+        path = reply[end:end + size]
+        if reply[end + size] or b'\0' in path:
+            raise DtraceError('Invalid DTRACEP process path')
+        return dict(pid=pid, state=state, parent_pid=parent, fingerprint=fingerprint,
+                    cpu_affinity=affinity, parameter=parameter, entry=entry, name=wire_text(name),
+                    path=wire_text(path))
+
+    def module_info(self, pid):
+        if not 0 < pid <= 0xffffffff:
+            raise ValueError('Invalid DTrace PID')
+        reply = self.request(CMD_MODULE_INFO, struct.pack('<I', pid), tag=0)
+        offset = 0x18
+        if len(reply) < offset:
+            raise DtraceError('Truncated DTRACEP module reply')
+        returned, count = struct.unpack_from('<II', reply, 0x10)
+        if returned != pid or count > (len(reply) - offset) // MODULEINFO.size:
+            raise DtraceError('Invalid DTRACEP module list')
+        modules = []
+        for _ in range(count):
+            if offset + MODULEINFO.size > len(reply):
+                raise DtraceError('Truncated DTRACEP module descriptor')
+            (size, modid, sdk, version, module_type, flags, start, _, stop, exit_, name, _,
+             state, fingerprint, nsegments) = MODULEINFO.unpack_from(reply, offset)
+            end = offset + size
+            offset += MODULEINFO.size
+            if end < offset or end > len(reply) or nsegments > (end - offset) // MODULESEGMENT.size:
+                raise DtraceError('Invalid DTRACEP module descriptor extent')
+            segments = []
+            for _ in range(nsegments):
+                stride, permissions, address, memsize, alignment = MODULESEGMENT.unpack_from(reply, offset)
+                if stride < MODULESEGMENT.size or stride > end - offset:
+                    raise DtraceError('Invalid DTRACEP module segment extent')
+                segments.append(dict(permissions=permissions, address=address,
+                                     size=memsize, alignment=alignment))
+                offset += stride
+            module = dict(id=modid, sdk_version=sdk, version=version, type=module_type,
+                          flags=flags, start=start, stop=stop, exit=exit_, name=wire_text(name),
+                          state=state, fingerprint=fingerprint, segments=segments)
+            if end - offset == MODULEUNWIND.size:
+                exidx_start, exidx_end, extab_start, extab_end = MODULEUNWIND.unpack_from(reply, offset)
+                module['unwind'] = dict(exidx_start=exidx_start, exidx_end=exidx_end,
+                                        extab_start=extab_start, extab_end=extab_end)
+            elif end != offset:
+                raise DtraceError('Invalid DTRACEP module unwind extent')
+            modules.append(module)
+            offset = end
+        # The firmware may send only the module records if path lookup fails.
+        if len(reply) - offset >= MODULEPATH.size:
+            for module in modules:
+                if offset + MODULEPATH.size > len(reply):
+                    raise DtraceError('Truncated DTRACEP module path table')
+                size, length = MODULEPATH.unpack_from(reply, offset)
+                start = offset + MODULEPATH.size
+                if size != ((MODULEPATH.size + length + 5) & ~3) or offset + size > len(reply):
+                    raise DtraceError('Invalid DTRACEP module path extent')
+                path = reply[start:start + length]
+                if reply[start + length] or b'\0' in path:
+                    raise DtraceError('Invalid DTRACEP module path')
+                module['path'] = wire_text(path)
+                offset += size
+        if len(reply) - offset >= 8:
+            raise DtraceError('Trailing bytes in DTRACEP module list')
+        return modules
+
+    def format_string(self, identifier):
+        # Firmware 3.65 request 0x3a queries capacity first, then sends the
+        # 16-byte description followed by the terminated format string.
+        def request(capacity):
+            rv, desc, data = self.ioctl_data(IOC_FORMAT, FORMATDESC.pack(0, capacity, identifier), echo=True)
+            self.check(f'FORMAT {identifier}', rv)
+            if len(desc) != FORMATDESC.size:
+                raise DtraceError('Truncated DTRACEP format descriptor')
+            _, size, returned = FORMATDESC.unpack(desc)
+            if returned != identifier or not 0 < size <= 0x10000:
+                raise DtraceError('Invalid DTRACEP format descriptor')
+            return size, data
+
+        size, _ = request(0)
+        returned, data = request(size)
+        if returned != size or len(data) != size or data[-1:] != b'\0' or b'\0' in data[:-1]:
+            raise DtraceError('Invalid DTRACEP format string extent')
+        return data[:-1]
+
+    def eprobe(self, epid, *, metadata=False, include_user_arg=False):
+        # The request stays one record long. Firmware reports the number
+        # of actual actions even when it copies only the requested capacity.
+        capacity = 64
+        for _ in range(2):
+            arg = EPROBEDESC.pack(epid, 0, 0, 0, capacity) + bytes(RECDESC.size)
+            rv, _, data = self.ioctl_data(IOC_EPROBE, arg, echo=False)
+            self.check(f'EPROBE {epid}', rv)
+            if len(data) < EPROBEDESC.size:
+                raise DtraceError(f'EPROBE {epid}: {len(data)} bytes')
+            returned, probe, user_arg, size, nrecs = EPROBEDESC.unpack_from(data)
+            if returned != epid or not 0 <= nrecs <= MAX_ENABLED_RECORDS:
+                raise DtraceError(f'Invalid EPROBE descriptor for {epid}')
+            if nrecs <= capacity:
+                layout = (probe, size, self.records(data, EPROBEDESC.size, nrecs, metadata=metadata))
+                return (*layout, user_arg) if include_user_arg else layout
+            capacity = nrecs
+        raise DtraceError(f'EPROBE {epid} changed while reading the record layout')
+
+    @staticmethod
+    def records(data, start, count, *, metadata=False):
+        if not 0 <= count <= (len(data) - start) // RECDESC.size:
+            raise DtraceError('Invalid DTRACEP record descriptor count')
+        recs = RECDESC.iter_unpack(data[start:start + count * RECDESC.size])
+        if metadata:
+            return [RecordDescriptor(action, size, offset, alignment, fmt, arg, uarg)
+                    for action, _, size, offset, alignment, fmt, arg, uarg in recs]
+        return [(action, size, offset) for action, _, size, offset, *_ in recs]
+
+    def aggdesc(self, aggid, *, metadata=False, include_epid=False):
+        arg = AGGDESC.pack(0, 0, 0, aggid, 0, 0, 64, 0) + bytes(RECDESC.size)
+        rv, _, data = self.ioctl_data(IOC_AGGDESC, arg, echo=False)
+        self.check(f'AGGDESC {aggid}', rv)
+        if len(data) < AGGDESC.size:
+            raise DtraceError(f'AGGDESC {aggid}: {len(data)} bytes')
+        _, _, _, returned, epid, size, count, _ = AGGDESC.unpack_from(data)
+        if returned != aggid:
+            raise DtraceError(f'AGGDESC {aggid} returned descriptor {returned}')
+        layout = size, self.records(data, AGGDESC.size, count, metadata=metadata)
+        return (*layout, epid) if include_epid else layout
+
+    def snapshot(self, cpu, aggregation=False, *, include_oldest=False):
+        arg = BUFDESC.pack(0, cpu, 0, 0, 0, 0, 0)
+        request = IOC_AGGSNAP if aggregation else IOC_BUFSNAP
+        rv, out, data = self.ioctl_data(request, arg, echo=True)
+        if rv < 0:
+            empty = (rv, b'', 0, 0)
+            return (*empty, 0) if include_oldest else empty
+        size, _, errors, drops, _, _, oldest = BUFDESC.unpack(out)
+        if size != len(data):
+            raise DtraceError(f'Invalid DTRACEP snapshot size {size} (received {len(data)})')
+        if oldest > size or oldest % 4:
+            raise DtraceError('Invalid DTRACEP ring snapshot offset')
+        if oldest:
+            data = data[oldest:] + data[:oldest]
+        result = (rv, data, errors, drops)
+        return (*result, oldest) if include_oldest else result
 
     def bufsnap(self, cpu):
-        arg = BUFDESC.pack(0, cpu, 0, 0, 0, 0, 0)
-        rv, out, data = self.ioctl_data(IOC_BUFSNAP, arg, echo=True)
-        if rv < 0:
-            return None, 0, 0
-        size, _, errors, drops, *_ = BUFDESC.unpack(out)
-        return data[:size], errors, drops
+        rv, data, errors, drops = self.snapshot(cpu)
+        return (None if rv < 0 else data), errors, drops
 
 
 def parse_records(data, layouts, byte_size=0):
@@ -611,6 +1108,7 @@ def main():
     print('conf: DIF version %d, %d integer and %d tuple registers, CTF model %d'
           % struct.unpack_from('<4I', conf), file=sys.stderr)
     dof = profile_dof(args.hz, pid, args.bufsize, args.stack_depth, args.registers, args.stack_bytes)
+    next(dt.probes(f'profile:::profile-{args.hz}'), None)
     matched = dt.check('ENABLE', dt.enable(dof))
     print(f'ENABLE matched {matched} probe(s)', file=sys.stderr)
     if not matched:

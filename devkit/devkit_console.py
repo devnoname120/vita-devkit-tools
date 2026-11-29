@@ -37,6 +37,10 @@ power lock (set by the Vita) and a wrong power state refuse a request; the
 status says which.  The CP's own power events print as [POWER] lines.  A suspend
 needs the PC's answer: the tool sends it as Target Manager does.
 
+The SDK lock-screen operations are on-lock-screen, reboot-lock-screen
+and force-reboot-lock-screen. They use the power-key pulse to start
+VitaOS. Stop the direct debug host first when rebooting.
+
 On a retail Vita (retail-cp/: the ported dbgusb and the retail-cp plugin) there
 is no CP board.  --retail reads the Vita's own debug port, 054C:04CD, instead: no CP console,
 and the TTY channels as above once it has connected DfMgr itself.  Power goes to retail-cp
@@ -95,6 +99,7 @@ RETAIL_POWER = {0x80000000: 'reset', 0x00008000: 'reboot', 0x00000000: 'off'}
 POWER_CODES = {
     'off': 0x00000000,          # ask the Vita to shut down; Syscon power-off if nobody answers
     'on': 0x00000100,           # Syscon 0x205 {02}; from standby, a resume
+    'standby': 0x00000200,      # ask VitaOS to enter standby
     'reboot': 0x00008000,       # as off, then an automatic power-on
     'syscon-off': 0x00008001,   # Syscon 0x205 {00}
     'cycle': 0x00008002,        # Syscon power-off, the off edge, then power-on
@@ -102,6 +107,7 @@ POWER_CODES = {
     'reset': 0x80000000,        # the reset pulse on F0021; the Vita ends off
     'force-off': 0xA0000000,    # Syscon power-off without asking the Vita
 }
+LOCK_SCREEN_OPERATIONS = ('on-lock-screen', 'reboot-lock-screen', 'force-reboot-lock-screen')
 # 4/3 statuses
 POWER_STATUS = {
     0: 'accepted',
@@ -115,6 +121,16 @@ POWER_STATUS = {
 POWER_STATE = {0x100: 'on', 0: 'off', 0x200: 'standby', 1: 'unknown (Syscon link gated)',
                0x2009: 'unknown state'}
 WAIT_STATES = {'on': 0x100, 'off': 0, 'standby': 0x200}
+
+
+def lock_screen_steps(operation, state):
+    """Expand the SDK's lock-screen power operations into CP requests."""
+    if operation == 'on-lock-screen' and state == WAIT_STATES['on']:
+        return []
+    boot = [('power', POWER_CODES['on-key']), ('wait', 'on')]
+    if operation == 'force-reboot-lock-screen' or (operation == 'reboot-lock-screen' and state != 0):
+        boot[:0] = [('power', POWER_CODES['syscon-off']), ('wait', 'off')]
+    return boot
 
 # Framebuffer formats (DRM fourccs) -> (bytes per pixel, byte offsets of R, G, B)
 FB_FORMATS = {
@@ -183,8 +199,8 @@ def tsmp(kind, code, tag, data=b''):
                        PROTOCOL_TSMP, 0) + payload
 
 
-def write_png(path, width, height, stride, fourcc, data):
-    """Writes an RGB PNG of a framebuffer in one of FB_FORMATS."""
+def png_bytes(width, height, stride, fourcc, data):
+    """Encode an RGB PNG from a framebuffer in one of FB_FORMATS."""
     size, r, g, b = FB_FORMATS[fourcc]
     row = width * size
     pixels = b''.join(data[y * stride:y * stride + row] for y in range(height))
@@ -205,11 +221,14 @@ def write_png(path, width, height, stride, fourcc, data):
         return (struct.pack('>I', len(body)) + kind + body +
                 struct.pack('>I', zlib.crc32(kind + body)))
 
+    return (b'\x89PNG\r\n\x1a\n' +
+            chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+
+
+def write_png(path, width, height, stride, fourcc, data):
     with open(path, 'wb') as out:
-        out.write(b'\x89PNG\r\n\x1a\n')
-        out.write(chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)))
-        out.write(chunk(b'IDAT', zlib.compress(raw, 6)))
-        out.write(chunk(b'IEND', b''))
+        out.write(png_bytes(width, height, stride, fourcc, data))
 
 
 def power_code(text):
@@ -290,7 +309,7 @@ class Steps:
         if self.started is not None and now - self.started > self.timeout:
             what = {'probe': 'dfcpm to answer',
                     'power': lambda: f'the answer to {power_name(arg)}',
-                    'state': 'the power state',
+                    'state': 'the power state', 'lock-screen': 'the power state',
                     'wait': lambda: f'the Vita to be {arg}'}[step]
             what = what() if callable(what) else what
             self.fail(f'gave up after {self.timeout:g} s waiting for {what}')
@@ -303,7 +322,7 @@ class Steps:
             if step == 'power':
                 self.send(2, struct.pack('<I', arg), now)
                 return
-        if step in ('probe', 'state', 'wait') and now >= self.next_query:
+        if step in ('probe', 'state', 'wait', 'lock-screen') and now >= self.next_query:
             if self.pending is None or now - self.pending[2] >= self.RETRY:
                 self.send(0, b'', now)
                 self.next_query = now + (self.POLL if step == 'wait' else self.RETRY)
@@ -335,6 +354,16 @@ class Steps:
             note(f'power: {arg} after {elapsed:.1f} s')
         elif step == 'state':
             note(f'power: state {POWER_STATE.get(value, "0x%x" % value)}')
+        elif step == 'lock-screen':
+            # SDK psp2tm 3.60 uses the F0023 pulse for PowerOnAndGotoLockScreen.
+            # Its reboot paths use 0x8001 first, with an off-state shortcut on normal reboot.
+            boot = lock_screen_steps(arg, value)
+            if not boot:
+                note('power: state on')
+            self.steps[:1] = boot
+            self.started = None
+            self.tick(now)
+            return
         elif step == 'probe':
             note(f'power: dfcpm answers after {elapsed:.1f} s; state '
                  f'{POWER_STATE.get(value, "0x%x" % value)}')
@@ -593,12 +622,12 @@ class LinkLost(Exception):
 class UsbLink:
     """The DevKit's mini-USB port: the CP board's 054C:0432 gadget."""
 
-    def __init__(self, vendor, product):
+    def __init__(self, vendor, product, *, device=None):
         import usb.core
         import usb.util
 
         self.usb = usb
-        self.device = usb.core.find(idVendor=vendor, idProduct=product)
+        self.device = device if device is not None else usb.core.find(idVendor=vendor, idProduct=product)
         self.ok = self.device is not None
         if not self.ok:
             return
@@ -632,6 +661,7 @@ class UsbLink:
         # The IN endpoint is read all the time, as Target Manager does: the Vita's dbgusb
         # takes no OUT transfer while an IN transfer of its own waits for the PC.
         self.received = queue.Queue()
+        self.cp_buffer = bytearray()
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.read_endpoint, daemon=True)
         self.thread.start()
@@ -672,11 +702,60 @@ class UsbLink:
 
 
 
+def cp_replies(protocol, request, timeout=5.0, *, on_packet=None, link=None):
+    """Send a CP request and yield frames from that protocol until the caller closes the iterator."""
+    size = HEADER.size + len(request)
+    if size > PACKET_MAX:
+        raise ValueError(f'CP packet of {size} bytes is too large')
+    owns_link = link is None
+    if owns_link:
+        link = UsbLink(USB_VENDOR, USB_PRODUCT)
+    if not link.ok:
+        raise OSError('The DevKit CP USB cable is missing')
+    try:
+        link.write(HEADER.pack(HEADER_MAGIC << 24 | size, NODE_PC, NODE_CP, protocol, 0) + request)
+        if on_packet is not None:
+            on_packet(True, size)
+        buffer = link.cp_buffer
+        deadline = time.monotonic() + timeout
+        while True:
+            for src, _, received, reply in packets(buffer):
+                if on_packet is not None:
+                    on_packet(False, HEADER.size + len(reply))
+                if src == NODE_CP and received == protocol:
+                    yield reply
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            buffer.extend(link.read(remaining))
+        raise TimeoutError(f'CP did not reply on protocol {protocol:#x}')
+    finally:
+        if owns_link:
+            link.close()
+
+
+def cp_exchange(protocol, request, expected, timeout=5.0, *, on_packet=None, link=None):
+    """Return a matching CP reply. An existing link may be reused by sequential requests."""
+    replies = cp_replies(protocol, request, timeout, on_packet=on_packet, link=link)
+    try:
+        for reply in replies:
+            if len(reply) >= len(expected) + 4 and reply.startswith(expected):
+                return reply
+    finally:
+        replies.close()
+
+
 def step(kind, parse=None):
     """An argparse type that tags a value with its step kind, so all steps keep their order."""
     def convert(text):
         return (kind, parse(text) if parse else text)
     return convert
+
+
+def power_step(text):
+    if text in LOCK_SCREEN_OPERATIONS:
+        return 'lock-screen', text
+    return 'power', power_code(text)
 
 
 def wait_state(text):
@@ -709,8 +788,8 @@ def drain(console, link):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__.split('\n\n')[0],
-        epilog='Power codes: ' + ', '.join(f'{name} (0x{code:x})'
-                                           for name, code in POWER_CODES.items()))
+        epilog='Power codes: ' + ', '.join(f'{name} (0x{code:x})' for name, code in POWER_CODES.items())
+        + '. SDK lock-screen operations: ' + ', '.join(LOCK_SCREEN_OPERATIONS))
     parser.add_argument('--log', type=argparse.FileType('wb'),
                         help='write the text here too; an existing file is wiped')
     parser.add_argument('--raw', type=argparse.FileType('ab'),
@@ -723,8 +802,8 @@ def main():
     parser.add_argument('--vid', type=lambda t: int(t, 0), default=USB_VENDOR)
     parser.add_argument('--pid', type=lambda t: int(t, 0))
     parser.add_argument('--power', dest='steps', action='append', metavar='CODE',
-                        type=step('power', power_code),
-                        help='send dfcpm this power request and wait for its answer '
+                        type=power_step,
+                        help='send a CP power request or run an SDK lock-screen operation '
                              '(repeatable; codes below)')
     parser.add_argument('--state', dest='steps', action=StateStep, nargs=0,
                         help='print the power state dfcpm reports')
@@ -736,6 +815,8 @@ def main():
     parser.add_argument('--follow', action='store_true',
                         help='after the steps, keep printing the console')
     args = parser.parse_args()
+    if args.retail and any(kind == 'lock-screen' for kind, _ in (args.steps or ())):
+        parser.error('SDK lock-screen operations require a DevKit CP')
 
     try:
         import usb.core  # noqa: F401
