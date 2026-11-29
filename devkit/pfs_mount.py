@@ -163,9 +163,10 @@ def network_files(host, port, unit, hardware_id, power):
 
 
 class Filesystem:
-    """Translate serial FUSE callbacks to one native filesystem session."""
+    """Translate filesystem operations to one serial native RDRFP session."""
 
     use_ns = True
+    supports_fsync = False
 
     def __init__(self, device, root=None, *, open_device=None, reconnect=False):
         self._device = device
@@ -176,6 +177,7 @@ class Filesystem:
         self.handles = {}
         self.file_ids = count(1)
         self.failed = False
+        self.generation = 0
         if self.root is not None:
             name, colon, path = self.root.partition(':')
             valid_path = colon and name and ('/' not in name) and (not path or path.startswith('/'))
@@ -219,6 +221,7 @@ class Filesystem:
         session, self.session = self.session, None
         self._device = None
         self.handles.clear()
+        self.generation += 1
         if session is not None:
             with suppress(OSError, ValueError):
                 session.close()
@@ -282,6 +285,7 @@ class Filesystem:
         if is_directory and (mode & OWNER_READ_WRITE):
             mode |= stat.S_IXUSR
         return dict(st_mode=mode, st_size=info['size'], st_nlink=2 if is_directory else 1,
+                    st_ino=info.get('file_id', 0), st_dev=info.get('device', 0),
                     st_uid=os.getuid(), st_gid=os.getgid(), st_blksize=4096,
                     st_blocks=(info['size'] + 511) // 512,
                     st_atime=unix_time(info['atime_us']), st_mtime=unix_time(info['mtime_us']),
@@ -304,12 +308,17 @@ class Filesystem:
             raise filesystem_error(errno.ENOTDIR)
         return DIRECTORY_HANDLE
 
-    def readdir(self, path, _fh):
+    def directory_entries(self, path):
+        """Names plus native metadata, retained for NFS READDIRPLUS."""
         native = self.remote(path)
         if native is None:
-            return ['.', '..', *sorted(self.devices())]
+            return [(name, None) for name in ('.', '..', *sorted(self.devices()))]
         listing = self.request(self.device.listdir, native)
-        return ['.', '..', *(row['name'] for row in listing['entries'] if row['name'] not in ('.', '..'))]
+        return [('.', None), ('..', None),
+                *((row['name'], row) for row in listing['entries'] if row['name'] not in ('.', '..'))]
+
+    def readdir(self, path, _fh):
+        return [name for name, _ in self.directory_entries(path)]
 
     def releasedir(self, _path, _fh):
         return 0
@@ -440,7 +449,7 @@ class Filesystem:
             session.close()
 
 
-def mount(filesystem, mountpoint, read_only):
+def mount_fuse(filesystem, mountpoint, read_only):
     try:
         from mfusepy import FUSE, fuse_version_major
     except ImportError as error:
@@ -484,6 +493,16 @@ def mount(filesystem, mountpoint, read_only):
     PfsFuse(filesystem, os.fspath(mountpoint), **options)
 
 
+def mount(filesystem, mountpoint, read_only, backend='auto'):
+    if backend == 'auto':
+        backend = 'nfs' if sys.platform == 'darwin' else 'fuse'
+    if backend == 'nfs':
+        from pfs_nfs import mount_nfs
+        mount_nfs(filesystem, mountpoint, read_only)
+    else:
+        mount_fuse(filesystem, mountpoint, read_only)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', nargs='?', type=Path, help='deci4p_host.py --control socket')
@@ -499,6 +518,8 @@ def main():
     parser.add_argument('--boot-timeout', type=float, default=60.0, help='seconds to wait for an on-access boot')
     parser.add_argument('--root', metavar='VITA_PATH', help='mount one Vita directory instead of the device list')
     parser.add_argument('--read-only', action='store_true')
+    parser.add_argument('--backend', choices=('auto', 'fuse', 'nfs'), default='auto',
+                        help='mount frontend (auto: native NFSv3 on macOS, FUSE on other systems)')
     args = parser.parse_args()
 
     network = args.host is not None or args.target is not None
@@ -530,7 +551,7 @@ def main():
         try:
             if network and not args.power_on:
                 filesystem.device
-            mount(filesystem, mountpoint, args.read_only)
+            mount(filesystem, mountpoint, args.read_only, args.backend)
         finally:
             filesystem.destroy('/')
 

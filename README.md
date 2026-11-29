@@ -1305,6 +1305,57 @@ python3 devkit/pfs_mount.py "$SOCK" ./vita-data --root ux0:/data
 The command runs in the foreground. Use `fusermount3 -u ./vita-data` from
 another shell to unmount and release the RDRFP connection.
 
+On **macOS**, the same command automatically uses the built-in NFSv3 client.
+It needs only Python and macOS's `mount_nfs`: there is no macFUSE/FUSE-T
+installation or kernel extension. A small server runs on a random TCP
+port on `127.0.0.1` and translates NFS requests into the same RDRFP file
+operations. NFS stays on the Mac; the Vita connection remains USB or the
+existing TCP relay. Use an empty mount directory:
+
+```sh
+mkdir -p "$HOME/vita-data"
+python3 devkit/pfs_mount.py "$SOCK" "$HOME/vita-data" --backend nfs --root ux0:/data
+# From another shell:
+diskutil unmount "$HOME/vita-data"
+```
+
+`--backend auto` is the default: NFS on macOS and FUSE on Linux.
+`--backend fuse` explicitly selects the existing FUSE frontend. The NFS
+frontend supports `--root`, `--read-only`, `--host`, `--target` and
+`--power-on` with the same connection handling as FUSE. Ctrl-C or SIGTERM
+requests an unmount. If files are still open and unmounting is refused,
+the server keeps running; close the files and retry Ctrl-C.
+
+The NFS mount supports file/directory reads, writes, creation, removal,
+renaming, truncation, owner permission bits and timestamps. It retains
+native metadata from directory replies for READDIRPLUS. File handles
+follow renames made through the mount; replacement and reconnects make
+old handles stale. Reopen files after a DevKit power cycle. File locking
+is local to applications on this Mac; Vita applications do not share
+those locks. RDRFP has no symlink, hard-link, ownership or extended
+attribute operations, so these requests remain unsupported.
+
+Metadata caches expire within one second and negative-name caching is
+disabled, so changes made by Vita applications can become visible without
+remounting. There is no persistent file-content cache in this server.
+
+**Write durability:** RDRFP acknowledges writes but has no durable-sync
+command. The NFS server returns `UNSTABLE` for ordinary writes and
+`NFS3ERR_NOTSUPP` for synchronous WRITE and COMMIT requests, preserving
+that limitation. On the tested macOS client, ordinary writes and copies
+work, and `fsync()` can return success despite COMMIT returning NOTSUPP.
+An application reporting a successful save therefore does not establish
+that the Vita has flushed its storage before a power loss. `--read-only`
+is available for inspection-only mounts.
+
+The NFS wire tests use a temporary local RDRFP-shaped fixture. The optional
+native-client tests mount that fixture with macOS's real kernel client;
+they do not connect to a DevKit:
+
+```sh
+PSP2_NFS_MOUNT_TEST=1 python3 -m unittest discover -s razor/tests -p test_pfs_nfs.py -v
+```
+
 Use `--host HOST` or `--target NAME` to mount directly through an SDK TCP
 host. `--power-on` lets you mount while the DevKit is off. The first
 directory listing or file access wakes the kit. Root metadata and capacity
