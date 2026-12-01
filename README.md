@@ -1258,6 +1258,21 @@ reports `ux0:` and the `Memory Card:` virtual view. It accepts `ux0:/data/`
 and denies explicit `ur0:` requests. The CP mini-USB link provides power
 and console access. RDRFP uses the DevKit's direct USB data link.
 
+RDRFP does not need an application on the Vita, so it can be used while a
+title runs. Listing, reading, creating, writing and deleting files under
+`ux0:/data` did not suspend or close a running title on the tested DevKit,
+and the title saw the new files on its next `sceIoOpen`. Use the control
+socket of the `deci4p_host.py` that already owns the USB link (for example
+the one serving `host0:` for the running title); a second host cannot claim
+the same USB device. `app_data.py` and `pfs_mount.py` open their own RDRFP
+pipe on that socket and leave the other clients alone.
+
+```sh
+python3 devkit/app_data.py "$SOCK" put flag.txt ux0:/data/mygame/flag.txt
+python3 devkit/app_data.py "$SOCK" get ux0:/data/mygame/log.txt ./log.txt
+python3 devkit/app_data.py "$SOCK" unlink ux0:/data/mygame/flag.txt
+```
+
 Use `put LOCAL PATH` to upload a new file.
 It uses exclusive creation and removes a partial upload if the transfer
 fails. The CLI also supports `mkdir`, `rename`, `truncate`, `chstat`,
