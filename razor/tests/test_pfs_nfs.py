@@ -116,7 +116,10 @@ class LocalDevice:
         self.path(native).unlink()
 
     def rename(self, source, destination):
-        self.path(source).replace(self.path(destination))
+        src, dst = self.path(source), self.path(destination)
+        if os.name == 'nt' and src.is_dir() and dst.is_dir():
+            dst.rmdir()
+        src.replace(dst)
 
 
 class SyncFilesystem(Filesystem):

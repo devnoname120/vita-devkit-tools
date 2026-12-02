@@ -96,26 +96,36 @@ def console_rows(source, selection, follow=False, *, pid=None, name=None, patter
                           pattern=pattern, replacement=replacement)
 
 
+class _InterruptibleSocketReader:
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = bytearray()
+
+    def readline(self):
+        while True:
+            nl = self.buf.find(b'\n')
+            if nl >= 0:
+                line = bytes(self.buf[:nl + 1]).decode('utf-8', 'replace')
+                del self.buf[:nl + 1]
+                return line
+            if not select.select([self.sock], [], [], 0.1)[0]:
+                continue
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                if self.buf:
+                    line = bytes(self.buf).decode('utf-8', 'replace')
+                    self.buf.clear()
+                    return line
+                return ''
+            self.buf.extend(chunk)
+
+
 @contextmanager
 def subscribed_console(path, *, from_index=None):
     options = {} if from_index is None else dict(from_index=from_index)
     with subscribe(path, 'console', **options) as sock:
         if os.name == 'nt':
-            def lines():
-                buf = bytearray()
-                while True:
-                    if not select.select([sock], [], [], 0.1)[0]:
-                        continue
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        if buf:
-                            yield buf.decode('utf-8', 'replace')
-                        return
-                    buf.extend(chunk)
-                    while (nl := buf.find(b'\n')) >= 0:
-                        yield bytes(buf[:nl + 1]).decode('utf-8', 'replace')
-                        del buf[:nl + 1]
-            yield read_console_records(lines())
+            yield read_console_records(_InterruptibleSocketReader(sock))
         else:
             with sock.makefile(encoding='utf-8') as stream:
                 yield read_console_records(stream)

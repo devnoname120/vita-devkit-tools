@@ -849,7 +849,7 @@ class TargetReportsTests(unittest.TestCase):
                 completed = fixture.submit(serve, listener)
                 result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(owner),
                                          '--sdk-quoting', 'interactive'], input=words, capture_output=True,
-                                        text=True, timeout=8)
+                                        text=True, encoding='utf-8', timeout=8)
                 completed.result(5)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.replace('tm-reports> ', ''), '')
@@ -893,7 +893,7 @@ class TargetReportsTests(unittest.TestCase):
                 completed = fixture.submit(serve, listener)
                 result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(owner),
                                          '--sdk-quoting', 'interactive'], input=words, capture_output=True,
-                                        text=True, timeout=8)
+                                        text=True, encoding='utf-8', timeout=8)
                 completed.result(5)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.replace('tm-reports> ', ''), '')
