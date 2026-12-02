@@ -28,14 +28,19 @@ then exits, or keeps printing the console with --follow:
     devkit/devkit_console.py --power reset --wait off --power on --wait on --follow
     devkit/devkit_console.py --power cycle --follow            # off, then on again
 
-Codes (a number is sent as it is): off asks the Vita to shut down and falls
-back to Syscon power-off; syscon-off powers off through Syscon at once; on
-powers on (or resumes); on-key powers on with the power-key pulse; cycle and
-reboot power off and on again; reset pulses Ernie's reset line and leaves the
-Vita off; force-off is Syscon power-off without the Vita's shutdown.  dfcpm's
-power lock (set by the Vita) and a wrong power state refuse a request; the
-status says which.  The CP's own power events print as [POWER] lines.  A suspend
-needs the PC's answer: the tool sends it as Target Manager does.
+Codes (a number is sent as it is): off asks the Vita to shut down (dfcpm falls
+back to Syscon power-off if VitaOS does not answer, and when waiting for off
+this tool also falls back to force-off if VitaOS rejects suspending — e.g. due
+to a crashed process stopped in DBGP — or if the wait times out; pass
+--no-force-fallback to disable); syscon-off powers off through Syscon at once;
+on powers on (or resumes); on-key powers on with the power-key pulse; cycle
+hard-cycles through Syscon and reboot asks VitaOS to reboot (falling back to
+cycle when waiting, unless --no-force-fallback); reset pulses Ernie's reset
+line and leaves the Vita off; force-off is Syscon power-off without the Vita's
+shutdown.  dfcpm's power lock (set by the Vita) and a wrong power state refuse a
+request; the status says which.  The CP's own power events print as [POWER]
+lines.  A suspend needs the PC's answer: the tool sends it as Target Manager
+does.
 
 The SDK lock-screen operations are on-lock-screen, reboot-lock-screen
 and force-reboot-lock-screen. They use the power-key pulse to start
@@ -149,6 +154,7 @@ POWER_EVENTS = {
     0x181: 'standby',
     0x300: 'power-on timed out',
     0x301: 'resume timed out',
+    0x380: 'power-off failed',
 }
 
 
@@ -262,16 +268,25 @@ class Steps:
 
     POLL = 0.25
     RETRY = 1.0
+    FALLBACK_POWER = {
+        POWER_CODES['off']: POWER_CODES['force-off'],
+        POWER_CODES['reboot']: POWER_CODES['cycle'],
+    }
 
-    def __init__(self, steps, timeout):
+    def __init__(self, steps, timeout, *, force_fallback=True):
         self.steps = [('probe', None)] + list(steps)
         self.timeout = timeout
+        self.force_fallback = force_fallback
         self.write = None
         self.tag = 0x50570000       # 'PW'
         self.pending = None         # (tag, answer code, sent at)
         self.started = None         # when the current step began
         self.next_query = 0.0
         self.failed = False
+        self.last_power = None      # last accepted power code
+        self.fallback_used = False
+        self.rejected_reason = None
+        self._console_bufs = {}
 
     @property
     def finished(self):
@@ -301,25 +316,90 @@ class Steps:
         self.pending = (self.tag, code + 1, now)
         self.write(tsmp(4, code, self.tag, data))
 
+    def _fallback_code(self, step, arg):
+        if step != 'wait' or self.fallback_used:
+            return None
+        if self.last_power == POWER_CODES['off'] and arg == 'off':
+            return POWER_CODES['force-off']
+        if self.last_power == POWER_CODES['reboot'] and arg in ('off', 'on'):
+            return POWER_CODES['cycle']
+        return None
+
+    def _graceful_active(self):
+        if self.finished or not self.steps or self.fallback_used:
+            return False
+        step, arg = self.steps[0]
+        if step == 'power' and arg in self.FALLBACK_POWER:
+            return True
+        return self._fallback_code(step, arg) is not None
+
+    def observe_rejection(self, reason):
+        if self._graceful_active() and self.rejected_reason is None:
+            self.rejected_reason = reason
+
+    def observe_console(self, channel, text):
+        """Watch KTTY/CP output for VitaOS rejecting a graceful suspend/shutdown."""
+        if self.finished:
+            return
+        buf = self._console_bufs.get(channel, '') + text.decode('utf-8', 'replace')
+        lines = buf.split('\n')
+        tail = lines.pop()
+        for raw in lines:
+            line = raw.strip()
+            if 'reject suspending' in line.lower():
+                self.observe_rejection(line)
+        if 'reject suspending' in tail.lower():
+            self.observe_rejection(tail.strip())
+            tail = ''
+        elif len(tail) > 4096:
+            tail = tail[-1024:]
+        self._console_bufs[channel] = tail
+
+    def _trigger_fallback(self, fallback, message):
+        note(f'power: {message}; falling back to {power_name(fallback)}')
+        self.fallback_used = True
+        self.rejected_reason = None
+        self.pending = None
+        self.started = None
+        self.steps.insert(0, ('power', fallback))
+
     def tick(self, now):
         """Advance the current step; also called while detached, for its deadline."""
         if self.finished:
             return
         step, arg = self.steps[0]
+        if step == 'wait' and self.rejected_reason is not None:
+            reason = self.rejected_reason
+            self.rejected_reason = None
+            fallback = self._fallback_code(step, arg)
+            if self.force_fallback and fallback is not None:
+                self._trigger_fallback(fallback, f'{power_name(self.last_power)} rejected by VitaOS ({reason})')
+                step, arg = self.steps[0]
+            else:
+                self.fail(f'{power_name(self.last_power)} rejected by VitaOS ({reason})')
+                return
         if self.started is not None and now - self.started > self.timeout:
-            what = {'probe': 'dfcpm to answer',
-                    'power': lambda: f'the answer to {power_name(arg)}',
-                    'state': 'the power state', 'lock-screen': 'the power state',
-                    'wait': lambda: f'the Vita to be {arg}'}[step]
-            what = what() if callable(what) else what
-            self.fail(f'gave up after {self.timeout:g} s waiting for {what}')
-            return
+            fallback = self._fallback_code(step, arg)
+            if self.force_fallback and fallback is not None:
+                self._trigger_fallback(
+                    fallback,
+                    f'timed out after {self.timeout:g} s waiting for the Vita to be {arg}')
+                step, arg = self.steps[0]
+            else:
+                what = {'probe': 'dfcpm to answer',
+                        'power': lambda: f'the answer to {power_name(arg)}',
+                        'state': 'the power state', 'lock-screen': 'the power state',
+                        'wait': lambda: f'the Vita to be {arg}'}[step]
+                what = what() if callable(what) else what
+                self.fail(f'gave up after {self.timeout:g} s waiting for {what}')
+                return
         if self.write is None:
             return
         if self.started is None:
             self.started = now
             self.next_query = now
             if step == 'power':
+                self.rejected_reason = None
                 self.send(2, struct.pack('<I', arg), now)
                 return
         if step in ('probe', 'state', 'wait', 'lock-screen') and now >= self.next_query:
@@ -348,6 +428,9 @@ class Steps:
             if value != 0:
                 self.failed = True
                 return
+            self.last_power = arg
+            if arg in self.FALLBACK_POWER:
+                self.fallback_used = False
         elif step == 'wait':
             if value != WAIT_STATES[arg]:
                 return
@@ -422,6 +505,12 @@ class RetailSteps:
         note(f'power: {self.sent} sent again ({why})')
 
     def answer(self, payload, now):
+        pass
+
+    def observe_console(self, channel, text):
+        pass
+
+    def observe_rejection(self, reason):
         pass
 
     def fail(self, text):
@@ -509,8 +598,11 @@ class Console:
                 self.power.answer(payload, time.monotonic())
             elif protocol == PROTOCOL_CP_CONSOLE:
                 text = tty_text(payload)
-                if text and not self.quiet_cp:
-                    self.emit('CP', text)
+                if text:
+                    if self.power:
+                        self.power.observe_console('CP', text)
+                    if not self.quiet_cp:
+                        self.emit('CP', text)
             elif protocol & 0xFFFF0000 == TTY_FAMILY:
                 text = tty_text(payload)
                 if text:
@@ -518,7 +610,10 @@ class Console:
             elif protocol & 0xFFFFFFFC == KERNEL_TTY:
                 text = tty_text(payload)
                 if text:
-                    self.emit(f'KTTY{protocol & 3}', text)
+                    channel = f'KTTY{protocol & 3}'
+                    if self.power:
+                        self.power.observe_console(channel, text)
+                    self.emit(channel, text)
 
     def connect(self, now):
         """Retail: connect DfMgr, again every 3 s until it replays its protocols.
@@ -565,6 +660,8 @@ class Console:
                 self.write(dcmp(NODE_VITA_SDIO, 0, 6, struct.pack('<BBH', kind, unit, 0)))
                 self.emit('POWER', f'status (0x{value:x}) unit {unit}: answered 0/6 kind {kind}\n'.encode())
                 return
+            if subject == 0x80 and state == 3 and self.power:
+                self.power.observe_rejection('CP reported power-off failed (0x380)')
             self.emit('POWER', f'{POWER_EVENTS.get(value, "status")} (0x{value:x})\n'.encode())
             return
         if (kind, code) == (2, 4) and self.reopen and len(payload) >= 8:
@@ -813,6 +910,9 @@ def main():
                         help='poll the power state until it is on, off or standby')
     parser.add_argument('--timeout', type=float, default=30.0, metavar='SECONDS',
                         help='give up on a step after this long without progress (default 30)')
+    parser.add_argument('--no-force-fallback', action='store_true',
+                        help='do not fall back from off/reboot to force-off/cycle when VitaOS '
+                             'rejects suspending or the wait times out')
     parser.add_argument('--follow', action='store_true',
                         help='after the steps, keep printing the console')
     args = parser.parse_args()
@@ -826,7 +926,8 @@ def main():
 
     if args.pid is None:
         args.pid = RETAIL_PRODUCT if args.retail else USB_PRODUCT
-    power = (RetailSteps if args.retail else Steps)(args.steps, args.timeout) if args.steps else None
+    power = (RetailSteps(args.steps, args.timeout) if args.retail
+             else Steps(args.steps, args.timeout, force_fallback=not args.no_force_fallback)) if args.steps else None
     announced = False
     while True:
         try:

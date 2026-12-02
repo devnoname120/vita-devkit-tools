@@ -197,8 +197,18 @@ class CliPackagingTests(unittest.TestCase):
 
         # Power verb translation for DevKit vs Retail
         self.assertEqual(cli.translate_power_args(['state']), ['--state'])
+        self.assertEqual(cli.translate_power_args(['off']), ['--power', 'off', '--wait', 'off'])
+        self.assertEqual(cli.translate_power_args(['off', '--timeout', '15']),
+                         ['--power', 'off', '--wait', 'off', '--timeout', '15'])
+        self.assertEqual(cli.translate_power_args(['off', '--no-wait']), ['--power', 'off'])
+        self.assertEqual(cli.translate_power_args(['off', '--no-wait', '--timeout', '5']),
+                         ['--power', 'off', '--timeout', '5'])
+        self.assertEqual(cli.translate_power_args(['off', '--wait', 'off']),
+                         ['--power', 'off', '--wait', 'off'])
+        self.assertEqual(cli.translate_power_args(['off', '--follow']), ['--power', 'off', '--follow'])
         self.assertEqual(cli.translate_power_args(['cycle', '--timeout', '5']), ['--power', 'cycle', '--timeout', '5'])
         self.assertEqual(cli.translate_power_args(['state'], retail=True), ['--retail', '--state'])
+        self.assertEqual(cli.translate_power_args(['off'], retail=True), ['--retail', '--power', 'off'])
         self.assertEqual(cli.translate_power_args(['reset', '--timeout', '200'], retail=True),
                          ['--retail', '--power', 'reset', '--timeout', '200'])
         with self.assertRaisesRegex(SystemExit, 'DevKit CP board'):

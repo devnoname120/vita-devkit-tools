@@ -1235,6 +1235,8 @@ class LoadpClient:
         self.queue = []
         self.when_idle = None
         self.last = 'nothing launched'
+        self.live_pids = set()
+        self.on_process_end = None
 
     def request(self, payload, text, reply=None, path=''):
         self.queue.append((payload, text, reply, path))
@@ -1287,6 +1289,9 @@ class LoadpClient:
             if opcode in (0x81, 0x82):
                 self.last = f'pid {words[0]:#x} {name.split()[1]}' + (
                     f' status {words[1]:#x}' if opcode == 0x81 else '')
+                self.live_pids.discard(words[0])
+                if self.on_process_end is not None:
+                    self.on_process_end(words[0])
             return
         result = words[0]
         text = LOADP_RESULTS.get(result) or error_name(result) or 'error'
@@ -1308,6 +1313,8 @@ class LoadpClient:
             state = ('created suspended' if opcode == LOADP_CREATE_PROCESS + 1 and self.waiting_create_only
                      else 'running')
             self.last = f'pid {pid:#x} {state}' if pid is not None else f'failed {result:#x} ({text})'
+            if pid is not None:
+                self.live_pids.add(pid)
         if self.waiting is not None and opcode == self.waiting + 1:
             if self.reply is not None and echo != self.waiting:
                 return
@@ -1325,6 +1332,7 @@ class LoadpClient:
         self.waiting_create_only = False
         self.reply = None
         self.queue.clear()
+        self.live_pids.clear()
 
 
 PROTOCOL_DBGP = 0x00020000
@@ -1401,6 +1409,7 @@ class DbgpClient:
         self.completed = None
         self.when_idle = None
         self.console_snapshot_timed_out = False
+        self.stopped_pids = {}
 
     def refresh_console_processes(self, now):
         self.job = ConsoleProcessJob(now + 2)
@@ -1540,6 +1549,56 @@ class DbgpClient:
                         success=native_result == result == 0 and 'error' not in job.outcome,
                         detach_result=result, **job.outcome)
 
+    def _handle_system_notice(self, opcode, body):
+        if opcode in (0xc8, 0xca):
+            try:
+                notice = lifecycle_notice(opcode, body)
+            except ValueError:
+                return
+            if notice is not None:
+                self.stopped_pids.pop(notice['pid'], None)
+            return
+        if opcode != 0xc0:
+            return
+        try:
+            notice = lifecycle_notice(0xc0, body)
+        except ValueError:
+            notice = None
+        if notice is not None:
+            pid = notice['pid']
+            self.stopped_pids[pid] = notice
+            if self.job is not None:
+                return
+            proc = notice['process']
+            tid = notice['tid']
+            name = proc.get('name') or ''
+            thread = next((t for t in notice['threads'] if t['thread_id'] == tid), None)
+            t_reason = thread['stop_reason'] if thread is not None else None
+            if t_reason and t_reason.get('code'):
+                reason_code = t_reason['code']
+                reason_name = t_reason.get('sdk_name')
+            else:
+                p_reason = proc['stop_reason']
+                reason_code = p_reason['reason']
+                reason_name = p_reason.get('sdk_name')
+            reason_text = f'{reason_name} ({reason_code:#x})' if reason_name else f'{reason_code:#x}'
+            proc_label = f'{pid:#x} ({name})' if name else f'{pid:#x}'
+            pc_text = f' pc {thread["pc"]:#x}' if thread is not None and thread.get('pc') else ''
+            warning = (
+                f'warning: DBGP stopped pid {proc_label} tid {tid:#x}{pc_text}: {reason_text} '
+                f'with no debugger attached; process stays suspended and blocks graceful shutdown '
+                f'(attach gdb, pdump {pid:#x}, or kill {pid:#x})'
+            )
+        else:
+            if self.job is not None:
+                return
+            warning = (
+                'warning: DBGP process stop received with no debugger attached; '
+                'process stays suspended and blocks graceful shutdown (attach gdb, pdump, or kill)'
+            )
+        print(warning, file=sys.stderr, flush=True)
+        self.note(warning)
+
     def receive(self, payload):
         if len(payload) < DBGP_HDR.size:
             return
@@ -1547,6 +1606,8 @@ class DbgpClient:
         words = struct.unpack_from(f'<{(len(payload) - 12) // 4}I', payload, 12)
         self.note(f'DBGP {group:#04x}/{opcode:#04x} result {describe(result, dbgp=True)} '
                   + ' '.join(f'{word:#x}' for word in words[:6]))
+        if version == 1 and group == DBGP_SYSTEM and result == 0:
+            self._handle_system_notice(opcode, payload[DBGP_HDR.size:])
         job = self.job
         if job is None:
             return
@@ -1587,6 +1648,7 @@ class DbgpClient:
                         detach_result=result, **job.outcome)
 
     def close(self):
+        self.stopped_pids.clear()
         if isinstance(self.job, ConsoleProcessJob):
             self.finish_console_processes()
         elif self.job is not None:
@@ -2013,6 +2075,8 @@ class TargetManager:
         self.vita_managers = set()
         self.disconnecting_units = set()
         self.wait_for_ready = getattr(args, 'wait_for_ready', False)
+        self.kill_on_exit = bool(getattr(args, 'kill_on_exit', False))
+        self.kill_on_exit_wait = getattr(args, 'kill_on_exit_wait', 0.15)
         self.cp_console = None
         self.cp_status = None
         self.cp_tmcp_active = False
@@ -2021,6 +2085,7 @@ class TargetManager:
         self.loadp = LoadpClient(self.sender(PROTOCOL_LOADP), stream.note, self.host0_problem)
         self.title_operations = TitleOperations(self.loadp, stream.emit)
         self.dbgp = DbgpClient(self.sender(PROTOCOL_DBGP), stream.note)
+        self.loadp.on_process_end = lambda pid: self.dbgp.stopped_pids.pop(pid, None)
         self.dbgp_pipe = PipeServer(PROTOCOL_DBGP, self.send_dbgp_pipe, stream.note)
         self.dbgp_raw_process_queries = 0
         self.console_refresh_at = 0
@@ -2685,6 +2750,19 @@ class TargetManager:
                 self.tmcp.on_no_protocol(payload[0x14:orig_end])
 
     def close(self):
+        if getattr(self, 'kill_on_exit', False) and self.loadp.open and self.loadp.live_pids:
+            sent = 0
+            for pid in sorted(self.loadp.live_pids):
+                try:
+                    self.stream.note(f'LOADP kill-on-exit pid {pid:#x}')
+                    self.loadp.send(loadp_kill(f'{pid:#x}'))
+                    sent += 1
+                except (OSError, RuntimeError):
+                    break
+            self.loadp.live_pids.clear()
+            wait = getattr(self, 'kill_on_exit_wait', 0.15)
+            if sent and wait > 0:
+                time.sleep(wait)
         self.title_operations.pending.clear()
         try:
             for server in self.servers.values():
@@ -3257,6 +3335,8 @@ def main():
     parser.add_argument('--launch-after', type=float, default=0.0, metavar='SECONDS',
                         help='wait this long after LOADP opens before --launch (default 0); '
                              'LOADP registers long before SceShell is up')
+    parser.add_argument('--kill-on-exit', action='store_true',
+                        help='send LOADP kill for live processes launched through this host when exiting')
     parser.add_argument('--vita-node', type=lambda text: int(text, 0),
                         help='destination node for packets to the Vita (default 0xA000 with '
                              '--cp-usb, 0xA100 with --usb, and the advertised LOADP node on TCP)')
@@ -3304,6 +3384,8 @@ def main():
         signal.signal(signal.SIGTERM, stop_network_session)
     elif args.vita_node is None:
         args.vita_node = NODE_VITA_SDIO if args.cp_usb else NODE_VITA_USB
+    if args.kill_on_exit:
+        signal.signal(signal.SIGTERM, stop_network_session)
     if args.host0 is None:
         if not args.cp_usb:
             parser.error('--host0 is required with --usb and --socket')

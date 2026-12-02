@@ -426,10 +426,13 @@ def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] 
         actions = "|".join(valid)
         print(
             f"usage: {prog} <{actions}> [devkit_console options...]\n"
-            "\nExamples:\n"
+            + ("" if retail else
+               "\nNote: `power off` waits for state off (and falls back to force-off if VitaOS\n"
+               "rejects suspending or times out); pass `--no-wait` or `--no-force-fallback` to opt out.\n")
+            + "\nExamples:\n"
             f"  {prog} state\n"
             + (f"  {prog} reset --wait off --wait on --timeout 200\n"
-               if retail else f"  {prog} cycle --timeout 5\n  {prog} off --wait off --timeout 15\n")
+               if retail else f"  {prog} cycle --timeout 5\n  {prog} off --timeout 15\n")
         )
         return None
     action, tail = rest[0], rest[1:]
@@ -439,6 +442,13 @@ def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] 
     if action == "state":
         return [*prefix, "--state", *tail]
     if action in valid:
+        if not retail and action == "off":
+            no_wait = "--no-wait" in tail
+            filtered = [arg for arg in tail if arg != "--no-wait"]
+            has_wait = any(arg in ("--wait", "--follow") or arg.startswith("--wait=") for arg in filtered)
+            if not no_wait and not has_wait:
+                return [*prefix, "--power", action, "--wait", "off", *filtered]
+            return [*prefix, "--power", action, *filtered]
         return [*prefix, "--power", action, *tail]
     if retail and action in ("on", "cycle", "force-off"):
         raise SystemExit(
