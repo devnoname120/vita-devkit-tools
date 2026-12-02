@@ -7,7 +7,7 @@ from itertools import chain
 import struct
 
 from arm_step import NOP_ENCODINGS
-from parse_core import Elf
+from core_bridge import Elf
 
 
 ELF_SYMBOL = struct.Struct('<IIIBBH')

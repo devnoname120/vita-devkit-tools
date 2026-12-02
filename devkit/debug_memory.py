@@ -333,7 +333,7 @@ def nop_module_layout(port, elf, text_base, address, fingerprint):
 
 def mapped_nop_instructions(port, arguments):
     from core_disassembly import CodeMemory, DisassemblyStream, verified_nop_plan
-    from parse_core import Elf, sdk_elf_fingerprint
+    from core_bridge import Elf, sdk_elf_fingerprint
 
     if len(arguments) not in (5, 6) or arguments[2] != '--text-base':
         raise ValueError('Expected monitor nop-instructions --elf FILE --text-base BASE ADDRESS [COUNT]')

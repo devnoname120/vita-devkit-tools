@@ -1,22 +1,26 @@
-"""Dispatch detailed Vita dump analysis to the two format-specific parsers."""
-from contextlib import nullcontext
-import gzip
+"""Dispatch detailed Vita dump analysis to the submoduled CPU/GPU crash parsers."""
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
-import zlib
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SUBMODULE_DIRS = (
+    _REPO_ROOT / 'third_party' / 'psp2_core_parse',
+    _REPO_ROOT / 'third_party' / 'psp2_gpucrash_parse',
+)
+for _sub in _SUBMODULE_DIRS:
+    if _sub.is_dir() and str(_sub) not in sys.path:
+        sys.path.insert(0, str(_sub))
 
 
 PARSERS = {'cpu': 'psp2_core_parse', 'gpu': 'psp2_gpucrash_parse'}
 GPU_DUMP_HEADER = struct.Struct('<4sII')
 GPU_CORE_NAME = re.compile(r'^psp2core-(?:.+-)?gpucrash(?:-|\.)', re.I)
-ELF_PROGRAM_HEADER = struct.Struct('<8I')
-ELF_NOTE_HEADER = struct.Struct('<3I')
-GPU_INFO_NAME = b'GPU_INFO'
 
 
 def is_native_gpu_dump(path):
@@ -29,52 +33,30 @@ def is_native_gpu_dump(path):
 
 
 def has_gpu_info_note(path):
-    """Inspect the ELF32 core's note table without loading its memory image."""
-    with path.open('rb') as raw:
-        source = gzip.GzipFile(fileobj=raw) if raw.peek(2).startswith(b'\x1f\x8b') else nullcontext(raw)
-        try:
-            with source as stream:
-                header = stream.read(52)
-                if len(header) != 52 or not header.startswith(b'\x7fELF\x01\x01'):
-                    return False
-                if struct.unpack_from('<HH', header, 16) != (4, 40):  # ET_CORE, EM_ARM
-                    return False
-                table, = struct.unpack_from('<I', header, 28)
-                stride, count = struct.unpack_from('<HH', header, 42)
-                if stride < ELF_PROGRAM_HEADER.size:
-                    return False
-                notes = []
-                for index in range(count):
-                    stream.seek(table + index * stride)
-                    record = stream.read(ELF_PROGRAM_HEADER.size)
-                    if len(record) != ELF_PROGRAM_HEADER.size:
-                        return False
-                    kind, offset, _, _, size, _, _, _ = ELF_PROGRAM_HEADER.unpack(record)
-                    if kind == 4:  # PT_NOTE
-                        notes.append((offset, offset + size))
-                for at, end in sorted(notes):
-                    while at + ELF_NOTE_HEADER.size <= end:
-                        stream.seek(at)
-                        record = stream.read(ELF_NOTE_HEADER.size)
-                        if len(record) != ELF_NOTE_HEADER.size:
-                            return False
-                        name_size, desc_size, _ = ELF_NOTE_HEADER.unpack(record)
-                        desc_at = at + ELF_NOTE_HEADER.size + ((name_size + 3) & ~3)
-                        if desc_at + desc_size > end:
-                            break
-                        length = min(name_size, len(GPU_INFO_NAME) + 1)
-                        name = stream.read(length)
-                        if desc_size >= 4 and len(name) == length and name.split(b'\0', 1)[0] == GPU_INFO_NAME:
-                            return True
-                        at = desc_at + ((desc_size + 3) & ~3)
-        except (EOFError, gzip.BadGzipFile, zlib.error):
-            return False
-    return False
+    """Inspect a Vita core dump for a GPU_INFO note using psp2_core_parse."""
+    from psp2_core_parse import CoreDump, ParseError
+
+    try:
+        core = CoreDump.read(path)
+    except (ParseError, OSError, ValueError):
+        return False
+    note = core.note('GPU_INFO')
+    return note is not None and len(note.description) >= 4
+
+
+def _subprocess_env():
+    extra = [str(sub) for sub in _SUBMODULE_DIRS if sub.is_dir()]
+    if not extra:
+        return None
+    env = os.environ.copy()
+    existing = env.get('PYTHONPATH')
+    env['PYTHONPATH'] = os.pathsep.join((*extra, existing)) if existing else os.pathsep.join(extra)
+    return env
 
 
 def run_parser(parser, arguments):
     command = [sys.executable, '-c', f'from {parser}.cli import main; raise SystemExit(main())', *arguments]
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    result = subprocess.run(command, check=False, capture_output=True, text=True, env=_subprocess_env())
     if result.returncode:
         raise ValueError(result.stderr.strip() or f'{parser} exited with status {result.returncode}')
     try:

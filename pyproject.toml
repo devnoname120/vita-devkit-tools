@@ -16,6 +16,7 @@ dependencies = [
     "capstone>=5.0",
     "pyelftools>=0.30",
     "pycryptodome>=3.19",
+    "cryptography>=41.0",
     "Pillow>=10.0",
     "PyYAML>=6.0",
     "tzdata>=2024.1; sys_platform == 'win32'",
@@ -40,6 +41,8 @@ vita-relay = "vita_devkit_tools.cli:run_tm_relay"
 vita-tm = "vita_devkit_tools.cli:run_tm_network"
 vita-gdb = "vita_devkit_tools.cli:run_gdb_bridge"
 vita-coreview = "vita_devkit_tools.cli:run_psp2coreview"
+psp2-core-parse = "vita_devkit_tools.cli:run_psp2_core_parse"
+psp2-gpucrash-parse = "vita_devkit_tools.cli:run_psp2_gpucrash_parse"
 vita-pfs = "vita_devkit_tools.cli:run_pfs_mount"
 vita-vcp = "vita_devkit_tools.cli:run_vcp_capture"
 vita-prof = "vita_devkit_tools.cli:run_vita_prof"
@@ -51,6 +54,7 @@ vita-shader-perf = "vita_devkit_tools.cli:run_shader_perf"
 
 [tool.hatch.build.targets.wheel]
 packages = ["vita_devkit_tools"]
+dev-mode-dirs = [".", "third_party/psp2_core_parse", "third_party/psp2_gpucrash_parse"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "hatch_build.py"

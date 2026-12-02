@@ -21,9 +21,9 @@ import sys
 
 from host_compat import O_BINARY, read_single_key
 
-from parse_core import (Core, Elf, SAVED_OBJECT_COLLECTIONS, THREAD_STATUS, Symbols,
-                        decode, load_command, object_summary, saved_deadlocks, saved_device_owners,
-                        saved_objects, saved_thread_waits, to_json, user_data, write_gdb_core)
+from core_bridge import (Core, Elf, SAVED_OBJECT_COLLECTIONS, THREAD_STATUS, Symbols,
+                         decode, load_command, object_summary, saved_deadlocks, saved_device_owners,
+                         saved_objects, saved_thread_waits, to_json, user_data, write_gdb_core)
 from core_exceptions import describe_stop, select_exception_thread
 from core_fibers import (saved_registers as saved_fiber_registers, saved_wait_unwind_command,
                          saved_wait_unwind_rules, write_unwind_elf)

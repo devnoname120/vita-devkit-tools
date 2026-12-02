@@ -53,15 +53,15 @@ REPORTS = {
     'cpio': Report((), 'Copy the manifest paths relative to the current directory.',
                    ('VITA_ROOT', 'MANIFEST'), tool='app_data.py'),
     'coredump': Report((), 'Print a saved Target Manager core dump report.',
-                       ('FILE',), tool='parse_core.py'),
+                       ('FILE',), tool='core_bridge.py'),
     'coredump-object-summary': Report(('--object-summary',), 'Print synchronization-object totals from a saved dump.',
-                                      ('FILE',), tool='parse_core.py'),
+                                      ('FILE',), tool='core_bridge.py'),
     'default': Report((), 'Show or select the saved default DevKit.', tool='tm_network.py',
                       optional_operands=('[DEVKIT]',)),
     'devices': Report((), 'List native storage devices and byte counts as JSON.',
                       optional_operands=('[DEVKIT]',)),
     'extract-userdata': Report(('--extract-userdata',), 'Export the saved callback payload to a new local file.',
-                               ('PSP2DMP', 'FILE'), tool='parse_core.py'),
+                               ('PSP2DMP', 'FILE'), tool='core_bridge.py'),
     'fscase': Report((), 'Set host0 case sensitivity with an ignorecase or casesensitive prefix.',
                      ('MODE',), optional_operands=('[DEVKIT ...]',)),
     'find': Report((), 'Read the stock DevKit inventory from the specified SDK relay hosts.',
@@ -159,7 +159,7 @@ REPORTS = {
     'settings-xml': Report((), 'Save the selected owner\'s native settings layout.',
                             ('FILE',), optional_operands=('[DEVKIT]',)),
     'snapshot': Report((), 'Extract a saved core framebuffer using the stock filename format.',
-                       ('COREFILE', 'FILE'), tool='parse_core.py'),
+                       ('COREFILE', 'FILE'), tool='core_bridge.py'),
     'spawn-app': Report((), 'Launch one installed title and print the native process ID.',
                         ('TITLE',), tool='title_lifecycle.py', optional_operands=('[DEVKIT]',)),
     'stat': Report((), 'List native metadata for matching file or directory names as JSON.', ('PATH',)),
@@ -228,7 +228,7 @@ def show_help(args):
         if (entry.name == 'default' and entry.options) or (entry.name == 'find' and not entry.options):
             report = None
         if report:
-            scope = () if report.tool == 'parse_core.py' or entry.name in ('default', 'find') else (
+            scope = () if report.tool == 'core_bridge.py' or entry.name in ('default', 'find') else (
                 ('[--socket SOCKET]',) if entry.name in ('list', 'heapdump', *FILE_SETTINGS, *PACKAGE_COMMANDS,
                                                        'name', 'protocol-info', 'resync-settings', 'set-battery-charge',
                                                        'set-setting', 'touch',
@@ -1615,7 +1615,7 @@ def stock_monitor(socket, sockets, registry, selectors):
 
 
 def stock_snapshot(corefile, file):
-    from parse_core import Core, screenshot_image
+    from core_bridge import Core, screenshot_image
     from vcp_capture import sdk_screenshot_suffix
 
     core = Core(Path(os.path.abspath(corefile)).read_bytes(), include_segments=False)
@@ -1710,9 +1710,10 @@ def stock_heapdump(socket, operands):
     saved = source_flag == '-c'
     address = hex(stock_mspace_address(mspace[0])) if mspace else None
     if saved:
-        script = Path(__file__).with_name('parse_core.py')
-        heap = '--heap=' + address if address is not None else '--heap'
-        args = [heap, '--heap-sdk-text', mode, '--', os.path.abspath(source)]
+        script = Path(__file__).with_name('heapdump.py')
+        args = ['--core', os.path.abspath(source), '--sdk-text', mode]
+        if address is not None:
+            args.extend(('--mspace', address))
     else:
         if socket is None:
             print('Select an existing control socket with --socket or SOCK.', file=sys.stderr)
@@ -1769,7 +1770,7 @@ def stock_coredump(path):
     import zlib
 
     from core_target_report import format_saved_coredump
-    from parse_core import Core
+    from core_bridge import Core
 
     progress = None
 
@@ -1781,7 +1782,7 @@ def stock_coredump(path):
         progress(percent)
 
     try:
-        core = Core(Path(path).read_bytes(), sdk_progress=load_progress, salvage_incomplete=True)
+        core = Core(Path(path).read_bytes(), sdk_progress=load_progress)
     except zlib.error as error:
         raise ValueError(f'Unable to decompress the saved core dump: {error}') from error
     else:
@@ -1790,7 +1791,7 @@ def stock_coredump(path):
     finally:
         if progress is not None:
             print(file=sys.stderr, flush=True)
-    complete = not core.salvage and all(len(segment.data) == segment.file_size for segment in core.segments)
+    complete = core.complete and all(len(segment.data) == segment.file_size for segment in core.segments)
     report = format_saved_coredump(core) if complete else None
     if report is None:
         print('[INFO]: The dump file contains incomplete process information.', file=sys.stderr)
@@ -1800,13 +1801,23 @@ def stock_coredump(path):
 
 
 def saved_core_report(report, operands):
-    script = Path(__file__).with_name(report.tool)
+    from core_bridge import Core, decode, object_summary, user_data
+
     option, = report.options
-    core, *destination = operands
-    if destination:
-        option += '=' + destination[0]
-    result = subprocess.run([sys.executable, '-B', str(script), option, '--', core])
-    return 0 if result.returncode == 0 else 255
+    core_path, *destination = operands
+    core = Core(Path(core_path).read_bytes(), include_segments=False)
+    if option == '--object-summary':
+        print(object_summary(decode(core)))
+        return 0
+    if option == '--extract-userdata':
+        data = core.note('USER_INFO')
+        if data is None:
+            raise ValueError('The dump contains no USER_INFO note')
+        payload = user_data(data)
+        with Path(destination[0]).open('xb') as output:
+            output.write(payload)
+        return 0
+    raise ValueError(f'Unsupported saved core report option: {option}')
 
 
 def stock_filesystem_report(socket, operation, *operands):
@@ -2609,7 +2620,7 @@ def dispatch(args, socket, *, sdk_quoting=False, sdk_fs_text=False, target_socke
     if name in ('coredump-object-summary', 'extract-userdata'):
         try:
             return saved_core_report(report, operands)
-        except OSError as error:
+        except (OSError, ValueError, struct.error) as error:
             print(f'{name}: {error}', file=sys.stderr)
             return 255
     if name in ('default', 'list'):

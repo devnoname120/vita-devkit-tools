@@ -11,6 +11,7 @@ import shutil
 import sys
 
 TOOL_DIRS = ("devkit", "profile", "razor")
+SUBMODULE_DIRS = ("third_party/psp2_core_parse", "third_party/psp2_gpucrash_parse")
 
 # Categorized verb tables for each top-level CLI.
 DEVKIT_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
@@ -97,7 +98,8 @@ ANALYZE_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         ("flamegraph", "profile/flamegraph_export.py", "Speedscope & Firefox Profiler flame graphs (.rzr / .p2pf / .samples)"),
     )),
     ("Core Dumps & Memory", (
-        ("core", "devkit/parse_core.py", "Parse .psp2dmp core dumps / GPU sidecars, write GDB core"),
+        ("core", "module:psp2_core_parse.cli:main", "Parse .psp2dmp/.spsp2dmp/.psp2kerndmp/.caf core dumps (psp2-core-parse)"),
+        ("gpucrash", "module:psp2_gpucrash_parse.cli:main", "Parse GPUCRASH cores & DevKit gpu_core_dump_*.bin sidecars (psp2-gpucrash-parse)"),
         ("coreview", "devkit/psp2coreview.py", "Run PSP2CoreView commands against saved core dumps"),
         ("fibers", "devkit/core_fibers.py", "Extract fiber contexts and unwind info from a core"),
         ("heap", "devkit/heapdump.py", "Analyze saved SceLibc heap dumps"),
@@ -182,10 +184,13 @@ ANALYZE_ALIASES: dict[str, str] = {
     "perfetto": "razor/pftrace_export.py",
     "speedscope": "profile/flamegraph_export.py",
     "firefox-profiler": "profile/flamegraph_export.py",
-    "parse-core": "devkit/parse_core.py",
+    "core-parse": "module:psp2_core_parse.cli:main",
+    "psp2-core-parse": "module:psp2_core_parse.cli:main",
+    "gpu-crash": "module:psp2_gpucrash_parse.cli:main",
+    "gpucrash-parse": "module:psp2_gpucrash_parse.cli:main",
+    "psp2-gpucrash-parse": "module:psp2_gpucrash_parse.cli:main",
     "razor": "razor/rzlv.py",
     "sgx-capture": "razor/sgx_capture.py",
-    "vcp-core": "devkit/parse_core.py",
 }
 
 
@@ -268,10 +273,51 @@ def _configure_stdio() -> None:
                 pass
 
 
+def ensure_submodule_paths(base: Path | None = None) -> None:
+    """Make git-submoduled Python packages importable in in-tree checkouts."""
+    root = runtime_root() if base is None else base
+    for rel in SUBMODULE_DIRS:
+        candidate = root / rel
+        if candidate.is_dir():
+            text = str(candidate)
+            if text not in sys.path:
+                sys.path.insert(0, text)
+
+
+def run_module(spec: str, argv: list[str] | None = None) -> None:
+    """Execute a packaged or submoduled Python CLI entrypoint (`pkg.mod:func`)."""
+    _configure_stdio()
+    ensure_submodule_paths()
+    mod_name, _, func_name = spec.partition(":")
+    func_name = func_name or "main"
+    args = sys.argv[1:] if argv is None else list(argv)
+    try:
+        module = importlib.import_module(mod_name)
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            f"vita-devkit: missing module {mod_name!r} ({exc}). "
+            "If running from a git clone, run: git submodule update --init --recursive"
+        ) from None
+    entry = getattr(module, func_name)
+    try:
+        code = entry(args)
+    except SystemExit as exc:
+        code = exc.code
+        if isinstance(code, int):
+            raise SystemExit(code & 0xFF if code < 0 else code) from None
+        raise
+    if isinstance(code, int) and code != 0:
+        raise SystemExit(code & 0xFF if code < 0 else code)
+
+
 def run_script(relative_path: str, argv: list[str] | None = None) -> None:
-    """Execute one bundled or in-tree tool script as __main__."""
+    """Execute one bundled or in-tree tool script (or `module:pkg.mod:func`) as __main__."""
+    if relative_path.startswith("module:"):
+        run_module(relative_path.removeprefix("module:"), argv)
+        return
     _configure_stdio()
     base = runtime_root()
+    ensure_submodule_paths(base)
     script = base / relative_path
     if not script.is_file():
         raise SystemExit(f"vita-devkit: missing tool script {relative_path}")
@@ -332,6 +378,7 @@ def cmd_list() -> int:
 
 def cmd_doctor(check_usb: bool = False) -> int:
     base = runtime_root()
+    ensure_submodule_paths(base)
     if str(base / "devkit") not in sys.path:
         sys.path.insert(0, str(base / "devkit"))
     print(f"Platform : {platform.system()} {platform.release()} ({platform.machine()})")
@@ -344,6 +391,9 @@ def cmd_doctor(check_usb: bool = False) -> int:
         ("capstone", "capstone", True),
         ("pyelftools", "elftools", True),
         ("pycryptodome", "Crypto", True),
+        ("cryptography", "cryptography", True),
+        ("psp2_core_parse", "psp2_core_parse", True),
+        ("psp2_gpucrash_parse", "psp2_gpucrash_parse", True),
         ("Pillow", "PIL", False),
         ("PyYAML", "yaml", False),
         ("libusb-package", "libusb_package", sys.platform in ("win32", "darwin")),
@@ -572,7 +622,8 @@ def print_analyze_usage() -> None:
         "  uv run vita-analyze flamegraph cap.rzr --speedscope out.speedscope.json --firefox out.json.gz\n"
         "  uv run vita-analyze battery csv batt.psp2battery batt.csv\n"
         "  uv run vita-analyze geometry cap.sgx --draw 1 --glb draw1.glb\n"
-        "  uv run vita-analyze core crash.psp2dmp\n"
+        "  uv run vita-analyze core analyze crash.psp2dmp --image APP.elf\n"
+        "  uv run vita-analyze gpucrash analyze gpucrash.psp2dmp --gpu-dump gpu_core_dump.bin\n"
         "  uv run vita-analyze occam capture.rzr --sqlite out.db"
     )
 
@@ -725,6 +776,14 @@ def run_gdb_bridge() -> None:
 
 def run_psp2coreview() -> None:
     run_script("devkit/psp2coreview.py")
+
+
+def run_psp2_core_parse() -> None:
+    run_module("psp2_core_parse.cli:main")
+
+
+def run_psp2_gpucrash_parse() -> None:
+    run_module("psp2_gpucrash_parse.cli:main")
 
 
 def run_pfs_mount() -> None:

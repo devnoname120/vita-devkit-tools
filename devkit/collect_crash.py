@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from crash_server import MAX_DUMP, load_minidump, validate_identity
 from dbgp import DBGP, DebugPort
 from deci4p_client import Pipe
-from parse_core import decode_process
+from core_bridge import decode_process
 
 
 CRASH_REASONS = {0x10006, 0x10007, 0x10008, 0x10009, 0x30002, 0x30003, 0x30004, 0x40001, 0x50001}

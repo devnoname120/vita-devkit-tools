@@ -189,11 +189,20 @@ class CliPackagingTests(unittest.TestCase):
                 self.assertFalse((work / 'deci4p.pid').exists())
 
     def test_unified_three_cli_dispatch_and_power_helpers(self):
+        import importlib
+
         root = cli.runtime_root()
+        cli.ensure_submodule_paths(root)
         for table in (cli.ALIASES, cli.RETAIL_ALIASES, cli.ANALYZE_ALIASES):
             for verb, rel in table.items():
                 with self.subTest(verb=verb, rel=rel):
-                    self.assertTrue((root / rel).is_file(), f'missing target {rel} for {verb}')
+                    if rel.startswith('module:'):
+                        mod_name, _, func_name = rel.removeprefix('module:').partition(':')
+                        mod = importlib.import_module(mod_name)
+                        self.assertTrue(callable(getattr(mod, func_name or 'main', None)),
+                                        f'missing module target {rel} for {verb}')
+                    else:
+                        self.assertTrue((root / rel).is_file(), f'missing target {rel} for {verb}')
 
         # Power verb translation for DevKit vs Retail
         self.assertEqual(cli.translate_power_args(['state']), ['--state'])
@@ -241,7 +250,8 @@ class CliPackagingTests(unittest.TestCase):
             cli.main_retail(['host', '--host0', '/tmp/h'])
             cli.main_retail(['power', 'state'])
             cli.main_analyze(['occam', 'cap.rzr', '--sqlite', 'out.db'])
-            cli.main_analyze(['core', 'crash.psp2dmp'])
+            cli.main_analyze(['core', 'analyze', 'crash.psp2dmp'])
+            cli.main_analyze(['gpucrash', 'analyze', 'gpu.psp2dmp'])
 
         self.assertEqual(dispatched, [
             ('devkit/devkit_console.py', ['--power', 'off', '--wait', 'off']),
@@ -250,7 +260,8 @@ class CliPackagingTests(unittest.TestCase):
             ('devkit/deci4p_host.py', ['--usb', '--host0', '/tmp/h']),
             ('devkit/devkit_console.py', ['--retail', '--state']),
             ('razor/occam.py', ['cap.rzr', '--sqlite', 'out.db']),
-            ('devkit/parse_core.py', ['crash.psp2dmp']),
+            ('module:psp2_core_parse.cli:main', ['analyze', 'crash.psp2dmp']),
+            ('module:psp2_gpucrash_parse.cli:main', ['analyze', 'gpu.psp2dmp']),
         ])
 
         # Cross-CLI guardrails give clear guidance when misrouted
@@ -332,6 +343,15 @@ class CliPackagingTests(unittest.TestCase):
         self.assertIn('99-psvita-devkit.rules', out)
         self.assertIn('ATTR{idProduct}=="0432"', out)
         self.assertIn('ATTR{idProduct}=="04cd"', out)
+
+    def test_submoduled_core_and_gpucrash_parsers_cli_dispatch(self):
+        for verb, expected in (('core', 'psp2-core-parse'), ('gpucrash', '0.')):
+            buf = StringIO()
+            with redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main_analyze([verb, '--version'])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn(expected, buf.getvalue())
 
 
 if __name__ == '__main__':

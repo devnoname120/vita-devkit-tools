@@ -134,12 +134,29 @@ def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interru
     return result
 
 
+def inspect_core(path, addresses, *, check=False, bins=False, sdk_text=None):
+    from core_bridge import Core
+
+    core = Core(Path(path).read_bytes())
+    selected = list(addresses) or [None]
+    libraries = None
+    if any(addr is None for addr in selected):
+        library_note = core.note('LIBRARY_INFO')
+        libraries = decode_libraries(library_note) if library_note is not None else None
+    if sdk_text:
+        return ''.join(heap_sdk_text(core, libraries, addr, mode=sdk_text) for addr in selected)
+    reports = [heap_report(core, libraries, addr, check=check, bins=bins) for addr in selected]
+    return reports[0] if len(reports) == 1 else {'path': str(path), 'reports': reports}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('socket', type=Path, help='control socket of deci4p_host.py')
+    parser.add_argument('socket', nargs='?', type=Path, help='control socket of deci4p_host.py')
     parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
                         help='control socket of deci4p_host.py (alternative to positional SOCKET)')
-    parser.add_argument('pid', type=lambda value: int(value, 0), help='the exact debuggable process ID')
+    parser.add_argument('pid', nargs='?', type=lambda value: int(value, 0), help='the exact debuggable process ID')
+    parser.add_argument('--core', '-c', type=Path, metavar='COREFILE',
+                        help='inspect a saved .psp2dmp/.spsp2dmp core dump offline instead of a live process')
     parser.add_argument('--mspace', action='append', default=[], metavar='ADDRESS',
                         help='report an application-supplied mspace address; repeat to select multiple')
     parser.add_argument('--list', action='store_true', help='list exported and explicitly supplied addresses')
@@ -151,10 +168,6 @@ def main():
                         help='maximum snapshot bytes across all selected heaps (default 4 MiB)')
     parser.add_argument('--seconds', type=float, default=8, help='stop-time budget for reading, in seconds')
     args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True))
-    if not 0 < args.pid < ADDRESS_LIMIT:
-        parser.error('PID must be a nonzero 32-bit process ID')
-    if not STATE_SIZE <= args.max_bytes <= 32 << 20 or not math.isfinite(args.seconds) or not 0 < args.seconds <= 30:
-        parser.error('Choose a byte limit from 568 to 32 MiB and a stop-time limit up to 30 seconds')
     if args.list and (args.check or args.bins or args.sdk_text):
         parser.error('--check, --bins and --sdk-text require reading a selected heap')
     if args.sdk_text and (args.check or args.bins):
@@ -164,6 +177,23 @@ def main():
         addresses = [parse_address(value) for value in args.mspace]
     except ValueError as error:
         parser.error(f'--mspace: {error}')
+    if args.core is not None:
+        if args.socket is not None or args.pid is not None:
+            parser.error('--core cannot be combined with a live socket or PID')
+        if args.list:
+            parser.error('--list requires a live process')
+        result = inspect_core(args.core, addresses, check=args.check, bins=args.bins, sdk_text=args.sdk_text)
+        if args.sdk_text:
+            sys.stdout.write(result)
+        else:
+            print(json.dumps(result, indent=2))
+        return
+    if args.socket is None or args.pid is None:
+        parser.error('supply SOCKET and PID for live inspection, or --core COREFILE for a saved dump')
+    if not 0 < args.pid < ADDRESS_LIMIT:
+        parser.error('PID must be a nonzero 32-bit process ID')
+    if not STATE_SIZE <= args.max_bytes <= 32 << 20 or not math.isfinite(args.seconds) or not 0 < args.seconds <= 30:
+        parser.error('Choose a byte limit from 568 to 32 MiB and a stop-time limit up to 30 seconds')
     cancelled = 0
 
     def stop(signum, frame):

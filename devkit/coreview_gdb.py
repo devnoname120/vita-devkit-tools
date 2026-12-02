@@ -78,7 +78,7 @@ def linked_arm_velf(elf, sections, symbol_tables):
 
 def gdb_symbol_file(path, destination):
     """Give GDB a private view of a recognized linked Vita debug image."""
-    from parse_core import Elf
+    from core_bridge import Elf
 
     try:
         with path.open('rb') as stream:
@@ -181,7 +181,7 @@ def vita_gdb_relocation_sites(elf):
 def saved_gdb_unwind_code(core, modules, module, symbols, addresses):
     """Supply four-byte instruction probes for GDB's private unwind view."""
     from core_disassembly import elf_code_ranges
-    from parse_core import Elf, Segment, sdk_elf_fingerprint
+    from core_bridge import Elf, Segment, sdk_elf_fingerprint
 
     try:
         elf = Elf(symbols.elf, 0xfe04)

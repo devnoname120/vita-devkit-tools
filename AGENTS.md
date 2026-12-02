@@ -20,7 +20,7 @@ differs, the step says so (**Retail:**); [Retail Vita](#retail-vita) collects it
 | CPU, whole system (every core, kernel, syscalls) | `profile/sampler/`, `profile/psp2prof.py`, `profile/perf_data.py` | `examples/cpu-profile.sh` |
 | CPU, one process: flat and call stacks | `profile/vita_prof.py`, `profile/unwind_snapshots.py`, `profile/leaf_callers.py`, `profile/perf_data.py` | `examples/call-stacks.sh` |
 | GPU | `razor/recorder/`, `razor/rzlv.py`, `razor/sgx_capture.py` | `examples/razor.sh` |
-| Crashes | `psp2_input.py ... pdump`, `devkit/parse_core.py` | `examples/core-dump.sh` |
+| Crashes | `psp2_input.py ... pdump`, `vita-analyze core` (`third_party/psp2_core_parse`), `vita-analyze gpucrash` (`third_party/psp2_gpucrash_parse`) | `examples/core-dump.sh` |
 | Retail: files, resets, reports and uninstall over USB | `devkit/retail_vita.sh` | |
 
 Names used below:
@@ -505,15 +505,18 @@ session a fresh boot. `power off` is a real power off that only the power button
    python3 devkit/psp2_input.py SOCK kill PID
    ```
 
-3. **Read the core dump** (`HOST0/psp2core-*.psp2dmp`, or `ux0:data/` when no host served it):
+3. **Read the core dump** (`HOST0/psp2core-*.psp2dmp`, `.spsp2dmp`, `.psp2kerndmp`, `.caf`, or `ux0:data/` when no host served it):
 
    ```
-   examples/core-dump.sh psp2core-X.psp2dmp APP.elf                               # every thread's backtrace
-   python3 devkit/parse_core.py psp2core-X.psp2dmp --elf APP.elf --all-threads   # registers and stack scans
-   python3 devkit/parse_core.py psp2core-X.psp2dmp --gdb-core core.arm           # for gdb-multiarch APP.elf core.arm
+   examples/core-dump.sh psp2core-X.psp2dmp APP.elf                                     # crash analysis with symbols
+   uv run vita-analyze core analyze psp2core-X.psp2dmp --image APP.elf                  # full psp2-core-parse CLI
+   uv run vita-analyze gpucrash analyze gpu_crash.psp2dmp --gpu-dump gpu_core_dump.bin  # GPU crash & sidecar analysis
    ```
 
-   `--backtrace` needs `gdb-multiarch` or `arm-vita-eabi-gdb`.
+   Both parsers live as git submodules under `third_party/psp2_core_parse` and
+   `third_party/psp2_gpucrash_parse` (run `git submodule update --init --recursive` after a
+   plain clone). Interactive GDB/Watch inspection of saved dumps is available via
+   `uv run vita-coreview --elf APP.elf psp2core-X.psp2dmp`.
 4. **Stop at asserts.** Set `STOP` to the assert's text: the session ends at the message and
    powers off. A process stopped in an assert can block the normal shutdown, so
    `session.sh` kills it.

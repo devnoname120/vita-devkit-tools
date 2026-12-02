@@ -141,7 +141,14 @@ EOF
     fi
 fi
 
-# 4. Sync Python environment with uv
+# 4. Initialize git submodules if needed and sync Python environment with uv
+if [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1; then
+    if [ ! -f "$ROOT/third_party/psp2_core_parse/pyproject.toml" ] || [ ! -f "$ROOT/third_party/psp2_gpucrash_parse/pyproject.toml" ]; then
+        echo "==> Initializing git submodules (psp2_core_parse, psp2_gpucrash_parse)..."
+        (cd "$ROOT" && git submodule update --init --recursive)
+    fi
+fi
+
 SYNC_ARGS=()
 [ -n "$PYTHON_VERSION" ] && SYNC_ARGS+=(--python "$PYTHON_VERSION")
 if [ "$OS" = "Linux" ] && [ "$INSTALL_FUSE" -eq 1 ]; then

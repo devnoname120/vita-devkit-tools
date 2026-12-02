@@ -1442,28 +1442,42 @@ SWINFO
                 self.assertEqual(byte_size(size), expected)
 
     def test_interactive_saved_core_commands_use_only_the_local_reader(self):
-        commands = ('/COREdump-OBJECT-summary "Saved dump.psp2dmp"\n'
-                    'extract-userdata "Saved dump.psp2dmp" "Callback bytes.bin"\n')
-        with (patch.object(sys, 'stdin', StringIO(commands)), patch.dict(os.environ, {'SOCK': ''}),
-              patch('deci4p_client.connect') as owner, patch('tm_targets.TargetRegistry') as registry,
-              patch('tm_reports.subprocess.run') as reader, redirect_stdout(StringIO()),
-              redirect_stderr(StringIO()) as err):
-            reader.return_value.returncode = 0
-            self.assertEqual(main(['--sdk-quoting', 'interactive']), 0)
-            # Both verbs are local even when the caller has supplied a stale control socket.
-            self.assertEqual(main(['--socket', '/tmp/unused.sock', 'coredump-object-summary', 'other.psp2dmp']), 0)
-        owner.assert_not_called()
-        registry.assert_not_called()
-        self.assertEqual(err.getvalue(), '')
-        script = SCRIPT.with_name('parse_core.py')
-        self.assertEqual([call.args[0] for call in reader.call_args_list], [
-            [sys.executable, '-B', str(script), '--object-summary', '--', 'Saved dump.psp2dmp'],
-            [sys.executable, '-B', str(script), '--extract-userdata=Callback bytes.bin', '--', 'Saved dump.psp2dmp'],
-            [sys.executable, '-B', str(script), '--object-summary', '--', 'other.psp2dmp'],
-        ])
+        from core_bridge import note_bytes
+
+        process = bytearray(92)
+        struct.pack_into('<4I', process, 0, 1, 0, 0x2345, 0x1000d)
+        filename = b'host0:/demo.self\0'
+        struct.pack_into('<I', process, 88, len(filename))
+        process += filename + bytes(-len(filename) % 4) + struct.pack('<4IQ', 0, 0, 0, 0, 0)
+        payload = b'callback-bytes'
+        notes = (
+            note_bytes('PROCESS_INFO', 0x1002, process)
+            + note_bytes('USER_INFO', 0x1022, struct.pack('<3I', 6, 0, len(payload)) + payload)
+        )
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            dump = root / 'Saved dump.psp2dmp'
+            other = root / 'other.psp2dmp'
+            exported = root / 'Callback bytes.bin'
+            raw = self.core_report_fixture(notes)
+            dump.write_bytes(raw)
+            other.write_bytes(raw)
+            commands = (f'/COREdump-OBJECT-summary "{dump}"\n'
+                        f'extract-userdata "{dump}" "{exported}"\n')
+            with (patch.object(sys, 'stdin', StringIO(commands)), patch.dict(os.environ, {'SOCK': ''}),
+                  patch('deci4p_client.connect') as owner, patch('tm_targets.TargetRegistry') as registry,
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--sdk-quoting', 'interactive']), 0)
+                # Both verbs are local even when the caller has supplied a stale control socket.
+                self.assertEqual(main(['--socket', '/tmp/unused.sock', 'coredump-object-summary', str(other)]), 0)
+            owner.assert_not_called()
+            registry.assert_not_called()
+            self.assertEqual(err.getvalue(), '')
+            self.assertIn('Semaphore', out.getvalue())
+            self.assertEqual(exported.read_bytes(), payload)
 
     def test_coredump_report_reads_local_native_notes_in_direct_and_prompt_modes(self):
-        from parse_core import note_bytes
+        from core_bridge import note_bytes
 
         process = bytearray(92)
         struct.pack_into('<4I', process, 0, 1, 0, 0x2345, 0x1000d)
@@ -1535,7 +1549,7 @@ SWINFO
         return header + note + segment + notes + b'data'
 
     def test_snapshot_prompt_reads_one_saved_note_and_preserves_existing_outputs(self):
-        from parse_core import screenshot_png
+        from core_bridge import screenshot_png
 
         name = b'SCREENSHOT_INFO\0'
         bits = struct.pack('<6I', 8, 0, 19, 2, 1, 0) + bytes.fromhex('ff0000ff 0000ff80')
@@ -1544,7 +1558,7 @@ SWINFO
         header[:6] = b'\x7fELF\x01\x01'
         struct.pack_into('<HH', header, 16, 4, 40)  # ET_CORE, EM_ARM
         struct.pack_into('<I', header, 28, 52)
-        struct.pack_into('<HH', header, 42, 32, 1)
+        struct.pack_into('<HHH', header, 40, 52, 32, 1)
         segment = struct.pack('<8I', 4, 84, 0, 0, len(note), len(note), 0, 0)
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1753,13 +1767,12 @@ SWINFO
             run.return_value.returncode = 0
             self.assertEqual(main(['--socket', str(socket_path), '--sdk-quoting', 'interactive']), 0)
         process.assert_called_once_with(socket_path, 'Fixture App')
-        saved = str(SCRIPT.with_name('parse_core.py'))
-        live = str(SCRIPT.with_name('heapdump.py'))
+        heap_script = str(SCRIPT.with_name('heapdump.py'))
         self.assertEqual([call.args[0][1:] for call in run.call_args_list],
-                         [['-B', saved, '--heap', '--heap-sdk-text', 'both', '--', str(source)],
-                          ['-B', saved, '--heap=' + hex(81002000), '--heap-sdk-text', 'check', '--', str(source)],
-                          ['-B', live, str(socket_path), '0x10001', '--sdk-text', 'view', '--mspace', '0x810020ab'],
-                          ['-B', live, str(socket_path), '0x12a', '--sdk-text', 'both', '--mspace', '0x81003000']])
+                         [['-B', heap_script, '--core', str(source), '--sdk-text', 'both'],
+                          ['-B', heap_script, '--core', str(source), '--sdk-text', 'check', '--mspace', hex(81002000)],
+                          ['-B', heap_script, str(socket_path), '0x10001', '--sdk-text', 'view', '--mspace', '0x810020ab'],
+                          ['-B', heap_script, str(socket_path), '0x12a', '--sdk-text', 'both', '--mspace', '0x81003000']])
         self.assertIn("[ERROR] Invalid argument to heapdump, 'both'", errors.getvalue())
         self.assertIn("[ERROR] Invalid argument to heapdump, 'info'", errors.getvalue())
 
@@ -1785,7 +1798,7 @@ SWINFO
                 self.assertEqual(main(['--socket', owner_sock, 'heapdump', 'check', '-p', '42', operand]), 0)
         self.assertEqual([call.args[0][3:] for call in run.call_args_list],
                          [command for _, expected in cases for command in (
-                             ['--heap=' + expected, '--heap-sdk-text', 'check', '--', source],
+                             ['--core', source, '--sdk-text', 'check', '--mspace', expected],
                              [owner_sock, '0x2a', '--sdk-text', 'check', '--mspace', expected])])
 
     def test_interactive_console_releases_only_its_subscription_and_resumes_the_prompt(self):

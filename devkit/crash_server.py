@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from core_exceptions import select_exception_thread
-from parse_core import Core, Symbols, decode, sdk_elf_fingerprint
+from core_bridge import Core, Symbols, decode, sdk_elf_fingerprint
 
 
 MAX_DUMP = 64 * 1024 * 1024

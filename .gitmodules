@@ -1,0 +1,6 @@
+[submodule "third_party/psp2_core_parse"]
+	path = third_party/psp2_core_parse
+	url = https://github.com/shoui520/psp2_core_parse
+[submodule "third_party/psp2_gpucrash_parse"]
+	path = third_party/psp2_gpucrash_parse
+	url = https://github.com/shoui520/psp2_gpucrash_parse

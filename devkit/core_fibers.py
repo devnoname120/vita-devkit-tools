@@ -422,7 +422,7 @@ def serve_fiber(core, fiber, remote):
 
 def main(argv=None):
     import argparse
-    from parse_core import Core, fiber_info
+    from core_bridge import Core, fiber_info
 
     parser = argparse.ArgumentParser(description='Serve one saved Vita fiber to GDB over stdio.')
     parser.add_argument('core', type=Path, help='saved .psp2dmp core dump')

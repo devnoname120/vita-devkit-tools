@@ -23,7 +23,6 @@ from core_heap_text import heap_sdk_text
 from core_disassembly import CodeMemory, CodeRange, DisassemblyStream, elf_code_ranges, patched_import_slot
 from core_exceptions import describe_stop
 from core_fibers import saved_wait_unwind_command, saved_wait_unwind_rules, serve_fiber, write_unwind_elf
-from core_gpu import gpu_activity, gpu_snapshot
 from coreview_gdb import (GDB_QUERY, RESULT, WATCH_ENUM_FORMAT, dwarf_anonymous_scope,
                           dwarf_anonymous_static_bindings,
                           dwarf_line_intervals, gdb_symbol_file,
@@ -35,12 +34,11 @@ from coreview_gdb import (GDB_QUERY, RESULT, WATCH_ENUM_FORMAT, dwarf_anonymous_
                           watch_integer, watch_pseudos,
                           watch_source_line)
 from debug_memory import search_saved_memory
-from parse_core import (Core, Note, Segment, Symbols, app_info, app_list, budget_info, decode, decode_corefile, decode_files,
-                        decode_libraries, decode_memory_blocks, decode_modules, decode_process, decode_system,
-                        decode_threads, device_info, event_log_info,
-                        external_processes, module_metadata, object_summary, saved_deadlocks, saved_sync_objects,
-                        screenshot_info, screenshot_png, ult_objects, ult_runtimes, user_data)
-from parse_core import main as parse_core_main
+from core_bridge import (Core, Note, Segment, Symbols, app_info, app_list, budget_info, decode, decode_corefile, decode_files,
+                         decode_libraries, decode_memory_blocks, decode_modules, decode_process, decode_system,
+                         decode_threads, device_info, event_log_info,
+                         external_processes, module_metadata, object_summary, saved_deadlocks, saved_sync_objects,
+                         screenshot_info, screenshot_png, ult_objects, ult_runtimes, user_data)
 from psp2coreview import DumpView, unwind_function_start
 from sulpha import (FILE, FRAME, SulphaServer, SulphaWindow, bookmark_rows, capture, command_payload, datastore, datastore_bookmarks,
                     field, filter_argument, filter_payload, main as sulpha_main, ngs_graph, ngs_voice_output)
@@ -298,44 +296,6 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual((row['vsh_build_number'], row['gpi'], row['grown_physical_memory']), (72, 18, 0x1000000))
         self.assertEqual(decode_corefile(struct.pack('<4I24x', 1, 0, 19, 2)),
                          dict(version=1, format_version=[19, 0, 0, 0], program_class=2))
-
-    def test_gpu_info_reports_the_native_snapshot_header_and_table_bounds(self):
-        header = struct.pack('<3I6H9I', 5, 0x68, 0x37, 2026, 11, 22, 20, 14, 18,
-                             125000, 0x10, 111000000, 222000000, 166500000, 4, 2, 1, 3)
-        data = header + bytes(4 * (2 * 2 + 5 * (1 + 3)) + 8)
-        info = gpu_snapshot(data)
-        self.assertTrue(info['snapshot_present'])
-        self.assertEqual(info['capture_flags'], 0x37)
-        self.assertEqual(info['local_time'], dict(year=2026, month=11, day=22, hour=20,
-                                                 minute=14, second=18, microsecond=125000))
-        self.assertEqual(info['clock_words'], dict(first=222000000, second=111000000, crossbar=166500000))
-        self.assertEqual(info['register_counts'], dict(master=2, per_core=1, indexed=3))
-        self.assertEqual(info['trailing_bytes'], 8)
-        self.assertFalse(gpu_snapshot(struct.pack('<I', 5) + bytes(60))['snapshot_present'])
-        with self.assertRaisesRegex(ValueError, 'register tables'):
-            gpu_snapshot(data[:-12])
-
-    def test_gpu_activity_preserves_the_first_record_across_both_wrapped_rings(self):
-        history = bytearray(0x810)
-        struct.pack_into('<4I', history, 0, 0x65, 10, 0x810, 0)
-        struct.pack_into('<II32s', history, 0x10, 11, 0x52abc, b'renderer')
-        struct.pack_into('<4IQ', history, 0x10 + 40, 7, 12, 4, 16, 0x100002345)
-        for index in range(8):
-            struct.pack_into('<4IQ', history, 0x10 + 64 + 24 * index, index, 15, index + 4, 16,
-                             0x100003456 + index)
-        note = struct.pack('<3I', 8, 7, len(history)) + history
-        activity = gpu_activity(note)
-        row = activity['history']['processes'][0]
-        self.assertEqual((activity['recovery_count'], activity['history']['process_count'], row['index']), (7, 10, 2))
-        self.assertEqual(row['first_record'], dict(ticks_us=0x100002345, reason=12, analysis_detail=16,
-                                                  frame_info_first=4, frame_info_second=7))
-        self.assertEqual([record['index'] for record in row['records']], list(range(3, 11)))
-        self.assertIsNone(gpu_activity(struct.pack('<3I', 8, 7, len(history)) + bytes(len(history)))['history'])
-        with self.assertRaisesRegex(ValueError, 'payload extent'):
-            gpu_activity(note[:-1])
-        truncated = gpu_activity(struct.pack('<3I', 8, 7, 4100) + b'a' * 4096)
-        self.assertTrue(truncated['truncated'])
-        self.assertEqual(truncated['saved_bytes'], 4096)
 
     def test_sulpha_sends_stock_filters_and_required_pcm_dependencies(self):
         profiles = {
@@ -899,7 +859,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         records = module_metadata(raw)
         self.assertEqual([(row['module'], row['data']) for row in records],
                          [(0x40010005, b''), (0x40010007, b'\x00abc\xff')])
-        with self.assertRaisesRegex(ValueError, 'exceeds its note'):
+        with self.assertRaisesRegex(ValueError, 'Truncated module metadata'):
             module_metadata(raw[:-1])
         view = DumpView(Path('.'), StringIO(), [], None)
         view.info = {'modules': [dict(uid=0x40010007, name='fixture.elf')], 'META_DATA_INFO': records}
@@ -978,14 +938,6 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual(row['waiters'], row['read_threads'] + row['write_threads'])
         self.assertEqual((row['owner'], row['lock_count']), (0x4001000f, -1))
 
-    def test_core_legacy_mutex_keeps_waiters_without_a_ceiling_trailer(self):
-        header = struct.pack('<2I', 1, 1)
-        entry = struct.pack('<3I32s6I', 0, 0x40010005, 0x52f23, b'mutex', 0x80000, 0, 0, 1, 0x4001000b, 1)
-        entry += struct.pack('<2I', 0x52f23, 0x4001000d)
-        row, = saved_sync_objects(header + entry, 'MUTEX_INFO')
-        self.assertEqual(row['waiters'], [dict(process=0x52f23, thread=0x4001000d)])
-        self.assertNotIn('ceiling_priority', row)
-
     def test_saved_lightweight_mutex_waiters_are_thread_ids(self):
         header = struct.pack('<2I', 1, 2)
         first = struct.pack('<2I32s6I', 0, 0x40010005, b'first', 0x80, 0x81004000,
@@ -1006,7 +958,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         row, = saved_sync_objects(data, 'SEMAPHORE_INFO')
         self.assertEqual(len(row['waiters']), count)
         self.assertEqual(row['waiters'][-1], dict(process=0x52f23, thread=0x40010283))
-        with self.assertRaisesRegex(ValueError, 'exceeds its saved note'):
+        with self.assertRaisesRegex(ValueError, 'declares 321 waiters'):
             saved_sync_objects(data[:-8], 'SEMAPHORE_INFO')
 
     def test_core_summary_counts_only_stock_classes_and_treats_lightweight_as_exclusive(self):
@@ -1501,7 +1453,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual((row['parent_app_id'], row['launch_source_app_id'], row['parent_pid']),
                          (0xffffffff, -1, 0x51234))
         self.assertEqual((row['path'], row['name'], row['directory_limit']), ('abc', 'Enfant é', 19))
-        with self.assertRaisesRegex(ValueError, 'Path exceeds'):
+        with self.assertRaisesRegex(ValueError, 'exceed the note'):
             app_list(header + record)
         with self.assertRaisesRegex(ValueError, 'Unsupported APP_INFO'):
             app_info(struct.pack('<I', 6) + bytes(152))
@@ -1518,7 +1470,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         view.info = {'EXTNL_PROC_INFO': [row]}
         view.saved_process_collection('EXTNL_PROC_INFO', 'pid:0x51234', 'external process', 'pid')
         self.assertEqual(json.loads(view.output.getvalue()), row)
-        with self.assertRaisesRegex(ValueError, 'records exceed'):
+        with self.assertRaisesRegex(ValueError, 'Truncated external process'):
             external_processes(header + record + unwind[:-4])
 
     def test_budget_segment_reports_the_unit_count_and_separate_free_counts(self):
@@ -1568,7 +1520,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual((row['load_address'], row['span_size'], row['mapped_size']),
                          (0x81001000, 0xa000, 0x6000))
         core.notes = [Note('ModuleRows', 0x1005, prefix + record)]
-        with self.assertRaisesRegex(ValueError, 'segments exceed'):
+        with self.assertRaisesRegex(ValueError, 'Truncated saved module'):
             decode_modules(core)
 
     def test_saved_process_time_follows_aligned_path_and_unwind(self):
@@ -1591,7 +1543,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual(module_metadata(prefix + data), [
             dict(module=0x42, size=3, data=b'a\0\xff'), dict(module=0x73, size=0, data=b''),
         ])
-        with self.assertRaisesRegex(ValueError, 'metadata exceeds'):
+        with self.assertRaisesRegex(ValueError, 'Truncated module metadata'):
             module_metadata(prefix + data[:-1])
 
     def test_coreviewer_selects_five_preceding_instructions_and_fault_opcode(self):
@@ -1690,7 +1642,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         with TemporaryDirectory() as name:
             path = Path(name) / 'unwind.elf'
             self.assertTrue(write_unwind_elf(core, module, path))
-            from parse_core import Elf
+            from core_bridge import Elf
             elf = Elf(path, 2)
         self.assertEqual(elf.sections['.text'].kind, 8)
         for name, address, saved in (('.ARM.exidx', base + 8, index), ('.ARM.extab', base + 16, table)):
@@ -5191,7 +5143,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         symbols = SimpleNamespace(elf=Path('/fixture'), ranges=[(base, base + 16, linked - base)])
         core = Core.__new__(Core)
         core.segments = [Segment(base + 4, b'\xa5\xa5', 5)]
-        with patch('parse_core.Elf', return_value=image), patch('parse_core.sdk_elf_fingerprint', return_value=123) as fid, \
+        with patch('core_bridge.Elf', return_value=image), patch('core_bridge.sdk_elf_fingerprint', return_value=123) as fid, \
                 patch('coreview_gdb.linked_dwarf_versions', return_value={5}), \
                 patch('core_disassembly.elf_code_ranges', return_value=[CodeRange(linked, linked + 16, 'thumb')]):
             overlay = saved_gdb_unwind_code(core, [module], module, symbols, (base + 1, base + 5, base + 9))
@@ -5553,7 +5505,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         compressed = compressor.compress(header) + compressor.flush()
         with TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name, data, sdk_percent in (('raw', header, [0, 50]), ('gzip', compressed, [0, 50]),
+            for name, data, sdk_percent in (('raw', header, [0, 50, 100]), ('gzip', compressed, [0, 50, 100]),
                                             ('incomplete', compressed[:-5], [0])):
                 with self.subTest(name=name):
                     path = folder / f'{name}.psp2dmp'
@@ -5566,7 +5518,6 @@ class SavedCaptureControlTests(unittest.TestCase):
                     self.assertEqual([row['percent'] for row in sdk], sdk_percent)
                     self.assertEqual([row['percent'] for row in raw], [0, 99, 100])
                     self.assertTrue(all(row['task'] == 'Loading' and row['request_id'] == 0 for row in sdk))
-                    self.assertEqual([row['phase'] for row in sdk], ['stream_start', 'stream_complete'][:len(sdk)])
 
     def test_saved_core_requires_arm_core_fields_in_plain_and_gzip_inputs(self):
         for kind, machine in ((4, 40), (2, 40), (4, 3)):
@@ -5581,98 +5532,6 @@ class SavedCaptureControlTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, 'not a little-endian ARM ELF32 core dump'):
                             Core(data)
-
-    def test_native_core_identity_uses_the_filename_only_as_advisory_metadata(self):
-        pid = 0x52edb
-        program = 'demo-worker.self'
-        process_path = 'host0:' + 'capture\\build/' + program
-        raw_path = process_path.encode() + b'\0'
-        process = bytearray(92)
-        struct.pack_into('<I', process, 8, pid)
-        struct.pack_into('<I', process, 88, len(raw_path))
-        process += raw_path + bytes(-len(raw_path) % 4)
-        name = b'PROCESS_INFO\0'
-        note = struct.pack('<3I', len(name), len(process), 0x1002) + name + bytes(-len(name) % 4) + process
-        header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\x01\x01\x01',
-                             4, 40, 1, 0, 52, 0, 0x05000000, 52, 32, 1, 0, 0, 0)
-        native = header + struct.pack('<8I', 4, 84, 0, 0, len(note), 0, 0, 4) + note
-        expected = dict(kind='process', epoch=1795208017, pid=pid, program=program, temporary=True)
-        with TemporaryDirectory() as work:
-            for filename, identity, matches in (
-                (f'psp2core-1795208017-0x{pid:010x}-{program}.psp2dmp.tmp', expected, True),
-                (f'psp2core-1795208017-0x{pid + 1:010x}-{program}.psp2dmp',
-                 dict(expected, pid=pid + 1, temporary=False), False),
-                ('psp2core-1795208017-GPUCRASH.psp2dmp',
-                 dict(expected, kind='gpu-crash', pid=None, program=None, temporary=False), None),
-                ('backup copied.bin', None, None),
-                (f'psp2core-9999999999-0x{pid:010x}-{program}.psp2dmp', None, None),
-            ):
-                with self.subTest(filename=filename):
-                    saved = Path(work) / filename
-                    saved.write_bytes(native)
-                    output = StringIO()
-                    with redirect_stdout(output):
-                        self.assertEqual(parse_core_main([str(saved), '--native-identity']), 0)
-                    self.assertEqual(json.loads(output.getvalue()),
-                                     dict(basename=filename, native_filename=identity,
-                                          process=dict(pid=pid, path=process_path, program=program),
-                                          filename_matches_process=matches, salvage=None))
-
-    def test_saved_core_salvage_keeps_the_prefix_only_for_an_incomplete_native_extent(self):
-        header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\x01\x01\x01',
-                             4, 40, 1, 0, 52, 0, 0x05000000, 52, 32, 3, 0, 0, 0)
-        first = len(header) + 3 * 32
-        name = b'COREFILE_INFO'.ljust(16, b'\0')
-        accepted = struct.pack('<3I', len(name), 4, 0x1000) + name + bytes(4)
-        refused = struct.pack('<3I', 0, 64, 0x1001)
-        second = first + len(accepted)
-        available = second + len(refused)
-        table = (struct.pack('<8I', 4, first, 0, 0, len(accepted), 0, 0, 4)
-                 + struct.pack('<8I', 4, second, 0, 0, len(refused), 0, 0, 4)
-                 + struct.pack('<8I', 1, available, 0x81000000, 0x81000000, 4, 4, 7, 4))
-        prefix = header + table + accepted + refused
-        with self.assertRaisesRegex(ValueError, 'extends past its segment'):
-            Core(prefix)
-        with self.assertRaisesRegex(ValueError, 'extends past its segment'):
-            Core(prefix + bytes(4), salvage_incomplete=True)
-        with patch('sys.stderr', new=StringIO()) as diagnostic:
-            recovered = Core(prefix, salvage_incomplete=True)
-        self.assertIn('Ignored 2 remaining headers', diagnostic.getvalue())
-        self.assertEqual([note.name for note in recovered.notes], ['COREFILE_INFO'])
-        self.assertEqual(recovered.segments, [])
-        self.assertEqual(recovered.salvage, dict(incomplete=True, available_elf_bytes=available,
-                                                declared_elf_end=available + 4, first_unread_header=1,
-                                                first_unread_offset=second, remaining_headers=2,
-                                                recovered_notes=1, recovered_segments=0, gzip_complete=None))
-
-    def test_stock_core_progress_uses_header_index_and_stops_projecting_unsupported_headers(self):
-        header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\x01\x01\x01',
-                             4, 40, 1, 0, 52, 0, 0x05000000, 52, 32, 4, 0, 0, 0)
-        null = bytes(32)
-        unsupported = struct.pack('<8I', 2, 0, 0, 0, 0, 0, 0, 4)
-        for data, remaining in ((header + null * 4, [62, 75, 87]),
-                                (header + null * 2 + unsupported + null, [62])):
-            with self.subTest(remaining=remaining):
-                events = []
-                Core(data, sdk_progress=lambda phase, percent: events.append((phase, percent)))
-                self.assertEqual(events, [('stream_complete', 50)] +
-                                 [('program_headers', percent) for percent in remaining])
-
-    def test_stock_core_progress_replays_buffered_plain_and_gzip_cursors(self):
-        header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\x01\x01\x01',
-                             4, 40, 1, 0, 52, 0, 0x05000000, 52, 32, 0, 0, 0, 0)
-        plain = header + bytes(700000 - len(header))
-        compressor = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
-        gzip = compressor.compress(plain) + compressor.flush()
-        for data, cursors in ((plain, [(9, 131072), (28, 393216), (46, 655360)]),
-                              (gzip, [(28, 393216), (46, 655360)])):
-            with self.subTest(source_size=len(data)):
-                events = []
-                Core(data, sdk_progress=lambda phase, percent, **source: events.append((phase, percent, source)))
-                self.assertEqual(events, [
-                    ('stream_read', percent, {'source_cursor': cursor, 'source_size': len(data)})
-                    for percent, cursor in cursors
-                ] + [('stream_complete', 50, {})])
 
     def test_saved_unwind_find_function_with_signed_low_address(self):
         core = Core.__new__(Core)

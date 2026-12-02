@@ -45,6 +45,16 @@ if ($Python -ne "") {
 Write-Host "==> Syncing Python environment via uv..."
 Push-Location $Root
 try {
+    if ((Test-Path (Join-Path $Root ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $coreToml = Join-Path $Root "third_party/psp2_core_parse/pyproject.toml"
+        $gpuToml = Join-Path $Root "third_party/psp2_gpucrash_parse/pyproject.toml"
+        if (-not (Test-Path $coreToml) -or -not (Test-Path $gpuToml)) {
+            Write-Host "==> Initializing git submodules (psp2_core_parse, psp2_gpucrash_parse)..."
+            & git submodule update --init --recursive
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    }
+
     & uv @syncArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

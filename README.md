@@ -85,7 +85,7 @@ Other install / checkout options:
 | `gdb_bridge.py` | Attach GNU GDB to one or more debuggable DevKit processes (`--also-pid`), or run parallel bridges across multiple DevKits simultaneously |
 | `process_snapshot.py` | Query live processes, modules, libraries, threads, breakpoints, sync objects, and sockets without keeping the target stopped |
 | `heapdump.py`, `a9_pipeline.py` | Inspect live/saved SceLibc heaps (`--check`, `--bins`, `--sdk-text`) and run static Cortex-A9 VFP/NEON pipeline timing |
-| `parse_core.py` | Read Vita core dumps (`psp2core-*.psp2dmp`) and GPU crash sidecars (`gpu_core_dump_*.bin`), extract screenshots/userdata, and write GDB cores |
+| `third_party/psp2_core_parse`, `third_party/psp2_gpucrash_parse` | Submoduled core dump parsers (`vita-analyze core` / `psp2-core-parse` and `vita-analyze gpucrash` / `psp2-gpucrash-parse`) for `.psp2dmp`, encrypted `.spsp2dmp`/`.psp2kerndmp`, `.caf`, GPUCRASH dumps, and DevKit `gpu_core_dump_*.bin` sidecars |
 | `psp2coreview.py` | Run Core Dump Viewer script commands against a saved dump, with GDB for stack, Watch expressions, and intrinsics |
 | `crash_server.py`, `collect_crash.py` | Store native dumps and ELF symbols locally, collect live DBGP crash dumps, query reports, and unwind saved stacks |
 | `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, export PCM to WAV, and write v1.0.3 `.sulpha` datastores |
@@ -1662,33 +1662,25 @@ accepts 0–100%. The other seven battery fields are telemetry.
 
 ### Core dumps and controller captures
 
-The native reader accepts ARM ELF core files, including gzip-compressed
-dumps and copies saved under a different filename. A cancelled dump can
-have a complete gzip stream and incomplete ELF data. For a temporary file
-with stale note offsets, run `parse_core.py FILE --salvage-incomplete --json
-OUTPUT`. It keeps the notes before the first invalid offset, reports the
-discarded tail, and records the boundary in the JSON `salvage` field.
+Vita core dump and GPU crash analysis is powered by two git submodules:
+[psp2_core_parse](https://github.com/shoui520/psp2_core_parse) (`third_party/psp2_core_parse`,
+exposed as `vita-analyze core` / `psp2-core-parse`) and
+[psp2_gpucrash_parse](https://github.com/shoui520/psp2_gpucrash_parse)
+(`third_party/psp2_gpucrash_parse`, exposed as `vita-analyze gpucrash` / `psp2-gpucrash-parse`).
+Clone with `git clone --recurse-submodules`, or run `git submodule update --init --recursive`
+after cloning (`./install.sh` and `.\install.ps1` initialize them automatically).
 
-Run `parse_core.py FILE --native-identity` to compare the native filename's
-PID and program against the saved process note. Renamed dumps still report
-the saved identity. Add `--salvage-incomplete` for a cancelled dump.
-
-For detailed dump analysis, install [psp2_core_parse](https://github.com/shoui520/psp2_core_parse)
-or [psp2_gpucrash_parse](https://github.com/shoui520/psp2_gpucrash_parse) in the
-same Python environment. `--details` selects the GPU parser for an ELF
-core with a `GPU_INFO` note, including gzip-compressed and renamed dumps.
-It also accepts the native `psp2core-*-GPUCRASH.psp2dmp` and
-`psp2core-GPUCRASH-*.psp2dmp` names, `--gpu-dump FILE`, or an explicit
-`--kind gpu`. A standalone DevKit `gpu_core_dump_*.bin` is recognized by
-its file header. The ordinary `parse_core.py --gdb-core` workflow is also
-available.
+`psp2-core-parse` handles plain `.psp2dmp`, encrypted `.spsp2dmp`, kernel `.psp2kerndmp`,
+standalone `.caf` files, partial/truncated dumps, and `SYSTEM_INFO2` screenshot extraction.
+`psp2-gpucrash-parse` decodes SGX543/SGX543MP4 `GPU_INFO` notes and standalone DevKit
+`gpu_core_dump_*.bin` sidecars, including correlation with `--gpu-dump`.
 
 ```sh
-python3 devkit/parse_core.py dump.psp2dmp --details --json analysis.json
-python3 devkit/parse_core.py gpu_core_dump_example.bin --details
-python3 devkit/parse_core.py dump.psp2dmp --details --gpu-dump gpu_core_dump_example.bin
-python3 devkit/parse_core.py dump.psp2dmp --details --gpu-dump-dir capture-folder
-python3 devkit/psp2coreview.py -q --script commands.txt --elf APP.elf dump.psp2dmp
+uv run vita-analyze core analyze dump.psp2dmp --image APP.elf
+uv run vita-analyze core info dump.spsp2dmp
+uv run vita-analyze gpucrash gpu-dump gpu_core_dump_example.bin
+uv run vita-analyze gpucrash analyze dump.psp2dmp --gpu-dump gpu_core_dump_example.bin
+uv run vita-coreview -q --script commands.txt --elf APP.elf dump.psp2dmp
 ```
 
 For a saved DWARF 5 frame, supplying the exact packed VitaSDK ELF with
@@ -1985,21 +1977,19 @@ For a suspended fiber, GDB starts from the saved context and uses
 captured ARM unwind tables where available. Pass the matching
 `--elf` for function names and source lines.
 
-For a native SceLibc heap, `parse_core.py FILE --heap [ADDRESS] --heap-check`
-reads saved allocator state. Use `heapdump.py "$SOCK" PID --mspace ADDRESS
---check` to inspect a running debuggable process. Omit `--mspace` to
-resolve the default SceLibc state from its native export table, or use
-`--list` to show the known addresses. Live inspection takes a bounded
-snapshot while the process is stopped and restores its prior execution
-state.
-Use `--heap-bins` on a saved dump or `--bins` on the live inspector for
-free-list membership, size classes, reciprocal links, and tree parent,
-bin index and branch placement checks. The live inspector checks the
-captured bytes after the process state is restored. `stock_first_errors`
-reports the first chunk finding in each segment in SDK check order
-when the saved topology and metadata make that determination possible.
+For a native SceLibc heap, `heapdump.py --core FILE [--mspace ADDRESS] --check`
+(`uv run vita-analyze heap --core FILE --check`) reads saved allocator state. Use
+`heapdump.py "$SOCK" PID --mspace ADDRESS --check` to inspect a running debuggable
+process. Omit `--mspace` to resolve the default SceLibc state from its native export
+table, or use `--list` to show the known addresses. Live inspection takes a bounded
+snapshot while the process is stopped and restores its prior execution state.
+Use `--bins` on either a saved dump or the live inspector for free-list membership,
+size classes, reciprocal links, and tree parent, bin index and branch placement
+checks. The live inspector checks the captured bytes after the process state is
+restored. `stock_first_errors` reports the first chunk finding in each segment in
+SDK check order when the saved topology and metadata make that determination possible.
 
-Use `--heap-sdk-text [view|check|both]` with `parse_core.py --heap` for
+Use `--sdk-text [view|check|both]` with `heapdump.py --core FILE` for
 the stock text report. In Core View, the same mode is available as
 `process heap --sdk-text [view|check|both] [ADDRESS]`. The live inspector
 accepts `--sdk-text [view|check|both]`. With the mode omitted, the text

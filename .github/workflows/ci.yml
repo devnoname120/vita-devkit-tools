@@ -16,6 +16,8 @@ jobs:
         python-version: ["3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,6 +40,10 @@ jobs:
           uv run vita-devkit list > /dev/null
           uv run vita-console --help > /dev/null
           uv run vita-ctrl help > /dev/null
+          uv run vita-analyze core --help > /dev/null
+          uv run vita-analyze gpucrash --help > /dev/null
+          uv run psp2-core-parse --help > /dev/null
+          uv run psp2-gpucrash-parse --help > /dev/null
           uv build --wheel --out-dir dist-ci
         shell: bash
 
@@ -82,4 +88,8 @@ jobs:
           /tmp/deci4p_unlock_test_loader
 
       - name: Run full host unit test suite
-        run: uv run python -m unittest discover -s razor/tests
+        run: |
+          uv run python -m unittest discover -s razor/tests
+          uv run --with pytest pytest -q third_party/psp2_core_parse/tests
+          uv run python -m unittest discover -s third_party/psp2_gpucrash_parse/tests
+        shell: bash

@@ -44,7 +44,7 @@ from event_reports import event_values
 from event_schema import decode_capture
 from packet_log import CapturedStream
 from pamp_wire import HEADER as PAMP_HEADER, PROTOCOL as PAMP, STARTED, STOPPED, TRACE_DATA
-from parse_core import Segment, decode_tty
+from core_bridge import Segment, decode_tty
 from psp2coreview import DumpView
 from rep import ReplayImage
 from rep_compile import SurfaceAllocations

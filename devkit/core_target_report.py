@@ -5,7 +5,7 @@ import struct
 
 from core_exceptions import select_exception_thread
 from dbgp_objects import SDK_APPLICATION_OBJECT_TYPES, extended_wait_detail, stop_reason_properties
-from parse_core import decode, user_data
+from core_bridge import decode, user_data
 from pobjects_yaml import fields, modules, process_resources, stop_reason, threads
 
 
