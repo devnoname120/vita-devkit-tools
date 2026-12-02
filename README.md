@@ -30,90 +30,6 @@ Each tool's `--help` (or its header) says how to use it; `examples/` has worked 
   in-scope SDK operations verified (**98.98%**, 0 Missing). See also
   [razor/parity/REMAINING.md](razor/parity/REMAINING.md) and [razor/PARITY.md](razor/PARITY.md).
 
-## Retail Vita
-
-`retail-cp/` makes a retail Vita a DevKit for these tools: a taiHEN kernel plugin stands in for
-the DevKit's CP board and loads the DevKit's own Target Manager modules, ported to retail. All
-of it over the Vita's USB port:
-
-- launch, spawn and kill apps from the PC, with `host0:` files, console output, input
-  (buttons, sticks, touch), screenshots and VPK installs;
-- CPU profiling: DTrace sampling with call stacks (backtraces through DWARF CFI), and psp2prof's
-  whole-system profiles (every core, kernel and syscalls);
-- GPU: Razor live metrics (GPU jobs and counters) and Razor frame captures (.sgx);
-- hardware breakpoints and watchpoints in a process;
-- core dumps of crashed processes on demand (`pdump`), with backtraces;
-- resets, reboots and file copies without FTP or network.
-
-Tested only on a PCH-2000 with firmware 3.65, Ensō and taiHEN: retail-cp patches 3.65 kernel
-code at fixed offsets, so other firmware versions will most likely not work. No kernel modules
-are provided, neither Sony's nor built plugins. [RETAIL.md](RETAIL.md) has per-tool details.
-
-### What you need
-
-Decrypted DevKit 3.65 (3.650.011) `os0:kd/` modules as ELF files, which you must obtain
-yourself:
-
-| File | What it is |
-|---|---|
-| `dbgusb.elf` | DECI4p over the Vita's USB port |
-| `deci4p_dfmgr.elf` | DECI4p manager (DCMP) |
-| `syslibtrace.elf` | library tracing, needed by pamgr and DTrace |
-| `pamgr.elf` | Performance Analyzer (Razor live) |
-| `deci4p_ttyp.elf` | TTY consoles |
-| `deci4p_userp.elf` | process stdio |
-| `deci4p_ctrlp.elf` | buttons, sticks and touch (CTRLP) |
-| `deci4p_loadp.elf` | launch and kill (LOADP) |
-| `deci4p_drfp.elf` | host0: (DRFP) |
-| `deci4p_dbgp.elf` | debugger and core dumps (DBGP) |
-| `deci4p_dtracep.elf` | DTrace |
-| `deci4p_vcp.elf` | screenshots (VCP) |
-
-Also VitaSDK (`$VITASDK`, with its taiHEN stubs) and Python 3.
-
-### Build and install
-
-```
-cmake -S retail-cp -B build/retail-cp && cmake --build build/retail-cp
-retail-cp/port_modules.py --modules DEVKIT_FS/os0/kd --out build/retail-modules
-```
-
-Copy `retail-cp.skprx` and the `*-retail.skprx` files to `ur0:tai/`, add
-`ur0:tai/retail-cp.skprx` under `*KERNEL` in `ur0:tai/config.txt` (above other USB plugins) and
-reboot. The first copy needs VitaShell or FTP; after that `devkit/retail_vita.sh put` works over
-USB.
-
-### What changes on the Vita
-
-It behaves like a DevKit in development mode:
-
-- Development mode (switch 0x9F) and hardware debug (0xE4) are set in Syscon's boot block and
-  stay set until you uninstall (below): removing the plugin by hand does not clear them.
-- No crash dialog and no automatic core dump: a crashed app (or the shell) stays stopped until
-  `pdump`/`kill` or a reset; launches fail (LOADP 0x3003B) meanwhile.
-- The USB port is the debug port (054C:04CD): no MTP or USB charging-only mode.
-- No idle sleep; suspend only turns the screen off. Apps keep running with the screen off.
-- OS reboots and kernel crashes restart through Syscon (a crash leaves a `crash=` line in
-  `ur0:data/retail-debug/cp.txt`).
-- Kernel `printf` output goes over TTY to the host (`devkit_console.py --retail`, deci4p_host's
-  `tty.log`), as on a DevKit.
-- The QA flag that lets processes open `host0:` is set, so apps can run straight from the host.
-- No lock screen: the shell boots straight to the home screen.
-
-### Uninstall
-
-With the Vita connected and retail-cp running:
-
-```
-devkit/retail_vita.sh uninstall
-```
-
-It takes `retail-cp.skprx` out of `ux0:tai/config.txt` and `ur0:tai/config.txt`, then retail-cp
-clears development mode and hardware debug in Syscon's boot block, deletes the files it was
-installed with (`ur0:tai/retail-cp.skprx`, the `*-retail.skprx` files and
-`ur0:data/retail-debug/`) and restarts the Vita, which comes back as a retail Vita with MTP.
-Don't remove retail-cp from the config by hand first: without it nothing can clear the switches.
-
 ## devkit/
 
 | Tool | What it does |
@@ -2947,6 +2863,90 @@ on the PC turns one or more of those files into the profile for `-fprofile-instr
 verified, **98.98%**), [remaining work audit](razor/parity/REMAINING.md), and
 [the Razor and Occam checklist](razor/PARITY.md) track host, capture and
 DevKit verification.
+
+## Retail Vita
+
+`retail-cp/` makes a retail Vita a DevKit for these tools: a taiHEN kernel plugin stands in for
+the DevKit's CP board and loads the DevKit's own Target Manager modules, ported to retail. All
+of it over the Vita's USB port:
+
+- launch, spawn and kill apps from the PC, with `host0:` files, console output, input
+  (buttons, sticks, touch), screenshots and VPK installs;
+- CPU profiling: DTrace sampling with call stacks (backtraces through DWARF CFI), and psp2prof's
+  whole-system profiles (every core, kernel and syscalls);
+- GPU: Razor live metrics (GPU jobs and counters) and Razor frame captures (.sgx);
+- hardware breakpoints and watchpoints in a process;
+- core dumps of crashed processes on demand (`pdump`), with backtraces;
+- resets, reboots and file copies without FTP or network.
+
+Tested only on a PCH-2000 with firmware 3.65, Ensō and taiHEN: retail-cp patches 3.65 kernel
+code at fixed offsets, so other firmware versions will most likely not work. No kernel modules
+are provided, neither Sony's nor built plugins. [RETAIL.md](RETAIL.md) has per-tool details.
+
+### What you need
+
+Decrypted DevKit 3.65 (3.650.011) `os0:kd/` modules as ELF files, which you must obtain
+yourself:
+
+| File | What it is |
+|---|---|
+| `dbgusb.elf` | DECI4p over the Vita's USB port |
+| `deci4p_dfmgr.elf` | DECI4p manager (DCMP) |
+| `syslibtrace.elf` | library tracing, needed by pamgr and DTrace |
+| `pamgr.elf` | Performance Analyzer (Razor live) |
+| `deci4p_ttyp.elf` | TTY consoles |
+| `deci4p_userp.elf` | process stdio |
+| `deci4p_ctrlp.elf` | buttons, sticks and touch (CTRLP) |
+| `deci4p_loadp.elf` | launch and kill (LOADP) |
+| `deci4p_drfp.elf` | host0: (DRFP) |
+| `deci4p_dbgp.elf` | debugger and core dumps (DBGP) |
+| `deci4p_dtracep.elf` | DTrace |
+| `deci4p_vcp.elf` | screenshots (VCP) |
+
+Also VitaSDK (`$VITASDK`, with its taiHEN stubs) and Python 3.
+
+### Build and install
+
+```
+cmake -S retail-cp -B build/retail-cp && cmake --build build/retail-cp
+retail-cp/port_modules.py --modules DEVKIT_FS/os0/kd --out build/retail-modules
+```
+
+Copy `retail-cp.skprx` and the `*-retail.skprx` files to `ur0:tai/`, add
+`ur0:tai/retail-cp.skprx` under `*KERNEL` in `ur0:tai/config.txt` (above other USB plugins) and
+reboot. The first copy needs VitaShell or FTP; after that `devkit/retail_vita.sh put` works over
+USB.
+
+### What changes on the Vita
+
+It behaves like a DevKit in development mode:
+
+- Development mode (switch 0x9F) and hardware debug (0xE4) are set in Syscon's boot block and
+  stay set until you uninstall (below): removing the plugin by hand does not clear them.
+- No crash dialog and no automatic core dump: a crashed app (or the shell) stays stopped until
+  `pdump`/`kill` or a reset; launches fail (LOADP 0x3003B) meanwhile.
+- The USB port is the debug port (054C:04CD): no MTP or USB charging-only mode.
+- No idle sleep; suspend only turns the screen off. Apps keep running with the screen off.
+- OS reboots and kernel crashes restart through Syscon (a crash leaves a `crash=` line in
+  `ur0:data/retail-debug/cp.txt`).
+- Kernel `printf` output goes over TTY to the host (`devkit_console.py --retail`, deci4p_host's
+  `tty.log`), as on a DevKit.
+- The QA flag that lets processes open `host0:` is set, so apps can run straight from the host.
+- No lock screen: the shell boots straight to the home screen.
+
+### Uninstall
+
+With the Vita connected and retail-cp running:
+
+```
+devkit/retail_vita.sh uninstall
+```
+
+It takes `retail-cp.skprx` out of `ux0:tai/config.txt` and `ur0:tai/config.txt`, then retail-cp
+clears development mode and hardware debug in Syscon's boot block, deletes the files it was
+installed with (`ur0:tai/retail-cp.skprx`, the `*-retail.skprx` files and
+`ur0:data/retail-debug/`) and restarts the Vita, which comes back as a retail Vita with MTP.
+Don't remove retail-cp from the config by hand first: without it nothing can clear the switches.
 
 ## retail-cp/
 
