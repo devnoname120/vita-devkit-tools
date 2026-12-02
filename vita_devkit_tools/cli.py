@@ -29,6 +29,7 @@ DEVKIT_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         ("title", "devkit/title_lifecycle.py", "Managed title/process/core/LiveArea lifecycle"),
         ("promote", "devkit/vpk_promote.py", "Extract and promote a .vpk or app folder onto a Vita (alias: vpk-install)"),
         ("stage", "devkit/vpk_promoter/stage.py", "Stage a VPK with clean-room head.bin for host0: promotion"),
+        ("plugin", "devkit/tai_install.py", "Install/remove/show ur0:tai/ plugins without Unsafe Homebrew"),
         ("pkg", "devkit/package_targets.py", "Plan/run package installs across saved targets"),
         ("files", "devkit/app_data.py", "Manage DevKit files and title data over RDRFP"),
         ("pfs", "devkit/pfs_mount.py", "Mount DevKit filesystem (Linux FUSE / macOS NFSv3)"),
@@ -153,6 +154,8 @@ ALIASES: dict[str, str] = {
     "vcp": "devkit/vcp_capture.py",
     "vpk-install": "devkit/vpk_promote.py",
     "vpk-promote": "devkit/vpk_promote.py",
+    "tai-install": "devkit/tai_install.py",
+    "install-plugin": "devkit/tai_install.py",
     "system-update": "devkit/system_update.py",
     "retail": "devkit/retail_vita.py",
     # Offline aliases kept working under vita-devkit too for backwards compatibility
@@ -381,7 +384,7 @@ def cmd_doctor(check_usb: bool = False) -> int:
         missing_required += 1
 
     if check_usb and backend is not None:
-        from host_compat import usb_find
+        from host_compat import LINUX_UDEV_RULES, usb_find
 
         print("\nVisible Sony Vita USB devices (read-only scan):")
         known = (
@@ -389,18 +392,39 @@ def cmd_doctor(check_usb: bool = False) -> int:
             (0x04CD, "Vita debug USB (UDC)"),
             (0x04E4, "Vita multi-use / CMA USB"),
         )
+        is_linux = sys.platform.startswith("linux")
         any_found = False
+        needs_udev = False
         for pid, desc in known:
             try:
                 devices = list(usb_find(find_all=True, idVendor=0x054C, idProduct=pid) or ())
             except Exception as exc:  # noqa: BLE001
                 print(f"  054c:{pid:04x} ({desc}): scan error: {exc}")
+                if is_linux and ("permission" in str(exc).lower() or "access" in str(exc).lower() or getattr(exc, "errno", None) == 13):
+                    needs_udev = True
                 continue
             for dev in devices:
                 any_found = True
-                print(f"  054c:{pid:04x} ({desc}): bus {dev.bus} address {dev.address}")
+                perm_note = ""
+                if is_linux and dev.bus is not None and dev.address is not None:
+                    dev_node = f"/dev/bus/usb/{int(dev.bus):03d}/{int(dev.address):03d}"
+                    if os.path.exists(dev_node):
+                        if os.access(dev_node, os.R_OK | os.W_OK):
+                            perm_note = " [rw OK]"
+                        else:
+                            perm_note = f" [NO WRITE PERMISSION on {dev_node}]"
+                            needs_udev = True
+                print(f"  054c:{pid:04x} ({desc}): bus {dev.bus} address {dev.address}{perm_note}")
         if not any_found:
             print("  (none detected)")
+        if is_linux and needs_udev:
+            print(
+                "\nLinux USB permissions fix (avoids running under sudo):\n"
+                "  sudo tee /etc/udev/rules.d/99-psvita-devkit.rules <<'EOF'\n"
+                + "".join(f"  {line}\n" for line in LINUX_UDEV_RULES.splitlines())
+                + "  EOF\n"
+                "  sudo udevadm control --reload-rules && sudo udevadm trigger"
+            )
 
     print("\nOptional external tools:")
     for label, candidates in (
@@ -416,6 +440,12 @@ def cmd_doctor(check_usb: bool = False) -> int:
     return 1 if missing_required else 0
 
 
+_POWER_VALUE_OPTS = frozenset({
+    "--socket", "--control", "--timeout", "--vid", "--pid", "--wait", "--power",
+    "--log", "--raw", "--control-mode",
+})
+
+
 def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] | None:
     """Translate `power state|on|off|cycle|force-off|reset|reboot` to devkit_console.py args."""
     prog = "vita-retail power" if retail else "vita-devkit power"
@@ -428,17 +458,48 @@ def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] 
             f"usage: {prog} <{actions}> [devkit_console options...]\n"
             + ("" if retail else
                "\nNote: `power off` waits for state off (and falls back to force-off if VitaOS\n"
-               "rejects suspending or times out); pass `--no-wait` or `--no-force-fallback` to opt out.\n")
+               "rejects suspending or times out); pass `--no-wait` or `--no-force-fallback` to opt out.\n"
+               "Pass `--socket PATH` / `--control PATH` to send power steps through a running `console --control`.\n")
             + "\nExamples:\n"
             f"  {prog} state\n"
             + (f"  {prog} reset --wait off --wait on --timeout 200\n"
-               if retail else f"  {prog} cycle --timeout 5\n  {prog} off --timeout 15\n")
+               if retail else
+               f"  {prog} cycle --timeout 5\n"
+               f"  {prog} off --timeout 15\n"
+               f"  {prog} --socket /tmp/cp.sock off\n")
         )
         return None
-    action, tail = rest[0], rest[1:]
-    prefix = ["--retail"] if retail and "--retail" not in rest else []
-    if action.startswith("-"):
-        return [*prefix, *rest]
+    rewritten: list[str] = []
+    for arg in rest:
+        if arg == "--control":
+            rewritten.append("--socket")
+        elif arg.startswith("--control="):
+            rewritten.append("--socket=" + arg.split("=", 1)[1])
+        else:
+            rewritten.append(arg)
+    prefix = ["--retail"] if retail and "--retail" not in rewritten else []
+
+    action: str | None = None
+    action_idx: int | None = None
+    i = 0
+    while i < len(rewritten):
+        tok = rewritten[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            opt_name, has_eq, _ = tok.partition("=")
+            if not has_eq and opt_name in _POWER_VALUE_OPTS and i + 1 < len(rewritten):
+                i += 2
+            else:
+                i += 1
+            continue
+        action = tok
+        action_idx = i
+        break
+
+    if action is None:
+        return [*prefix, *rewritten]
+    tail = [*rewritten[:action_idx], *rewritten[action_idx + 1:]]
     if action == "state":
         return [*prefix, "--state", *tail]
     if action in valid:

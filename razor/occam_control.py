@@ -439,7 +439,7 @@ def main(action, argv, *, options=None):
     parser.add_argument('output', type=Path, nargs='?' if action == 'load' else None,
                         help='new RZR, XML or SQLite file. Omit for launch only with load')
     host = parser.add_mutually_exclusive_group()
-    host.add_argument('--socket', type=Path, help='existing debug host control socket')
+    host.add_argument('--socket', '--control', dest='socket', type=Path, help='existing debug host control socket')
     host.add_argument('--target', nargs='?', const='', metavar='NAME_OR_HWID',
                       help='registered DevKit for a scoped capture; omit the name for the default')
     parser.add_argument('--registry', type=Path, help='use this registry to resolve the DevKit')

@@ -71,7 +71,7 @@ import socket
 import sys
 from pathlib import Path
 
-from host_compat import local_socket
+from host_compat import local_socket, normalize_socket_argv
 
 
 def main():
@@ -79,9 +79,11 @@ def main():
                                      epilog='Commands:\n' + __doc__.split('Commands:\n', 1)[1],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('socket', type=Path, help="the stand-in's --control socket")
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help="the stand-in's --control socket (alternative to positional SOCKET)")
     parser.add_argument('command', nargs='*',
                         help='one command; with none, commands are read from stdin')
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=False))
 
     if args.command and args.command[0] == 'events':
         from deci4p_client import EVENT_CHANNELS, subscribe

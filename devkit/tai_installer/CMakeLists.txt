@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.16)
+if(NOT DEFINED ENV{VITASDK})
+  set(ENV{VITASDK} /usr/local/vitasdk)
+endif()
+set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain")
+project(tai_installer C)
+include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+add_executable(tai_installer main.c)
+target_compile_options(tai_installer PRIVATE -Wall -Wextra -Werror -std=gnu11)
+target_link_libraries(tai_installer SceLibKernel_stub SceIofilemgr_stub)
+# System authid grants ur0:tai/ access even when HENkaku Unsafe Homebrew is disabled.
+set(VITA_MAKE_FSELF_FLAGS "-a 0x2808000000000000")
+vita_create_self(tai_installer.bin tai_installer UNSAFE)

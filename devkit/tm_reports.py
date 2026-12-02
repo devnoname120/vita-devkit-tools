@@ -2758,7 +2758,7 @@ def dispatch(args, socket, *, sdk_quoting=False, sdk_fs_text=False, target_socke
 
 def main(argv=None):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, description=__doc__)
-    parser.add_argument('--socket', type=Path, default=os.environ.get('SOCK') or None)
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, default=os.environ.get('SOCK') or None)
     parser.add_argument('--target-socket', '--devices-socket', dest='target_sockets', action='append', type=Path,
                         default=[], metavar='SOCKET', help='supply an existing owned socket for target selection')
     parser.add_argument('--registry', type=Path, help='read target selectors from this registration database')

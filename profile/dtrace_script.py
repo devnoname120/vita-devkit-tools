@@ -3469,7 +3469,7 @@ def main():
 def run_command(resources):
     parser = argparse.ArgumentParser(description=__doc__,
                                      epilog='Pass D source macro arguments after --.')
-    parser.add_argument('--socket', type=Path, help='DECI4p control socket for target operations')
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, help='DECI4p control socket for target operations')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--dof', type=Path, action='append', metavar='FILE',
                         help='compiled Vita program DOF. Repeat to enable images in order on one handle')

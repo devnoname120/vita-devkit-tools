@@ -833,7 +833,7 @@ def main(argv=None):
     inspect.add_argument('--extract', type=Path, help='write event payloads and metadata into a new directory')
     inspect.add_argument('--record-fields', action='store_true', help='include typed pad and touch record data')
     record = commands.add_parser('record', help='record pad and touch to a native CTRL file')
-    record.add_argument('--socket', type=Path, required=True)
+    record.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     record.add_argument('--channels', type=int, choices=(1, 2, 3), default=3)
     record.add_argument('--seconds', type=float, help='capture duration. Omit to stop with Ctrl+C')
     record.add_argument('--extended', action='store_true', help='record native controller port and type information')
@@ -855,14 +855,14 @@ def main(argv=None):
                              '(v1 is default: v1 streams live and avoids Sony 3.60 psp2ctrl v3 playback crashes)')
     record.add_argument('capture', type=Path, help='new capture file, or - for stdout')
     play = commands.add_parser('play', help='replay captured buttons, sticks, and touch using device timestamps')
-    play.add_argument('--socket', type=Path, required=True)
+    play.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     play.add_argument('captures', nargs='+', type=Path, metavar='CAPTURE', help='capture filenames, or - for stdin')
     play.add_argument('--order', choices=('listed', 'shuffle', 'random'), default='listed',
                       help='play in order, shuffle each round, or draw files with replacement')
     play.add_argument('--repeat', type=int, default=1, help='number of playlist rounds, 0 repeats until interrupted')
     play.add_argument('--seed', type=integer, help='make shuffle or random order reproducible')
     generator = commands.add_parser('random', help='generate and play timestamped random controller input')
-    generator.add_argument('--socket', type=Path, required=True)
+    generator.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     generator.add_argument('--seconds', type=float, required=True)
     generator.add_argument('--rate', type=float, default=60, help='controller samples per second')
     generator.add_argument('--button', action='append', type=button_probability, default=[], metavar='BUTTON=PROB')
@@ -883,7 +883,7 @@ def main(argv=None):
     pad.add_argument('--wide-axes', nargs=4, type=integer, metavar=('LX', 'LY', 'RX', 'RY'),
                      help='separate offsets for titles in wide analog mode (default: --axes)')
     touch = commands.add_parser('touch', help='play a timed multi-contact touch state and release it')
-    touch.add_argument('--socket', type=Path, required=True)
+    touch.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     touch.add_argument('--panel', type=int, choices=(0, 1), required=True)
     touch.add_argument('--contact', nargs=4, type=integer, action='append', required=True,
                        metavar=('ID', 'FORCE', 'X', 'Y'), help='one contact in native panel coordinates')
@@ -899,9 +899,9 @@ def main(argv=None):
     clear = commands.add_parser('clear-rapid-fire', help='clear a firmware rapid-fire rule')
     clear.add_argument('index', type=int, choices=range(16))
     pair = commands.add_parser('pair-ds3', help='pair one controller connected to this host over USB with the DevKit')
-    pair.add_argument('--socket', type=Path, required=True)
+    pair.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     for command in (ports, panel, pad, rapid, clear):
-        command.add_argument('--socket', type=Path, required=True)
+        command.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == 'pair-ds3':
         print(json.dumps(pair_ds3(args.socket)))

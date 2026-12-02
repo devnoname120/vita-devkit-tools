@@ -5,7 +5,7 @@ import re
 import sys
 
 
-NATIVE_PREFIX = ('--socket', '--registry', '--host0', '--input-socket')
+NATIVE_PREFIX = ('--socket', '--control', '--registry', '--host0', '--input-socket')
 VALUE_OPTIONS = dict(t='target', e='exit_on_text', i='input', f='fsroot',
                      y='timeout', z='last_event_timeout')
 SWITCHES = {'c': ('keys', True), 'w': ('wait', True), 'p': ('console', 'stdonly'),
@@ -129,7 +129,7 @@ def compatibility_arguments(arguments, program):
                                      usage='%(prog)s [connection options] [SDK options] [--] SELF [ARGS ...]',
                                      epilog='See launch_console.py --sdk-help compatibility for switch mappings. '
                                             'Put -- before an ambiguous local executable path.')
-    parser.add_argument('--socket', help='existing debug host control socket')
+    parser.add_argument('--socket', '--control', dest='socket', help='existing debug host control socket')
     parser.add_argument('--registry', help='target registry for a scoped /d or /da launch')
     parser.add_argument('--host0', help='file-serving root for a scoped /d or /da launch')
     parser.add_argument('--input-socket', help='alternate TTYP0 input socket')

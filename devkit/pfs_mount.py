@@ -19,6 +19,7 @@ from app_data import (AppData, CREATE, EXCLUSIVE, OWNER_READ_WRITE, RDRFP, READ_
 from deci4p_client import Pipe
 from deci4p_wire import HEADER, encode_packet
 from devkit_console import WAIT_STATES
+from host_compat import normalize_socket_argv
 from tm_network import (PORT, POWER_COMPLETE, POWER_FAILED, POWER_STARTED, NetworkLink,
                         power_notification, read_packet)
 from tm_targets import TargetRegistry
@@ -549,6 +550,8 @@ def unmount(mountpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', nargs='?', type=Path, help='deci4p_host.py --control socket')
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help='deci4p_host.py --control socket (alternative to positional SOCKET)')
     parser.add_argument('mountpoint', type=Path, help='local mount directory')
     connection = parser.add_mutually_exclusive_group()
     connection.add_argument('--host', help='SDK TCP host')
@@ -563,7 +566,7 @@ def main():
     parser.add_argument('--read-only', action='store_true')
     parser.add_argument('--backend', choices=('auto', 'fuse', 'nfs'), default='auto',
                         help='mount frontend (auto: native NFSv3 on macOS, FUSE on other systems)')
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True))
 
     network = args.host is not None or args.target is not None
     if network == (args.socket is not None):

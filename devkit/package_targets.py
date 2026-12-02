@@ -96,7 +96,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--registry', type=Path, help='DevKit registration database')
     parser.add_argument('--execute', action='store_true', help='run the plan through the supplied control sockets')
-    parser.add_argument('--socket', action='append', default=[], type=Path, metavar='PATH',
+    parser.add_argument('--socket', '--control', dest='socket', action='append', default=[], type=Path, metavar='PATH',
                         help='one existing registered control socket per selected DevKit')
     parser.add_argument('--timeout', type=float, help='seconds to wait for the native result per DevKit')
     operations = parser.add_subparsers(dest='operation', required=True)

@@ -219,7 +219,7 @@ def write_console(records, format, out, err):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('events', nargs='?', type=Path, help='JSONL written by deci4p_host.py --events, or - for stdin')
-    parser.add_argument('--socket', type=Path, help='subscribe to the live console on this control socket')
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, help='subscribe to the live console on this control socket')
     parser.add_argument('--target', nargs='?', const='', metavar='KIT',
                         help='read console output from a registered Target Manager unit')
     parser.add_argument('--registry', type=Path, help='use this registry with --target')

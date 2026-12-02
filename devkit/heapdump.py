@@ -15,6 +15,7 @@ from core_heap_text import SDK_HEAP_MODES, heap_sdk_text
 from core_libraries import decode_libraries
 from dbgp import DBGP, MODULE, DebugPort
 from deci4p_client import Pipe
+from host_compat import normalize_socket_argv
 from process_snapshot import snapshot
 
 
@@ -136,6 +137,8 @@ def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interru
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path, help='control socket of deci4p_host.py')
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help='control socket of deci4p_host.py (alternative to positional SOCKET)')
     parser.add_argument('pid', type=lambda value: int(value, 0), help='the exact debuggable process ID')
     parser.add_argument('--mspace', action='append', default=[], metavar='ADDRESS',
                         help='report an application-supplied mspace address; repeat to select multiple')
@@ -147,7 +150,7 @@ def main():
     parser.add_argument('--max-bytes', type=lambda value: int(value, 0), default=4 << 20,
                         help='maximum snapshot bytes across all selected heaps (default 4 MiB)')
     parser.add_argument('--seconds', type=float, default=8, help='stop-time budget for reading, in seconds')
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True))
     if not 0 < args.pid < ADDRESS_LIMIT:
         parser.error('PID must be a nonzero 32-bit process ID')
     if not STATE_SIZE <= args.max_bytes <= 32 << 20 or not math.isfinite(args.seconds) or not 0 < args.seconds <= 30:

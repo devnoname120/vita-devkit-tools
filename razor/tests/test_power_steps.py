@@ -1,14 +1,19 @@
 from contextlib import redirect_stderr
+import errno
 import io
 from pathlib import Path
 import struct
 import sys
+import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
 
 from devkit_console import (
     Console,
+    ControlServer,
     HEADER,
     HEADER_MAGIC,
     KERNEL_TTY,
@@ -21,7 +26,9 @@ from devkit_console import (
     Steps,
     TTY_LEN,
     power_step,
+    run_via_control_socket,
 )
+from host_compat import format_usb_error, parse_octal_mode
 
 
 def make_packet(src, dst, protocol, payload):
@@ -326,3 +333,100 @@ class PowerSequenceTests(unittest.TestCase):
             self._answer_state(steps, tag, 0, 1.05)
         self.assertTrue(steps.finished)
         self.assertFalse(steps.failed)
+
+    def test_format_usb_error_and_octal_mode(self):
+        class FakeUsbErr(Exception):
+            def __init__(self, err_no=None, backend=None):
+                self.errno = err_no
+                self.backend_error_code = backend
+                super().__init__('usb error')
+
+        linux_perm = format_usb_error(0x054c, 0x0432, FakeUsbErr(errno.EACCES), platform_name='linux')
+        self.assertIn('udev rules', linux_perm)
+        self.assertIn('vita-devkit doctor --usb', linux_perm)
+
+        mac_access = format_usb_error(0x054c, 0x0432, FakeUsbErr(errno.EACCES), platform_name='darwin')
+        self.assertIn('already holds the interface', mac_access)
+        self.assertIn('--control socket', mac_access)
+
+        busy = format_usb_error(0x054c, 0x0432, FakeUsbErr(backend=-6), platform_name='linux')
+        self.assertIn('is busy', busy)
+        self.assertIn('--control socket', busy)
+
+        self.assertEqual(parse_octal_mode('0660'), 0o660)
+        self.assertEqual(parse_octal_mode('600'), 0o600)
+        with self.assertRaises(ValueError):
+            parse_octal_mode('0999')
+        with self.assertRaises(ValueError):
+            parse_octal_mode('1000')
+
+    def test_cp_control_server_roundtrip_with_fallback_and_second_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / 'cp.sock'
+            server = ControlServer(sock_path)
+            sent = []
+            console = Console(sent.append, io.StringIO(), None, None, quiet_cp=True, power=None)
+            state = 0x100
+            rejected_once = False
+            stop = threading.Event()
+
+            def pump_server():
+                nonlocal state, rejected_once
+                with redirect_stderr(io.StringIO()):
+                    while not stop.is_set():
+                        now = time.monotonic()
+                        server.poll(now, console, sent.append)
+                        while sent:
+                            pkt = sent.pop(0)
+                            data = pkt[HEADER.size:]
+                            kind, code, _, tag, _ = struct.unpack_from('<BBHII', data)
+                            if kind != 4:
+                                continue
+                            if code == 0:
+                                reply = struct.pack('<BBHIIII', 4, 1, 0, tag, 0, 0, state)
+                                console.feed(make_packet(NODE_CP, NODE_PC, 0x2000, reply))
+                            elif code == 2:
+                                cmd = struct.unpack_from('<I', data, 12)[0]
+                                reply = struct.pack('<BBHIII', 4, 3, 0, tag, 0, 0)
+                                console.feed(make_packet(NODE_CP, NODE_PC, 0x2000, reply))
+                                if cmd == POWER_CODES['off'] and not rejected_once:
+                                    rejected_once = True
+                                    console.feed(make_tty_packet(
+                                        NODE_VITA_SDIO, KERNEL_TTY + 3,
+                                        b'[DECI] reject suspending system due to a busy process\n',
+                                    ))
+                                elif cmd == POWER_CODES['force-off']:
+                                    state = 0
+                        time.sleep(0.01)
+
+            worker = threading.Thread(target=pump_server, daemon=True)
+            worker.start()
+            try:
+                # 1. Power off hits DECI rejection and falls back to force-off through the daemon.
+                err1 = io.StringIO()
+                with redirect_stderr(err1):
+                    rc1 = run_via_control_socket(
+                        sock_path, [('power', POWER_CODES['off']), ('wait', 'off')], timeout=5.0,
+                    )
+                self.assertEqual(rc1, 0)
+                self.assertIn('falling back to 0xa0000000 (force-off)', err1.getvalue())
+                self.assertIn('power: off after', err1.getvalue())
+
+                # 2. Second client queries state through the same running daemon.
+                err2 = io.StringIO()
+                with redirect_stderr(err2):
+                    rc2 = run_via_control_socket(sock_path, [('state', None)], timeout=5.0)
+                self.assertEqual(rc2, 0)
+                self.assertIn('power: state off', err2.getvalue())
+
+                # 3. Missing socket returns clean error code 1.
+                err3 = io.StringIO()
+                with redirect_stderr(err3):
+                    rc3 = run_via_control_socket(Path(tmp) / 'missing.sock', [('state', None)], timeout=2.0)
+                self.assertEqual(rc3, 1)
+                self.assertIn('cannot connect to CP control socket', err3.getvalue())
+            finally:
+                stop.set()
+                worker.join(2)
+                server.close()
+            self.assertFalse(sock_path.exists())

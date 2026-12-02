@@ -17,6 +17,7 @@ from dbgp_objects import (OBJECT_SUMMARY_TYPES, PROCESS_INFO, SYNC_OBJECTS, form
 from deci4p_client import Pipe
 from deci4p_wire import WORD
 from error_names import describe
+from host_compat import normalize_socket_argv
 from pobjects_yaml import format_pobjects
 from tm_diagnostics import NET_GROUP, format_socket_report, socket_info
 
@@ -305,6 +306,8 @@ def socket_pid(selection, processes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path, help='control socket of deci4p_host.py')
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help='control socket of deci4p_host.py (alternative to positional SOCKET)')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--table', action='store_true', help='print the native SDK process listing table')
     group.add_argument('--process', type=uid, metavar='PID', help='select one native process record by ID')
@@ -331,7 +334,7 @@ def main():
     parser.add_argument('--memory-output', type=Path, metavar='FILE', help='save the exact bytes to a new file')
     parser.add_argument('--module-metadata', type=uid, metavar='ID', action='append', default=[],
                         help='include native metadata bytes for a module, repeat for more IDs')
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True))
     if args.module_metadata and args.modules is None:
         parser.error('--module-metadata requires --modules')
     if args.memory_output is not None and args.memory is None:

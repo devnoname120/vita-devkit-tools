@@ -549,7 +549,7 @@ def byte_extent(value):
 
 def inspect(argv):
     parser = argparse.ArgumentParser(prog='pamp.py inspect', description='Query a fresh native PAMP session.')
-    parser.add_argument('--socket', type=Path, required=True)
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     args = parser.parse_args(argv)
     with Pipe(args.socket, PROTOCOL) as pipe, Pamp(pipe) as pamp:
         free, = pamp.words(FREE, '<I')
@@ -562,7 +562,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'inspect':
         return inspect(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, epilog='Use pamp.py inspect to query PA configuration.')
-    parser.add_argument('--socket', type=Path, required=True)
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     parser.add_argument('output', type=Path, help='new file for the native 128-byte PA blocks')
     parser.add_argument('--mode', choices=('events', 'pft', 'pc-sample'), default='events')
     parser.add_argument('--arm-config', type=arm_configuration, metavar='CONTROL:TIMESTAMP_PERIOD:COUNTER_PERIOD',

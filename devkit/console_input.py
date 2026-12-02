@@ -86,7 +86,7 @@ def send_input(pipe, source, pid, tid, echo=None, *, keys=False, lines=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--socket', type=Path, required=True)
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     parser.add_argument('--pid', type=u32, default=0, help='process ID recorded in the packet header')
     parser.add_argument('--tid', type=u32, default=0, help='thread ID recorded in the packet header')
     parser.add_argument('--echo', action='store_true', help='echo acknowledged input to console subscribers and local stdout')

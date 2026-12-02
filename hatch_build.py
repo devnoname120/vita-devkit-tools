@@ -25,3 +25,7 @@ class RuntimeFilesHook(BuildHookInterface):
             promoter_file = root / "devkit" / "vpk_promoter" / name
             if promoter_file.is_file():
                 force_include[str(promoter_file)] = f"vita_devkit_tools/_runtime/devkit/vpk_promoter/{name}"
+        for name in ("main.c", "CMakeLists.txt"):
+            installer_file = root / "devkit" / "tai_installer" / name
+            if installer_file.is_file():
+                force_include[str(installer_file)] = f"vita_devkit_tools/_runtime/devkit/tai_installer/{name}"

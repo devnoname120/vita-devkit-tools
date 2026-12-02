@@ -560,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('source', type=Path, help='path to a .vpk archive or unpacked Vita app directory')
 
     conn = parser.add_mutually_exclusive_group()
-    conn.add_argument('--socket', type=Path, help='existing deci4p_host.py --control socket')
+    conn.add_argument('--socket', '--control', dest='socket', type=Path, help='existing deci4p_host.py --control socket')
     conn.add_argument('--usb', action='store_true', help='connect directly over Vita USB (054c:04cd; default)')
     conn.add_argument('--cp-usb', action='store_true', help='connect directly over DevKit CP mini-USB (054c:0432)')
     conn.add_argument('--target', nargs='?', const='', metavar='NAME_OR_HWID',

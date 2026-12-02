@@ -413,7 +413,7 @@ def launch_replay(socket_path, player, title_id, image, timeout, progress=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--socket', type=Path, required=True)
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, required=True)
     parser.add_argument('--timeout', type=float, default=30, help='seconds per reply')
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('info', help='query the replay SELF')

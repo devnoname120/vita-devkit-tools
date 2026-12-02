@@ -206,6 +206,14 @@ class CliPackagingTests(unittest.TestCase):
         self.assertEqual(cli.translate_power_args(['off', '--wait', 'off']),
                          ['--power', 'off', '--wait', 'off'])
         self.assertEqual(cli.translate_power_args(['off', '--follow']), ['--power', 'off', '--follow'])
+        self.assertEqual(cli.translate_power_args(['--socket', '/tmp/cp.sock', 'off']),
+                         ['--power', 'off', '--wait', 'off', '--socket', '/tmp/cp.sock'])
+        self.assertEqual(cli.translate_power_args(['--control', '/tmp/cp.sock', 'state']),
+                         ['--state', '--socket', '/tmp/cp.sock'])
+        self.assertEqual(cli.translate_power_args(['off', '--control=/tmp/cp.sock', '--no-wait']),
+                         ['--power', 'off', '--socket=/tmp/cp.sock'])
+        self.assertEqual(cli.translate_power_args(['--power', 'cycle', '--timeout', '5']),
+                         ['--power', 'cycle', '--timeout', '5'])
         self.assertEqual(cli.translate_power_args(['cycle', '--timeout', '5']), ['--power', 'cycle', '--timeout', '5'])
         self.assertEqual(cli.translate_power_args(['state'], retail=True), ['--retail', '--state'])
         self.assertEqual(cli.translate_power_args(['off'], retail=True), ['--retail', '--power', 'off'])
@@ -254,6 +262,76 @@ class CliPackagingTests(unittest.TestCase):
             cli.main_analyze(['get'])
         with self.assertRaisesRegex(SystemExit, 'vita-devkit power'):
             cli.main_analyze(['power'])
+
+    def test_normalize_socket_argv_and_linux_doctor_udev_hint(self):
+        import argparse
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        from host_compat import normalize_socket_argv
+
+        # Positional-socket parser accepting --socket / --control before or after action.
+        parser = argparse.ArgumentParser(prog='files')
+        parser.add_argument('socket', type=Path)
+        parser.add_argument('--socket', '--control', dest='_socket_opt')
+        parser.add_argument('--debug', action='store_true')
+        parser.add_argument('--timeout', type=int)
+
+        self.assertEqual(
+            normalize_socket_argv(parser, ['--socket', '/tmp/a.sock', 'ls', 'ux0:'], allow_trailing=True),
+            ['/tmp/a.sock', 'ls', 'ux0:'],
+        )
+        self.assertEqual(
+            normalize_socket_argv(parser, ['ls', 'ux0:', '--control=/tmp/a.sock'], allow_trailing=True),
+            ['/tmp/a.sock', 'ls', 'ux0:'],
+        )
+        # Trailing --socket after target is preserved untouched when allow_trailing=False.
+        self.assertEqual(
+            normalize_socket_argv(
+                parser,
+                ['--debug', '--control', '/tmp/a.sock', 'host0:/app.bin', '--socket', 'app-arg'],
+                allow_trailing=False,
+            ),
+            ['/tmp/a.sock', '--debug', 'host0:/app.bin', '--socket', 'app-arg'],
+        )
+        self.assertEqual(
+            normalize_socket_argv(
+                parser,
+                ['/tmp/a.sock', 'host0:/app.bin', '--control', 'app-arg'],
+                allow_trailing=False,
+            ),
+            ['/tmp/a.sock', 'host0:/app.bin', '--control', 'app-arg'],
+        )
+        # stop_tokens stops scanning before launch/spawn app args.
+        self.assertEqual(
+            normalize_socket_argv(
+                parser,
+                ['--timeout', '10', '--socket', '/tmp/a.sock', 'launch', 'host0:/app.bin', '--control', 'x'],
+                allow_trailing=True,
+                stop_tokens=('launch', 'spawn'),
+            ),
+            ['/tmp/a.sock', '--timeout', '10', 'launch', 'host0:/app.bin', '--control', 'x'],
+        )
+
+        # Linux doctor --usb prints copy-pasteable udev rules when /dev/bus/usb lacks write permission.
+        fake_dev = SimpleNamespace(bus=1, address=7)
+
+        def fake_usb_find(find_all=False, idVendor=None, idProduct=None):
+            return [fake_dev] if idProduct == 0x0432 else []
+
+        buf = StringIO()
+        with patch.object(sys, 'platform', 'linux'), \
+             patch('host_compat.usb_find', side_effect=fake_usb_find), \
+             patch.object(os.path, 'exists', return_value=True), \
+             patch.object(os, 'access', return_value=False), \
+             redirect_stdout(buf):
+            cli.cmd_doctor(check_usb=True)
+        out = buf.getvalue()
+        self.assertIn('NO WRITE PERMISSION on /dev/bus/usb/001/007', out)
+        self.assertIn('99-psvita-devkit.rules', out)
+        self.assertIn('ATTR{idProduct}=="0432"', out)
+        self.assertIn('ATTR{idProduct}=="04cd"', out)
 
 
 if __name__ == '__main__':

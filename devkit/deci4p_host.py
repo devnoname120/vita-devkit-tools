@@ -62,7 +62,8 @@ from deci4p_wire import (CTRLP_BT_LINK_KEY_OFFSET, HEADER, HEADER_MAGIC, PACKET_
                          encode_packet)
 from error_names import describe, name as error_name
 from event_host import HostFileEvents
-from host_compat import local_socket, pread, pwrite
+from host_compat import (UsbAccessError, apply_socket_mode, format_usb_error, local_socket,
+                         parse_octal_mode, pread, pwrite)
 from pamp_wire import PROTOCOL as PROTOCOL_PAMP, trace_notice, unpack_packet as unpack_pamp_packet
 from process_snapshot import PROCESS_LIST_REQUEST, parse_processes
 from title_lifecycle import (INSTALLED_APP_OPCODES, LIVE_AREA, MODULE_COMMANDS, SAVE_DATA, TITLE_ID, TOOLS,
@@ -2802,32 +2803,40 @@ class UsbLink:
         # A SET_CONFIGURATION resets the endpoints: retail's dbgusb then never sees the
         # OUT transfers that follow. Only configure a device that is not configured yet.
         try:
-            configuration = device.get_active_configuration()
-        except usb.core.USBError:
-            device.set_configuration()
-            configuration = device.get_active_configuration()
-        # DECI4p is the vendor interface: on retail other plugins' USB functions can share the
-        # device ahead of it (udcd_uvc's video interfaces), and their kernel drivers stay bound.
-        interface = (usb.util.find_descriptor(configuration, bInterfaceClass=0xff) or
-                     configuration[(0, 0)])
-        try:
-            if device.is_kernel_driver_active(interface.bInterfaceNumber):
-                device.detach_kernel_driver(interface.bInterfaceNumber)
-        except (NotImplementedError, usb.core.USBError):
-            pass
+            try:
+                configuration = device.get_active_configuration()
+            except usb.core.USBError:
+                device.set_configuration()
+                configuration = device.get_active_configuration()
+            # DECI4p is the vendor interface: on retail other plugins' USB functions can share the
+            # device ahead of it (udcd_uvc's video interfaces), and their kernel drivers stay bound.
+            interface = (usb.util.find_descriptor(configuration, bInterfaceClass=0xff) or
+                         configuration[(0, 0)])
+            try:
+                if device.is_kernel_driver_active(interface.bInterfaceNumber):
+                    device.detach_kernel_driver(interface.bInterfaceNumber)
+            except (NotImplementedError, usb.core.USBError):
+                pass
 
-        def endpoint(direction):
-            return usb.util.find_descriptor(interface, custom_match=lambda e: (
-                usb.util.endpoint_direction(e.bEndpointAddress) == direction and
-                usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK))
+            def endpoint(direction):
+                return usb.util.find_descriptor(interface, custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == direction and
+                    usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK))
 
-        self.device = device
-        self.product = product
-        self.reader_endpoint = endpoint(usb.util.ENDPOINT_IN)
-        self.writer_endpoint = endpoint(usb.util.ENDPOINT_OUT)
-        if self.reader_endpoint is None or self.writer_endpoint is None:
-            raise RuntimeError('the device has no bulk endpoint pair')
-        usb.util.claim_interface(device, interface)
+            self.device = device
+            self.product = product
+            self.reader_endpoint = endpoint(usb.util.ENDPOINT_IN)
+            self.writer_endpoint = endpoint(usb.util.ENDPOINT_OUT)
+            if self.reader_endpoint is None or self.writer_endpoint is None:
+                raise RuntimeError('the device has no bulk endpoint pair')
+            usb.util.claim_interface(device, interface)
+        except usb.core.USBError as error:
+            with suppress(Exception):
+                usb.util.dispose_resources(device)
+            raise UsbAccessError(
+                getattr(error, 'errno', None) or errno.EIO,
+                format_usb_error(USB_VENDOR, product, error),
+            ) from None
         self.packet = self.writer_endpoint.wMaxPacketSize
         self.host, self.worker = socket.socketpair()
         self.stopping = threading.Event()
@@ -3165,13 +3174,14 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                 del queue[:sent]
 
 
-def listener_socket(path, backlog):
+def listener_socket(path, backlog, mode=None):
     try:
         os.unlink(path)
     except FileNotFoundError:
         pass
     sock = local_socket()
     sock.bind(str(path))
+    apply_socket_mode(path, mode)
     sock.listen(backlog)
     return sock
 
@@ -3221,7 +3231,8 @@ def run_link(link, control, args, log, opened, transport='usb', cp_status=None):
 
 def serve(args):
     args.log_dir.mkdir(parents=True, exist_ok=True)
-    control = listener_socket(args.control, 4) if args.control else None
+    control_mode = getattr(args, 'control_mode_int', None)
+    control = listener_socket(args.control, 4, mode=control_mode) if args.control else None
     event_path = getattr(args, 'events', None)
     event_output = event_path.open('x') if event_path else nullcontext()
     with (control or nullcontext()), event_output as events, open(args.log_dir / args.log_name, 'w') as log, \
@@ -3326,6 +3337,9 @@ def main():
     parser.add_argument('--control', type=Path,
                         help='Unix socket to listen on for one-line input commands, which '
                              'become CTRLP packets (see devkit/psp2_input.py)')
+    parser.add_argument('--control-mode', metavar='OCTAL',
+                        help='optional POSIX permission mode for --control socket (e.g. 0660); '
+                             'avoid 0666 on shared hosts since the socket controls host0: and HostExec')
     parser.add_argument('--allow-control-release', action='store_true',
                         help='allow a same-user local runner to release this registered TCP session on exit')
     parser.add_argument('--launch', nargs='+', metavar=('PATH_OR_TITLEID', 'ARG'),
@@ -3361,6 +3375,14 @@ def main():
         parser.error('--force-connect requires --target')
     if args.allow_control_release and (args.target is None or args.control is None):
         parser.error('--allow-control-release requires --target and --control')
+    args.control_mode_int = None
+    if args.control_mode is not None:
+        if args.control is None:
+            parser.error('--control-mode requires --control')
+        try:
+            args.control_mode_int = parse_octal_mode(args.control_mode)
+        except ValueError as error:
+            parser.error(f'--control-mode: {error}')
     if args.target is not None:
         try:
             tmcp_registry = TargetRegistry(args.registry)
@@ -3401,6 +3423,9 @@ def main():
         serve(args)
     except KeyboardInterrupt:
         pass
+    except UsbAccessError as error:
+        print(f'deci4p_host: {error.strerror or error}', file=sys.stderr)
+        return 1
     except (OSError, ValueError, struct.error) as error:
         print(f'deci4p_host: {error}', file=sys.stderr)
         return 1

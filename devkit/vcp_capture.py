@@ -234,7 +234,7 @@ def main():
     parser.add_argument('output', type=Path, help='PNG, BMP or JPEG output; a .raw copy is kept beside it')
     parser.add_argument('--transport', choices=TRANSPORTS, default='vita',
                         help='Vita debug USB or CP mini-USB DECI interface')
-    parser.add_argument('--socket', type=Path, help="deci4p_host.py's --control socket instead")
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, help="deci4p_host.py's --control socket instead")
     view = parser.add_mutually_exclusive_group()
     view.add_argument('--selector', type=lambda value: int(value, 0),
                       help='VCP display selector, head << 1 | plane: 0/1 on head 0, 2/3 on head 1 '

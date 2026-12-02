@@ -765,7 +765,7 @@ def main():
     schema_query = commands.add_parser('query-schemas', help='read current Event Viewer definitions as JSON lines')
     query_endpoint = schema_query.add_mutually_exclusive_group(required=True)
     query_endpoint.add_argument('--host', help='use the specified SDK TCP host')
-    query_endpoint.add_argument('--socket', type=Path, help='use the registered target of this debug host')
+    query_endpoint.add_argument('--socket', '--control', dest='socket', type=Path, help='use the registered target of this debug host')
     schema_query.add_argument('--port', type=int, help='override the SDK TCP port for --host')
     schema_query.add_argument('--unit', type=lambda text: int(text, 0), help='select an SDK unit for --host')
     schema_query.add_argument('--target-id', type=lambda text: int(text, 0), default=1,

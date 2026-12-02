@@ -911,7 +911,7 @@ def serve_multiple(connection, pipe, pids, attach_flags=0, *, system_registers=F
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--socket', required=True, help='Unix control socket of deci4p_host')
+    parser.add_argument('--socket', '--control', dest='socket', required=True, help='Unix control socket of deci4p_host')
     parser.add_argument('--pid', type=lambda text: int(text, 0), required=True)
     parser.add_argument('--also-pid', type=lambda text: int(text, 0), action='append', default=[],
                         help='add an existing debuggable PID to the all-stop session, repeatable')

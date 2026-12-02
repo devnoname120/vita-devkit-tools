@@ -304,3 +304,120 @@ def usb_find(**kwargs):
         if backend is None:
             raise
         return usb.core.find(backend=backend, **kwargs)
+
+
+LINUX_UDEV_RULES = (
+    'SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0432", MODE="0660", TAG+="uaccess"\n'
+    'SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="04cd", MODE="0660", TAG+="uaccess"\n'
+)
+
+
+class UsbAccessError(OSError):
+    """Human-readable error when a Sony Vita USB interface cannot be opened or claimed."""
+
+
+def format_usb_error(vendor, product, error, *, platform_name=None):
+    plat = sys.platform if platform_name is None else platform_name
+    err_no = getattr(error, 'errno', None)
+    backend_code = getattr(error, 'backend_error_code', None)
+    is_access = err_no in (errno.EACCES, errno.EPERM) or backend_code == -3
+    is_busy = err_no == errno.EBUSY or backend_code == -6
+    dev = f'{vendor:04x}:{product:04x}'
+    if is_busy:
+        return (
+            f'USB device {dev} is busy: another process (such as vita-devkit console/host/relay '
+            f'or Sony Target Manager) already holds this USB interface; stop it or connect through '
+            f'its --control socket'
+        )
+    if is_access:
+        if plat == 'darwin':
+            return (
+                f'cannot claim USB device {dev}: access denied (on macOS this usually means '
+                f'another process such as vita-devkit console/host/relay or Target Manager '
+                f'already holds the interface; stop it or connect through its --control socket)'
+            )
+        if plat.startswith('linux'):
+            return (
+                f'cannot open USB device {dev}: permission denied (install udev rules for '
+                f'054c:0432 and 054c:04cd instead of running under sudo; run `vita-devkit doctor --usb` '
+                f'for the exact rules)'
+            )
+        return f'cannot open USB device {dev}: access denied ({error})'
+    return f'cannot open USB device {dev}: {error}'
+
+
+def parse_octal_mode(text):
+    try:
+        value = int(str(text), 8)
+    except ValueError:
+        raise ValueError(f'expected an octal permission mode such as 0660, got {text!r}') from None
+    if not 0 <= value <= 0o777:
+        raise ValueError(f'permission mode must be between 0000 and 0777, got {text!r}')
+    return value
+
+
+def apply_socket_mode(path, mode):
+    if mode is not None and HAS_UNIX_SOCKET:
+        os.chmod(path, mode)
+
+
+def normalize_socket_argv(parser, argv=None, *, allow_trailing=False, stop_tokens=()):
+    """Accept --socket/--control PATH as an alternative to a positional socket argument.
+
+    Scans options recognized by ``parser`` (and positionals when ``allow_trailing`` is
+    True), stopping at ``--`` or any token in ``stop_tokens`` (or the first positional
+    when ``allow_trailing`` is False) so trailing command/application flags are untouched.
+    """
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    actions = getattr(parser, '_option_string_actions', {})
+    found = []
+    cleaned = []
+    stop_set = set(stop_tokens)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == '--':
+            cleaned.extend(tokens[i:])
+            break
+        if tok in ('--socket', '--control'):
+            if i + 1 >= len(tokens):
+                # Preserve missing value so argparse emits its standard error.
+                cleaned.append(tok)
+                i += 1
+                continue
+            found.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith(('--socket=', '--control=')):
+            found.append(tok.split('=', 1)[1])
+            i += 1
+            continue
+        if tok.startswith('-') and tok != '-':
+            opt_name, has_eq, _ = tok.partition('=')
+            action = actions.get(opt_name)
+            cleaned.append(tok)
+            i += 1
+            if action is not None and not has_eq:
+                nargs = action.nargs
+                if nargs is None:
+                    consume = 1
+                elif isinstance(nargs, int):
+                    consume = nargs
+                elif nargs == '?':
+                    consume = 1 if (i < len(tokens) and not tokens[i].startswith('-')) else 0
+                else:
+                    consume = 0
+                if consume:
+                    cleaned.extend(tokens[i:i + consume])
+                    i += consume
+            continue
+        if tok in stop_set or not allow_trailing:
+            cleaned.extend(tokens[i:])
+            break
+        cleaned.append(tok)
+        i += 1
+    if len(found) > 1:
+        parser.error('specify at most one --socket/--control path')
+    if found:
+        return [found[0], *cleaned]
+    return cleaned

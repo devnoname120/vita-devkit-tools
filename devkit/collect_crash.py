@@ -78,7 +78,7 @@ def upload(endpoint, token, title, version, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--socket', required=True, type=Path)
+    parser.add_argument('--socket', '--control', dest='socket', required=True, type=Path)
     parser.add_argument('--pid', required=True, type=lambda value: int(value, 0))
     parser.add_argument('--host0', required=True, type=Path)
     parser.add_argument('--title', required=True, help='nine-character title ID for the report')

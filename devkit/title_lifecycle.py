@@ -19,6 +19,7 @@ from typing import Callable
 
 from deci4p_client import connect, subscribe
 from deci4p_wire import WORD, encode_string, read_string
+from host_compat import normalize_socket_argv
 
 
 # psp2tm 3.60 waits for a separate DCMP result when LOADP starts a system tool.
@@ -548,6 +549,8 @@ def process_target(socket, name_or_pid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path, help='deci4p_host.py --control socket')
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help='deci4p_host.py --control socket (alternative to positional SOCKET)')
     parser.add_argument('--timeout', type=float, help='seconds to wait for the native result')
     parser.add_argument('--client', type=validate_client, metavar='ID',
                         help='queue the command under this client ID')
@@ -626,7 +629,7 @@ def main():
         'target', type=validate_client, metavar='CLIENT_ID')
     actions.add_parser('cancel-dump', help='ask the DevKit to cancel a native dump task').add_argument(
         'target', metavar='ID')
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True, stop_tokens=('launch', 'spawn')))
     long_operation = args.operation in ('install', 'pdump', 'snapshot') or args.operation in SAVE_DATA
     timeout = args.timeout if args.timeout is not None else (180 if long_operation else 30)
     if not math.isfinite(timeout) or timeout <= 0:

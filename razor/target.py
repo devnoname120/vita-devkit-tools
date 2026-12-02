@@ -567,7 +567,7 @@ def wait_for_capture(path, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--socket', type=Path, help='deci4p_host control socket')
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, help='deci4p_host control socket')
     parser.add_argument('--pid', type=lambda value: int(value, 0), help='explicit debuggable game process')
     parser.add_argument('--host0', type=Path, help='directory served by the same host')
     sub = parser.add_subparsers(dest='action', required=True)

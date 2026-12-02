@@ -1056,7 +1056,7 @@ class Symbols:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--socket', type=Path, required=True,
+    parser.add_argument('--socket', '--control', dest='socket', type=Path, required=True,
                         help="deci4p_host's --control socket")
     parser.add_argument('--deci-log', type=Path, help="deci4p_host's deci4p.log (pid, base)")
     parser.add_argument('--pid', type=lambda t: int(t, 0), help='process to sample')

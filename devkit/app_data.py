@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from deci4p_client import Pipe
 from deci4p_wire import WORD, encode_string
+from host_compat import normalize_socket_argv
 from title_lifecycle import TITLE_ID
 
 
@@ -751,6 +752,8 @@ def copy_file_tree(device, source, destination, *, recursive=False, replace=Fals
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path, help='deci4p_host.py --control socket')
+    parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                        help='deci4p_host.py --control socket (alternative to positional SOCKET)')
     actions = parser.add_subparsers(dest='action', required=True)
     mount = actions.add_parser('mount')
     mount.add_argument('title_id')
@@ -795,7 +798,7 @@ def main():
     commands['mkdir'].add_argument('--mode', type=integer, default=OWNER_READ_WRITE)
     for flag in ('mode', 'atime-us', 'mtime-us', 'ctime-us'):
         commands['chstat'].add_argument(f'--{flag}', type=integer)
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_socket_argv(parser, allow_trailing=True))
     with Pipe(args.socket, RDRFP) as pipe:
         device = AppData(pipe)
         if args.action == 'mount':

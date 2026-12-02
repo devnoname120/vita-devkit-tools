@@ -63,12 +63,22 @@ Requires pyusb (python3-usb).
 """
 
 import argparse
+from contextlib import suppress
+import errno
+import json
+import os
+from pathlib import Path
 import queue
+import select
+import signal
+import socket
 import struct
 import sys
 import threading
 import time
 import zlib
+
+from host_compat import UsbAccessError, apply_socket_mode, format_usb_error, local_socket, parse_octal_mode
 
 HEADER = struct.Struct('<IHHII')
 HEADER_MAGIC = 0x40
@@ -273,10 +283,11 @@ class Steps:
         POWER_CODES['reboot']: POWER_CODES['cycle'],
     }
 
-    def __init__(self, steps, timeout, *, force_fallback=True):
+    def __init__(self, steps, timeout, *, force_fallback=True, emit=note):
         self.steps = [('probe', None)] + list(steps)
         self.timeout = timeout
         self.force_fallback = force_fallback
+        self.emit = emit
         self.write = None
         self.tag = 0x50570000       # 'PW'
         self.pending = None         # (tag, answer code, sent at)
@@ -308,7 +319,7 @@ class Steps:
         return self.failed
 
     def fail(self, text):
-        note(f'power: {text}')
+        self.emit(f'power: {text}')
         self.failed = True
 
     def send(self, code, data, now):
@@ -356,7 +367,7 @@ class Steps:
         self._console_bufs[channel] = tail
 
     def _trigger_fallback(self, fallback, message):
-        note(f'power: {message}; falling back to {power_name(fallback)}')
+        self.emit(f'power: {message}; falling back to {power_name(fallback)}')
         self.fallback_used = True
         self.rejected_reason = None
         self.pending = None
@@ -424,7 +435,7 @@ class Steps:
         elapsed = now - self.started
         if step == 'power':
             text = POWER_STATUS.get(value, 'unknown status')
-            note(f'power: {power_name(arg)}: 0x{value:x} {text} after {elapsed:.1f} s')
+            self.emit(f'power: {power_name(arg)}: 0x{value:x} {text} after {elapsed:.1f} s')
             if value != 0:
                 self.failed = True
                 return
@@ -434,22 +445,22 @@ class Steps:
         elif step == 'wait':
             if value != WAIT_STATES[arg]:
                 return
-            note(f'power: {arg} after {elapsed:.1f} s')
+            self.emit(f'power: {arg} after {elapsed:.1f} s')
         elif step == 'state':
-            note(f'power: state {POWER_STATE.get(value, "0x%x" % value)}')
+            self.emit(f'power: state {POWER_STATE.get(value, "0x%x" % value)}')
         elif step == 'lock-screen':
             # SDK psp2tm 3.60 uses the F0023 pulse for PowerOnAndGotoLockScreen.
             # Its reboot paths use 0x8001 first, with an off-state shortcut on normal reboot.
             boot = lock_screen_steps(arg, value)
             if not boot:
-                note('power: state on')
+                self.emit('power: state on')
             self.steps[:1] = boot
             self.started = None
             self.tick(now)
             return
         elif step == 'probe':
-            note(f'power: dfcpm answers after {elapsed:.1f} s; state '
-                 f'{POWER_STATE.get(value, "0x%x" % value)}')
+            self.emit(f'power: dfcpm answers after {elapsed:.1f} s; state '
+                      f'{POWER_STATE.get(value, "0x%x" % value)}')
         self.steps.pop(0)
         self.started = None
         self.tick(now)
@@ -463,9 +474,10 @@ class RetailSteps:
     Vita's debug port is attached.
     """
 
-    def __init__(self, steps, timeout):
+    def __init__(self, steps, timeout, *, emit=note):
         self.steps = list(steps)
         self.timeout = timeout
+        self.emit = emit
         self.write = None
         self.ready = False          # TTYP7 open
         self.sent = None            # the last power word, until the Vita leaves USB
@@ -487,7 +499,7 @@ class RetailSteps:
         self.sent = None
         # The Vita left USB: that is the "off" a --wait off is after, however soon it is back.
         if self.steps and self.steps[0] == ('wait', 'off'):
-            note(f'power: off after {time.monotonic() - (self.started or time.monotonic()):.1f} s')
+            self.emit(f'power: off after {time.monotonic() - (self.started or time.monotonic()):.1f} s')
             self.steps.pop(0)
             self.started = None
         return False
@@ -502,7 +514,7 @@ class RetailSteps:
     def resend(self, now, why):
         self.write(tty_input(NODE_VITA_USB, RETAIL_POWER_TTY, self.sent.encode() + b'\n'))
         self.sent_at = now
-        note(f'power: {self.sent} sent again ({why})')
+        self.emit(f'power: {self.sent} sent again ({why})')
 
     def answer(self, payload, now):
         pass
@@ -514,7 +526,7 @@ class RetailSteps:
         pass
 
     def fail(self, text):
-        note(f'power: {text}')
+        self.emit(f'power: {text}')
         self.failed = True
 
     def tick(self, now):
@@ -534,9 +546,9 @@ class RetailSteps:
                                      RETAIL_POWER[arg].encode() + b'\n'))
                 self.sent = RETAIL_POWER[arg]
                 self.sent_at = now
-                note(f'power: {RETAIL_POWER[arg]} sent to retail-cp after {elapsed:.1f} s')
+                self.emit(f'power: {RETAIL_POWER[arg]} sent to retail-cp after {elapsed:.1f} s')
             elif step == 'state':
-                note(f'power: state {"on" if self.write else "off (not on USB)"}')
+                self.emit(f'power: state {"on" if self.write else "off (not on USB)"}')
             elif step == 'wait':
                 if arg == 'standby':
                     self.fail('retail cannot tell standby from off')
@@ -548,7 +560,7 @@ class RetailSteps:
                     if arg == 'off' and self.sent and self.ready and now - self.sent_at >= 5.0:
                         self.resend(now, f'no change in {now - self.sent_at:.0f} s')
                     break
-                note(f'power: {arg} after {elapsed:.1f} s')
+                self.emit(f'power: {arg} after {elapsed:.1f} s')
             self.steps.pop(0)
             self.started = None
         if not self.finished and now - self.started > self.timeout:
@@ -732,20 +744,28 @@ class UsbLink:
         # A SET_CONFIGURATION resets the endpoints: retail's dbgusb then never sees the
         # OUT transfers that follow. Only configure a device that is not configured yet.
         try:
-            configuration = self.device.get_active_configuration()
-        except usb.core.USBError:
-            self.device.set_configuration()
-            configuration = self.device.get_active_configuration()
-        # DECI4p is the vendor interface: on retail other plugins' USB functions can share the
-        # device ahead of it (udcd_uvc's video interfaces), and their kernel drivers stay bound.
-        interface = (usb.util.find_descriptor(configuration, bInterfaceClass=0xff) or
-                     configuration[(0, 0)])
-        try:
-            if self.device.is_kernel_driver_active(interface.bInterfaceNumber):
-                self.device.detach_kernel_driver(interface.bInterfaceNumber)
-        except (NotImplementedError, usb.core.USBError):
-            pass
-        usb.util.claim_interface(self.device, interface)
+            try:
+                configuration = self.device.get_active_configuration()
+            except usb.core.USBError:
+                self.device.set_configuration()
+                configuration = self.device.get_active_configuration()
+            # DECI4p is the vendor interface: on retail other plugins' USB functions can share the
+            # device ahead of it (udcd_uvc's video interfaces), and their kernel drivers stay bound.
+            interface = (usb.util.find_descriptor(configuration, bInterfaceClass=0xff) or
+                         configuration[(0, 0)])
+            try:
+                if self.device.is_kernel_driver_active(interface.bInterfaceNumber):
+                    self.device.detach_kernel_driver(interface.bInterfaceNumber)
+            except (NotImplementedError, usb.core.USBError):
+                pass
+            usb.util.claim_interface(self.device, interface)
+        except usb.core.USBError as error:
+            with suppress(Exception):
+                usb.util.dispose_resources(self.device)
+            raise UsbAccessError(
+                getattr(error, 'errno', None) or errno.EIO,
+                format_usb_error(vendor, product, error),
+            ) from None
 
         def endpoint(direction):
             return usb.util.find_descriptor(interface, custom_match=lambda e: (
@@ -869,6 +889,243 @@ class StateStep(argparse.Action):
         setattr(namespace, self.dest, steps)
 
 
+def _validate_control_steps(raw_steps, *, retail=False):
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise ValueError('expected a non-empty list of power steps')
+    parsed = []
+    for item in raw_steps:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError(f'malformed step: {item!r}')
+        kind, arg = item
+        if kind == 'power':
+            if not isinstance(arg, int) or isinstance(arg, bool) or not 0 <= arg <= 0xffffffff:
+                raise ValueError(f'invalid power code: {arg!r}')
+        elif kind == 'state':
+            if arg is not None:
+                raise ValueError(f'invalid state step arg: {arg!r}')
+        elif kind == 'wait':
+            if arg not in WAIT_STATES:
+                raise ValueError(f'invalid wait state: {arg!r}')
+        elif kind == 'lock-screen':
+            if retail:
+                raise ValueError('SDK lock-screen operations require a DevKit CP')
+            if arg not in LOCK_SCREEN_OPERATIONS:
+                raise ValueError(f'invalid lock-screen operation: {arg!r}')
+        else:
+            raise ValueError(f'unknown step kind: {kind!r}')
+        parsed.append((kind, arg))
+    return parsed
+
+
+class ControlServer:
+    """Serve --power/--state/--wait clients over a local socket while console owns USB."""
+
+    def __init__(self, path, *, retail=False, mode=None):
+        self.path = Path(path)
+        self.retail = retail
+        with suppress(FileNotFoundError):
+            os.unlink(self.path)
+        self.listener = local_socket()
+        self.listener.bind(str(self.path))
+        apply_socket_mode(self.path, mode)
+        self.listener.listen(8)
+        self.listener.setblocking(False)
+        self.pending = {}           # sock -> bytearray
+        self.queue = []             # [(sock, steps, timeout, force_fallback)]
+        self.active_sock = None
+        self.active_power = None
+
+    def _send_json(self, sock, obj):
+        try:
+            sock.sendall((json.dumps(obj, separators=(',', ':')) + '\n').encode('utf-8'))
+            return True
+        except OSError:
+            return False
+
+    def _drop_client(self, sock):
+        self.pending.pop(sock, None)
+        with suppress(OSError):
+            sock.close()
+
+    def _accept_clients(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            client.settimeout(2.0)
+            self.pending[client] = bytearray()
+
+    def _read_pending(self):
+        if not self.pending:
+            return
+        readable = select.select(list(self.pending), [], [], 0)[0]
+        for client in readable:
+            buf = self.pending.get(client)
+            if buf is None:
+                continue
+            try:
+                chunk = client.recv(4096)
+            except OSError:
+                self._drop_client(client)
+                continue
+            if not chunk:
+                self._drop_client(client)
+                continue
+            buf.extend(chunk)
+            if b'\n' not in buf:
+                if len(buf) > 16384:
+                    self._send_json(client, {'note': 'power: request too large', 'done': True, 'ok': False})
+                    self._drop_client(client)
+                continue
+            line, _ = bytes(buf).split(b'\n', 1)
+            self.pending.pop(client, None)
+            try:
+                req = json.loads(line.decode('utf-8'))
+                if not isinstance(req, dict):
+                    raise ValueError('expected JSON object')
+                steps = _validate_control_steps(req.get('steps'), retail=self.retail)
+                timeout = float(req.get('timeout', 30.0))
+                if not (timeout > 0 and timeout < 1e7):
+                    raise ValueError('timeout must be positive')
+                force_fallback = bool(req.get('force_fallback', True))
+            except (ValueError, TypeError, UnicodeDecodeError) as error:
+                self._send_json(client, {'note': f'power: invalid request: {error}', 'done': True, 'ok': False})
+                with suppress(OSError):
+                    client.close()
+                continue
+            self.queue.append((client, steps, timeout, force_fallback))
+
+    def _finish_active(self, console, *, ok):
+        if self.active_sock is not None:
+            self._send_json(self.active_sock, {'done': True, 'ok': bool(ok)})
+            with suppress(OSError):
+                self.active_sock.close()
+        if console is not None and console.power is self.active_power:
+            console.power = None
+        self.active_sock = None
+        self.active_power = None
+
+    def _start_next(self, console, link_write, now):
+        if self.active_power is not None or not self.queue:
+            return
+        if console is not None and console.power is not None and not console.power.finished:
+            return
+        client, steps, timeout, force_fallback = self.queue.pop(0)
+
+        def emit(text):
+            note(text)
+            self._send_json(client, {'note': text})
+
+        power = (RetailSteps(steps, timeout, emit=emit) if self.retail
+                 else Steps(steps, timeout, force_fallback=force_fallback, emit=emit))
+        if link_write is not None:
+            power.attach(link_write)
+            if self.retail and console is not None and (NODE_VITA_USB, RETAIL_POWER_TTY) in console.opened:
+                power.tty_open()
+        self.active_sock = client
+        self.active_power = power
+        if console is not None:
+            console.power = power
+        power.tick(now)
+
+    def on_link_attached(self, console, link_write):
+        if self.active_power is not None:
+            self.active_power.attach(link_write)
+            console.power = self.active_power
+
+    def on_link_lost(self, console):
+        if self.active_power is not None and self.active_power.lost():
+            self._finish_active(console, ok=False)
+
+    def poll(self, now, console=None, link_write=None):
+        self._accept_clients()
+        self._read_pending()
+        # Drop active request cleanly if the client disconnected early.
+        if self.active_sock is not None:
+            if select.select([self.active_sock], [], [], 0)[0]:
+                try:
+                    data = self.active_sock.recv(1)
+                except OSError:
+                    data = b''
+                if not data:
+                    if console is not None and console.power is self.active_power:
+                        console.power = None
+                    with suppress(OSError):
+                        self.active_sock.close()
+                    self.active_sock = None
+                    self.active_power = None
+        self._start_next(console, link_write, now)
+        if self.active_power is not None:
+            self.active_power.tick(now)
+            if self.active_power.finished:
+                self._finish_active(console, ok=not self.active_power.failed)
+                self._start_next(console, link_write, now)
+
+    def close(self):
+        with suppress(OSError):
+            self.listener.close()
+        for client in list(self.pending):
+            self._drop_client(client)
+        for client, *_ in self.queue:
+            self._send_json(client, {'note': 'power: console control daemon stopped', 'done': True, 'ok': False})
+            with suppress(OSError):
+                client.close()
+        self.queue.clear()
+        if self.active_sock is not None:
+            self._send_json(self.active_sock, {'note': 'power: console control daemon stopped', 'done': True, 'ok': False})
+            with suppress(OSError):
+                self.active_sock.close()
+            self.active_sock = None
+            self.active_power = None
+        with suppress(FileNotFoundError, OSError):
+            os.unlink(self.path)
+
+
+def run_via_control_socket(path, steps, timeout, *, force_fallback=True, retail=False):
+    """Execute power/state/wait steps via an already-running devkit_console.py --control daemon."""
+    try:
+        sock = local_socket()
+        sock.settimeout(max(5.0, timeout + 5.0))
+        sock.connect(str(path))
+    except OSError as error:
+        note(f'power: cannot connect to CP control socket {path}: {error}')
+        return 1
+    payload = json.dumps({
+        'steps': [[kind, arg] for kind, arg in steps],
+        'timeout': timeout,
+        'force_fallback': force_fallback,
+        'retail': retail,
+    }, separators=(',', ':')).encode('utf-8') + b'\n'
+    try:
+        with sock:
+            sock.sendall(payload)
+            sock.settimeout(None)
+            with sock.makefile('r', encoding='utf-8') as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if 'note' in msg:
+                        note(msg['note'])
+                    if msg.get('done'):
+                        return 0 if msg.get('ok') else 1
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError) as error:
+        note(f'power: CP control socket {path}: {error}')
+        return 1
+    note(f'power: CP control daemon closed {path} before finishing')
+    return 1
+
+
+def _stop_on_sigterm(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 def drain(console, link):
     """Retail: read until DfMgr goes quiet before leaving.
 
@@ -899,6 +1156,14 @@ def main():
                              'power through retail-cp')
     parser.add_argument('--vid', type=lambda t: int(t, 0), default=USB_VENDOR)
     parser.add_argument('--pid', type=lambda t: int(t, 0))
+    parser.add_argument('--control', type=Path, metavar='SOCKET',
+                        help='listen on this local socket for power/state/wait requests while '
+                             'holding the console USB link (implies --follow)')
+    parser.add_argument('--control-mode', metavar='OCTAL',
+                        help='optional POSIX permission mode for --control socket (e.g. 0660)')
+    parser.add_argument('--socket', type=Path, metavar='SOCKET',
+                        help='send --power/--state/--wait steps through a running '
+                             'devkit_console.py --control socket instead of opening USB')
     parser.add_argument('--power', dest='steps', action='append', metavar='CODE',
                         type=power_step,
                         help='send a CP power request or run an SDK lock-screen operation '
@@ -918,6 +1183,25 @@ def main():
     args = parser.parse_args()
     if args.retail and any(kind == 'lock-screen' for kind, _ in (args.steps or ())):
         parser.error('SDK lock-screen operations require a DevKit CP')
+    if args.control and args.socket:
+        parser.error('--control and --socket cannot be used together')
+    if args.control_mode is not None and not args.control:
+        parser.error('--control-mode requires --control')
+    control_mode = None
+    if args.control_mode is not None:
+        try:
+            control_mode = parse_octal_mode(args.control_mode)
+        except ValueError as error:
+            parser.error(f'--control-mode: {error}')
+    if args.socket:
+        if not args.steps:
+            parser.error('--socket requires --power, --state, or --wait')
+        if args.follow:
+            parser.error('--socket cannot be combined with --follow')
+        return run_via_control_socket(
+            args.socket, args.steps, args.timeout,
+            force_fallback=not args.no_force_fallback, retail=args.retail,
+        )
 
     try:
         import usb.core  # noqa: F401
@@ -926,59 +1210,88 @@ def main():
 
     if args.pid is None:
         args.pid = RETAIL_PRODUCT if args.retail else USB_PRODUCT
+    if args.control:
+        args.follow = True
+        signal.signal(signal.SIGTERM, _stop_on_sigterm)
     power = (RetailSteps(args.steps, args.timeout) if args.retail
              else Steps(args.steps, args.timeout, force_fallback=not args.no_force_fallback)) if args.steps else None
+    control = ControlServer(args.control, retail=args.retail, mode=control_mode) if args.control else None
     announced = False
-    while True:
-        try:
-            link = UsbLink(args.vid, args.pid)
-            if not link.ok:
-                if power:
-                    power.tick(time.monotonic())
-                    if power.finished and not args.follow:
-                        return 1 if power.failed else 0
-                if not announced:
-                    note(f'waiting for {args.vid:04x}:{args.pid:04x} '
-                         f'({"the Vita" if args.retail else "the DevKit"}\'s {"debug" if args.retail else "mini-USB"} port)')
-                    announced = True
-                time.sleep(1)
-                continue
-        except KeyboardInterrupt:
-            return 130
-        note(f'attached to {link.name}')
-        console = Console(link.write, sys.stdout, args.log, args.raw, args.no_cp, power)
-        if power:
-            power.attach(link.write)
-        console.reopen = args.retail
-        try:
-            if args.retail:
-                # No CP connects DfMgr here: the host does, and DfMgr replays a 2/1 for every
-                # protocol, which opens the TTY channels.
-                console.connected.add(NODE_VITA_USB)
-            while True:
-                if args.retail:
-                    console.connect(time.monotonic())
-                if power:
-                    power.tick(time.monotonic())
-                    if power.finished and not args.follow:
-                        if args.retail:
-                            drain(console, link)
-                        # Stop the IN reader before leaving: libusb torn down under a read
-                        # in flight asserts (refcnt) and prints after the result line.
-                        link.close()
-                        return 1 if power.failed else 0
-                console.feed(link.read(0.1 if power and not power.finished else 0.5))
-        except LinkLost as error:
-            # Unplugged or the CP rebooted: wait for it to come back.
-            note(f'\nlink: {error}')
-            if power and power.lost():
+    try:
+        while True:
+            try:
+                link = UsbLink(args.vid, args.pid)
+                if not link.ok:
+                    now = time.monotonic()
+                    if power:
+                        power.tick(now)
+                        if power.finished and not args.follow:
+                            return 1 if power.failed else 0
+                    if control:
+                        control.poll(now)
+                    if not announced:
+                        note(f'waiting for {args.vid:04x}:{args.pid:04x} '
+                             f'({"the Vita" if args.retail else "the DevKit"}\'s {"debug" if args.retail else "mini-USB"} port)')
+                        announced = True
+                    time.sleep(0.05 if control else 1.0)
+                    continue
+            except UsbAccessError as error:
+                note(f'usb: {error.strerror or error}')
                 return 1
-            note('waiting to reattach')
-            announced = False
-            link.close()
-            time.sleep(1)
-        except KeyboardInterrupt:
-            return 130
+            except KeyboardInterrupt:
+                return 130
+            note(f'attached to {link.name}')
+            console = Console(link.write, sys.stdout, args.log, args.raw, args.no_cp, power)
+            if power:
+                power.attach(link.write)
+            if control:
+                control.on_link_attached(console, link.write)
+            console.reopen = args.retail
+            try:
+                if args.retail:
+                    # No CP connects DfMgr here: the host does, and DfMgr replays a 2/1 for every
+                    # protocol, which opens the TTY channels.
+                    console.connected.add(NODE_VITA_USB)
+                while True:
+                    now = time.monotonic()
+                    if args.retail:
+                        console.connect(now)
+                    if power:
+                        power.tick(now)
+                        if power.finished:
+                            if not args.follow:
+                                if args.retail:
+                                    drain(console, link)
+                                # Stop the IN reader before leaving: libusb torn down under a read
+                                # in flight asserts (refcnt) and prints after the result line.
+                                link.close()
+                                return 1 if power.failed else 0
+                            if console.power is power:
+                                console.power = None
+                            power = None
+                    if control:
+                        control.poll(now, console, link.write)
+                    active = (power is not None and not power.finished) or (control is not None and control.active_power is not None)
+                    poll_timeout = 0.05 if control else (0.1 if active else 0.5)
+                    console.feed(link.read(poll_timeout))
+            except LinkLost as error:
+                # Unplugged or the CP rebooted: wait for it to come back.
+                note(f'\nlink: {error}')
+                if power and power.lost():
+                    link.close()
+                    return 1
+                if control:
+                    control.on_link_lost(console)
+                note('waiting to reattach')
+                announced = False
+                link.close()
+                time.sleep(1)
+            except KeyboardInterrupt:
+                link.close()
+                return 130
+    finally:
+        if control:
+            control.close()
 
 
 if __name__ == '__main__':

@@ -24,6 +24,7 @@ except ImportError:
 from console_output import ConsoleWriter
 from dbgp import ATTACH_STOP_ON_APP_MGR_LOAD_EXEC, DBGP, KERNEL_PID, DbgpError, DebugPort
 from deci4p_client import Pipe, connect, control_reply, subscribe
+from host_compat import normalize_socket_argv
 from loading_progress import ColdLoadingReport
 from managed_target import legacy_target, managed_target
 from psp2ctrl_args import split_load_process_args
@@ -679,6 +680,8 @@ def main(argv=None):
         parser.set_defaults(socket=None)
     else:
         parser.add_argument('socket', type=Path, help='control socket of an existing debug host')
+        parser.add_argument('--socket', '--control', dest='_socket_opt', metavar='SOCKET',
+                            help='control socket of an existing debug host (alternative to positional SOCKET)')
     parser.add_argument('--target', nargs='?', const='', metavar='KIT', dest='registered_target',
                         help='open a registered DevKit by name or hardware ID. Omit KIT for the default')
     parser.add_argument('--legacy-target', action='store_true',
@@ -735,6 +738,8 @@ def main(argv=None):
     input_mode.add_argument('--keys', action='store_true', help='forward terminal keystrokes immediately')
     parser.add_argument('target', help='DevKit SELF path or installed title ID')
     parser.add_argument('arguments', nargs=argparse.REMAINDER, help='arguments passed to the title')
+    if not managed:
+        arguments = normalize_socket_argv(parser, arguments, allow_trailing=False)
     args = parser.parse_args(arguments)
     if args.sdk_args is not None:
         if args.arguments:
