@@ -1,7 +1,8 @@
 # vita-devkit-tools
 
 Host tools for working with a PS Vita DevKit from Linux: console and power, app installs and
-launches, input, HDMI capture, CPU profiles (user and kernel space) and Sony Razor GPU data.
+launches, input, HDMI capture, CPU profiles (user and kernel space), clang profile-guided builds
+and Sony Razor GPU data.
 Each tool's `--help` (or its header) says how to use it; `examples/` has worked runs.
 
 - Linux only.
@@ -2411,7 +2412,7 @@ output module and voice. Pass the sink's `SinkId` to `--sink` for WAV export.
 | Tool | What it does |
 |---|---|
 | `sampler/` | psp2prof: a taiHEN kernel plugin that samples every core's PC (CoreSight), its thread and process, a syscall's user caller, and optionally its PMU counters; `psp2prof.vpk` (PSP2PROF0) loads it |
-| `psp2prof.py` | Asks the loaded plugin for a capture over host0: and waits for it; `--pmu` also counts up to six Cortex-A9 PMU events per core (cache refills, stall cycles, ...) next to each PC sample |
+| `psp2prof.py` | Asks the loaded plugin for a capture over host0: and waits for it; `--pmu` also counts up to six Cortex-A9 PMU events per core (cache refills, stall cycles, ...) next to each PC sample; the kernel keeps the PMU per thread, so `--pmu-pid` sets them in one process's threads |
 | `pmu_attr.py` | Credits a `--pmu` capture's counts to the functions its PC samples landed in: rates per phase of a thread (cache refills and stall cycles per 1000 cycles) |
 | `vita_prof.py` | Sony's DTrace sampler over DECI4p: user and kernel PCs, or register and stack snapshots for call stacks |
 | `dtrace_script.py` | Runs a compiled DTrace script on the DevKit and exports probe records and aggregates as JSON Lines |
@@ -2840,6 +2841,21 @@ repeatable `--user-elf PID:FILE[=TEXT_BASE]` entries for that process's
 executables. The runner checks their executable ranges against the live
 DBGP module list before starting the capture. The JSON keys retain the
 native tuple bytes and expose the PID and address as separate fields.
+
+## pgo/
+
+| Tool | What it does |
+|---|---|
+| `build-profile-rt.sh` | Builds LLVM's profile runtime (compiler-rt) for the Vita, to link into an app compiled with clang's `-fprofile-instr-generate` |
+
+LLVM's runtime maps files (mmap) only in its continuous and merge modes, which the Vita cannot
+do: `vita_profile_shims.c` backs anonymous mappings with memory blocks and refuses file
+mappings, and `InstrProfilingPlatformVita.c` replaces the Linux platform file. Build it from the
+llvm-project source of the same release as the clang that compiles the app (`CC`, `AR`): the raw
+profile format is that release's. The system ends an app without an exit, so nothing writes the
+counts at exit: the app writes them itself (`__llvm_profile_get_size_for_buffer`,
+`__llvm_profile_write_buffer` into a memory block, then `sceIoWrite`), and `llvm-profdata merge`
+on the PC turns one or more of those files into the profile for `-fprofile-instr-use`.
 
 ## razor/
 

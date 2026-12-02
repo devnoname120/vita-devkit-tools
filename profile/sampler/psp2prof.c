@@ -34,6 +34,8 @@
 //   PMUC  (with pmu=EVENTS) u32 event count, u32 events[6], u32 core mask: the PMU's setup
 //   PMUS  PmuSample below: each sampled core's counters, read right after its SMPL sample
 //   PDRP  u32: PMU samples lost to a full ring, then the cores whose PMU could not be opened
+//   PMUT  (with pmupid=PID) u32 pid, u32 threads ThreadMgr refused, u32 samples that wrote the
+//         live event types, u32 the live enables, then the u32 thid of each thread given them
 //   END   u32 0
 //
 // Stacks (stack=BYTES in the request, off by default): stackhz times a second (stackcores, cores
@@ -70,6 +72,19 @@
 // before (its event types, enables, interrupt enables and PMCR) is put back after the capture;
 // Sony's ScePerf programs the same registers, so a capture with pmu= overrides a Razor capture's
 // counters while it lasts.
+//
+// The kernel keeps the PMU per thread: each context switch saves the outgoing thread's PMCR,
+// cycle counter, event types and counts and loads the incoming thread's, with its enables
+// (SceKernelIntrMgr's switch, 3.65). So registers written from outside belong to the thread
+// running at that moment, and a thread whose saved event types are 0 (the software increment)
+// counts nothing: pmu= alone counts in the threads that were running when the capture started.
+// With pmupid=PID the events go into each thread of process PID instead, as the samples first
+// catch it running: ThreadMgr's per-thread calls (SceThreadmgrForKernel 0xFFB9CD24, an event type
+// into a thread's saved state; 0x7F831213 and 0x1D2A6815, its enables), and while a sample finds
+// it running, the live event types and enables (pmu_thread below). The cycle counter is enabled
+// with the events and left on. A thread counts only while its own PMCR has E (the process's
+// default, ProcessMgr). After the capture each thread's event counters are stopped and their
+// types set back to 0.
 
 #include <psp2kern/io/dirent.h>
 #include <psp2kern/io/fcntl.h>
@@ -252,6 +267,16 @@ static uint32_t pmu_events[PMU_EVENTS], pmu_nevents, pmu_mask, pmu_failed, pmu_r
 // What each core's PMU held before the capture: its event types, PMCR, PMCNTENSET, PMINTENSET.
 static uint32_t pmu_saved[4][PMU_EVENTS + 3];
 static PmuSample pmu_chunk[CHUNK];
+// pmupid=: ThreadMgr's per-thread PMU calls (SceThreadmgrForKernel, 3.65): an event type into
+// counter n of a thread's saved state; enables set in it, or cleared.
+#define THREADMGR_FOR_KERNEL 0x7F8593BAu
+#define PMU_THREADS 64u
+typedef int (*PmonSelectFn)(SceUID thid, uint32_t counter, uint32_t event);
+typedef int (*PmonEnableFn)(SceUID thid, uint32_t mask);
+static PmonSelectFn pmon_select;
+static PmonEnableFn pmon_start, pmon_stop;
+static uint32_t pmu_pid, pmu_thid[PMU_THREADS], pmu_nthreads, pmu_refused, pmu_type_writes,
+    pmu_enable_writes;
 static uint32_t ktext_lo[KTEXT_MAX], ktext_hi[KTEXT_MAX], nktext; // sorted by ktext_lo
 typedef struct WaitObject {
     uint32_t id, type;
@@ -353,6 +378,46 @@ static void watch(uint32_t cpu, uint32_t thid) {
         watched_thid[n] = thid;
         watched_obj[n] = *(volatile const uint32_t *)(cpucb + cpu * CPUCB_STRIDE + CPUCB_THREAD);
         watched = n + 1;
+    }
+}
+
+// pmupid=: thread thid of that process, sampled running on core cpu. Once a thread, the events
+// and their enables, with the cycle counter's, into its saved state through ThreadMgr; and at
+// each sample the core's live event types and enables made the capture's. ThreadMgr's select
+// writes only the saved state, and for a running thread it only asks that thread's core to
+// reschedule: a thread that keeps running keeps its old types in the registers, and its next
+// switch-out saves those over the new ones. Written while the thread runs, the types go with it
+// from then on; its enables come back at each switch-in from its saved state, which only
+// ThreadMgr's calls set (the switch saves no enables). (The thread can be switched out between the sample and the write: the next
+// thread then keeps the capture's types, and the next sample of thid corrects its own.)
+static void pmu_thread(uint32_t cpu, uint32_t thid) {
+    const uint32_t enables = 0x80000000u | ((1u << pmu_nevents) - 1u);
+    uint32_t n = pmu_nthreads, known = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        known |= pmu_thid[i] == thid;
+    }
+    if (!known && n < PMU_THREADS) {
+        int refused = 0;
+        for (uint32_t e = 0; e < pmu_nevents; e++) {
+            refused |= pmon_select((SceUID)thid, e, pmu_events[e]) < 0;
+        }
+        refused |= pmon_start((SceUID)thid, enables) < 0;
+        pmu_refused += (uint32_t)refused;
+        pmu_thid[n] = thid;
+        pmu_nthreads = n + 1;
+    }
+    volatile uint32_t *const m = dbg + (cpu * 0x2000u + PMU_OFF) / 4;
+    int written = 0;
+    for (uint32_t e = 0; e < pmu_nevents; e++) {
+        if ((m[PMXEVTYPER(e) / 4] & 0xFFu) != pmu_events[e]) {
+            m[PMXEVTYPER(e) / 4] = pmu_events[e];
+            written = 1;
+        }
+    }
+    pmu_type_writes += (uint32_t)written;
+    if ((m[PMCNTENSET / 4] & enables) != enables) {
+        m[PMCNTENSET / 4] = enables;
+        pmu_enable_writes++;
     }
 }
 
@@ -577,6 +642,9 @@ static int sampler(SceSize args, void *argp) {
             if (wait_pid && s->pid == wait_pid && s->thid) {
                 watch(cpu, s->thid);
             }
+            if (pmu_pid && s->pid == pmu_pid && s->thid && pmu_mask & (1u << cpu)) {
+                pmu_thread(cpu, s->thid);
+            }
             asm volatile("dmb" ::: "memory");
             head = h + 1;
             if (pmu_mask & (1u << cpu)) {
@@ -659,6 +727,10 @@ static uint32_t open_pmu(uint32_t mask) {
             m[PMLAR / 4] = 0xC5ACCE55u;
             pmu_relock |= 1u << cpu;
         }
+        usable |= 1u << cpu;
+        if (pmu_pid) {
+            continue; // the threads' own state is set through ThreadMgr, the registers only read
+        }
         uint32_t *const saved = pmu_saved[cpu];
         for (uint32_t n = 0; n < PMU_EVENTS; n++) {
             saved[n] = m[PMXEVTYPER(n) / 4];
@@ -679,18 +751,30 @@ static uint32_t open_pmu(uint32_t mask) {
         m[PMOVSR / 4] = 0xFFFFFFFFu;
         m[PMCR / 4] = (saved[PMU_EVENTS] & ~PMCR_D) | PMCR_E | PMCR_P | PMCR_C;
         m[PMCNTENSET / 4] = 0x80000000u | ((1u << pmu_nevents) - 1u);
-        usable |= 1u << cpu;
     }
     return usable;
 }
 
-// The PMUs open_pmu took back as they were, their software locks closed again.
+// The PMUs open_pmu took back as they were, their software locks closed again; with pmupid=, each
+// thread's event counters stopped and their types back to 0.
 static void close_pmu(void) {
+    for (uint32_t i = 0; i < pmu_nthreads; i++) {
+        pmon_stop((SceUID)pmu_thid[i], (1u << pmu_nevents) - 1u); // a thread gone answers an error
+        for (uint32_t e = 0; e < pmu_nevents; e++) {
+            pmon_select((SceUID)pmu_thid[i], e, 0);
+        }
+    }
     for (uint32_t cpu = 0; cpu < 4; cpu++) {
         if (!(pmu_mask & (1u << cpu))) {
             continue;
         }
         volatile uint32_t *const m = dbg + (cpu * 0x2000u + PMU_OFF) / 4;
+        if (pmu_pid) {
+            if (pmu_relock & (1u << cpu)) {
+                m[PMLAR / 4] = 0;
+            }
+            continue;
+        }
         const uint32_t *const saved = pmu_saved[cpu];
         m[PMCNTENCLR / 4] = 0xFFFFFFFFu;
         for (uint32_t n = 0; n < PMU_EVENTS; n++) {
@@ -747,6 +831,15 @@ static uint32_t open_stacks(uint32_t mask) {
     return usable;
 }
 
+// A ring's memory: kernel RW from PhyCont, never from the kernel's own partition
+// (ScePhyMemPartKD, SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW). KD has 1 to 2 MiB free with a title
+// running, and the rings are kept until the module stops: on the boots where a 2 MiB ring fit,
+// it took what was left, and the kernel's next allocation of its own ("Cannot allocate physical
+// memory from [ScePhyMemPartKD] 0x00000000") froze the console.
+static SceUID alloc_ring(const char *name, uint32_t size) {
+    return ksceKernelAllocMemBlock(name, 0x1080d006, size, NULL);
+}
+
 static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t stack_hz,
                          uint32_t stack_cores, uint32_t waits, uint32_t waits_hz,
                          uint32_t pmu_cores) {
@@ -770,12 +863,7 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
     }
     if (ring_uid < 0) {
         void *base = NULL;
-        ring_uid = ksceKernelAllocMemBlock("psp2prof_ring", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
-                                           RING * sizeof(Sample), NULL);
-        // A retail kernel has about 2 MiB of KD free after boot (0x80024302 here): take
-        // kernel RW from PhyCont instead, as the retail port of dtracep does.
-        if (ring_uid < 0)
-            ring_uid = ksceKernelAllocMemBlock("psp2prof_ring", 0x1080d006, RING * sizeof(Sample), NULL);
+        ring_uid = alloc_ring("psp2prof_ring", RING * sizeof(Sample));
         if (ring_uid < 0 || ksceKernelGetMemBlockBase(ring_uid, &base) < 0) {
             ksceKernelPrintf("[psp2prof] the sample ring failed: 0x%08X\n", ring_uid);
             ring_uid = -1;
@@ -785,11 +873,7 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
     }
     if (stack && stack_uid < 0) {
         void *base = NULL;
-        stack_uid = ksceKernelAllocMemBlock("psp2prof_stacks", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
-                                            (STACK_RING * STACK_SLOT + 0xFFFu) & ~0xFFFu, NULL);
-        if (stack_uid < 0)
-            stack_uid = ksceKernelAllocMemBlock("psp2prof_stacks", 0x1080d006,
-                                                (STACK_RING * STACK_SLOT + 0xFFFu) & ~0xFFFu, NULL);
+        stack_uid = alloc_ring("psp2prof_stacks", (STACK_RING * STACK_SLOT + 0xFFFu) & ~0xFFFu);
         if (stack_uid < 0 || ksceKernelGetMemBlockBase(stack_uid, &base) < 0) {
             ksceKernelPrintf("[psp2prof] the stack ring failed: 0x%08X\n", stack_uid);
             stack_uid = -1;
@@ -799,11 +883,7 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
     }
     if (waits && wait_uid < 0) {
         void *base = NULL;
-        wait_uid = ksceKernelAllocMemBlock("psp2prof_waits", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
-                                           WAIT_RING * sizeof(WaitSample), NULL);
-        if (wait_uid < 0)
-            wait_uid = ksceKernelAllocMemBlock("psp2prof_waits", 0x1080d006,
-                                               WAIT_RING * sizeof(WaitSample), NULL);
+        wait_uid = alloc_ring("psp2prof_waits", WAIT_RING * sizeof(WaitSample));
         if (wait_uid < 0 || ksceKernelGetMemBlockBase(wait_uid, &base) < 0) {
             ksceKernelPrintf("[psp2prof] the wait ring failed: 0x%08X\n", wait_uid);
             wait_uid = -1;
@@ -813,11 +893,7 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
     }
     if (pmu_nevents && pmu_uid < 0) {
         void *base = NULL;
-        pmu_uid = ksceKernelAllocMemBlock("psp2prof_pmu", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
-                                          RING * sizeof(PmuSample), NULL);
-        if (pmu_uid < 0)
-            pmu_uid = ksceKernelAllocMemBlock("psp2prof_pmu", 0x1080d006, RING * sizeof(PmuSample),
-                                              NULL);
+        pmu_uid = alloc_ring("psp2prof_pmu", RING * sizeof(PmuSample));
         if (pmu_uid < 0 || ksceKernelGetMemBlockBase(pmu_uid, &base) < 0) {
             ksceKernelPrintf("[psp2prof] the PMU ring failed: 0x%08X\n", pmu_uid);
             pmu_uid = -1;
@@ -825,8 +901,24 @@ static int start_sampler(uint32_t hz, uint32_t cores, uint32_t stack, uint32_t s
         }
         pmu_ring = base;
     }
+    if (pmu_pid && !pmon_select) {
+        uintptr_t select = 0, start = 0, stop = 0;
+        if (module_get_export_func(KERNEL_PID, "SceKernelThreadMgr", THREADMGR_FOR_KERNEL,
+                                   0xFFB9CD24u, &select) < 0 ||
+            module_get_export_func(KERNEL_PID, "SceKernelThreadMgr", THREADMGR_FOR_KERNEL,
+                                   0x7F831213u, &start) < 0 ||
+            module_get_export_func(KERNEL_PID, "SceKernelThreadMgr", THREADMGR_FOR_KERNEL,
+                                   0x1D2A6815u, &stop) < 0) {
+            ksceKernelPrintf("[psp2prof] ThreadMgr's per-thread PMU calls not found (not 3.65?)\n");
+            return -1;
+        }
+        pmon_start = (PmonEnableFn)start;
+        pmon_stop = (PmonEnableFn)stop;
+        pmon_select = (PmonSelectFn)select;
+    }
     head = tail = dropped = 0;
     pmu_head = pmu_tail = pmu_dropped = 0;
+    pmu_nthreads = pmu_refused = pmu_type_writes = pmu_enable_writes = 0;
     pmu_mask = pmu_nevents ? open_pmu(pmu_cores) : 0;
     pmu_failed = pmu_nevents ? pmu_cores & ~pmu_mask : 0;
     stack_head = stack_tail = stack_dropped = 0;
@@ -1227,6 +1319,14 @@ static void capture(uint32_t seconds, uint32_t hz, uint32_t cores, uint32_t stac
         const uint32_t pdrp[2] = {pmu_dropped, pmu_failed};
         put(fd, "PDRP", pdrp, sizeof(pdrp));
     }
+    if (pmu_pid) {
+        uint32_t pmut[4 + PMU_THREADS] = {pmu_pid, pmu_refused, pmu_type_writes,
+                                          pmu_enable_writes};
+        for (uint32_t i = 0; i < pmu_nthreads; i++) {
+            pmut[4 + i] = pmu_thid[i];
+        }
+        put(fd, "PMUT", pmut, (4 + pmu_nthreads) * sizeof(uint32_t));
+    }
     if (waits) {
         const uint32_t wdrp[2] = {wait_dropped, watched};
         put(fd, "WDRP", wdrp, sizeof(wdrp));
@@ -1286,6 +1386,12 @@ static void capture(uint32_t seconds, uint32_t hz, uint32_t cores, uint32_t stac
         ksceKernelPrintf("[psp2prof] %s: %u PMU samples, %u dropped; cores not counted 0x%X\n",
                          done, counted, pmu_dropped, pmu_failed);
     }
+    if (pmu_pid) {
+        ksceKernelPrintf("[psp2prof] %s: process 0x%X's PMU events in %u threads, %u refused; "
+                         "samples that set the live types %u, the enables %u\n",
+                         done, pmu_pid, pmu_nthreads, pmu_refused, pmu_type_writes,
+                         pmu_enable_writes);
+    }
     if (waits) {
         ksceKernelPrintf("[psp2prof] %s: %u wait samples of %u threads, %u dropped; %u wait "
                          "objects, %u kernel code segments\n",
@@ -1319,13 +1425,14 @@ static uint32_t number(const char *text) {
 // "seconds=S hz=H cores=MASK samplercore=N name=NAME" (defaults 4, 1000, 0x7, 3, capture), for stacks
 // "stack=BYTES stackhz=H stackcores=MASK" (defaults 0: none, 100, the cores), for waits
 // "waits=PID waitshz=H" (defaults 0: none, 200), and for PMU counts "pmu=E0,E1,..." (up to six
-// event numbers, 0x for hex) "pmucores=MASK" (the cores by default); a name keeps
-// [A-Za-z0-9._-] only.
+// event numbers, 0x for hex) "pmucores=MASK" (the cores by default) "pmupid=PID" (the events in
+// that process's threads, default 0: the cores' registers); a name keeps [A-Za-z0-9._-] only.
 static void request(char *text) {
     uint32_t seconds = 4, hz = 1000, cores = 0x7, stack = 0, stack_hz = 100, stack_cores = 0;
     uint32_t waits = 0, waits_hz = 200, pmu_cores = 0, core = 3;
     char name[48] = "capture";
     pmu_nevents = 0;
+    pmu_pid = 0;
     for (char *p = text; *p;) {
         while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
             p++;
@@ -1350,6 +1457,8 @@ static void request(char *text) {
             waits_hz = number(p + 8);
         } else if (!strncmp(p, "pmucores=", 9)) {
             pmu_cores = number(p + 9);
+        } else if (!strncmp(p, "pmupid=", 7)) {
+            pmu_pid = number(p + 7);
         } else if (!strncmp(p, "pmu=", 4)) {
             for (const char *q = p + 4; *q && *q != ' ' && *q != '\n' && pmu_nevents < PMU_EVENTS;) {
                 pmu_events[pmu_nevents++] = number(q) & 0xFFu;
@@ -1382,11 +1491,14 @@ static void request(char *text) {
         core > 3 || (sampler_thid >= 0 && core != sampler_core) ||
         (stack && (stack < 64 || stack > STACK_MAX || stack % 256 || !stack_hz || stack_hz > hz ||
                    stack_cores & ~cores & 0xFu || stack_cores & (1u << core))) ||
-        (waits && (!waits_hz || waits_hz > hz)) || (pmu_nevents && pmu_cores & ~cores & 0xFu)) {
+        (waits && (!waits_hz || waits_hz > hz)) || (pmu_nevents && pmu_cores & ~cores & 0xFu) ||
+        (pmu_pid && !pmu_nevents)) {
         ksceKernelPrintf("[psp2prof] refused: seconds 1..600, hz 10..10000, cores 0x1..0xF; stack "
                          "256..%u in 256s, stackhz 1..hz, stackcores within cores, not the "
-                         "sampler's core; samplercore 0..3; waitshz 1..hz; pmucores within cores\n",
+                         "sampler's core; samplercore 0..3; waitshz 1..hz; pmucores within cores; "
+                         "pmupid with pmu\n",
                          STACK_MAX);
+        pmu_pid = 0;
         return;
     }
     sampler_core = core;
@@ -1405,6 +1517,9 @@ static void request(char *text) {
                          "0x%02X 0x%02X) and cycles, cores 0x%X\n",
                          pmu_nevents, pmu_events[0], pmu_events[1], pmu_events[2], pmu_events[3],
                          pmu_events[4], pmu_events[5], pmu_cores);
+        if (pmu_pid) {
+            ksceKernelPrintf("[psp2prof] the events in process 0x%X's threads\n", pmu_pid);
+        }
     }
     capture(seconds, hz, cores, stack, stack_hz, stack_cores, waits, waits_hz, pmu_cores, name);
 }

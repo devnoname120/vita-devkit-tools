@@ -1219,9 +1219,10 @@ class LoadpClient:
     a second one that arrives meanwhile, so requests queue here until the reply.
     """
 
-    def __init__(self, send, note):
+    def __init__(self, send, note, host0_problem=lambda: None):
         self.send = send
         self.note = note
+        self.host0_problem = host0_problem
         self.open = False
         self.waiting = None         # the opcode whose reply has not arrived
         self.waiting_create_only = False
@@ -1230,8 +1231,8 @@ class LoadpClient:
         self.when_idle = None
         self.last = 'nothing launched'
 
-    def request(self, payload, text, reply=None):
-        self.queue.append((payload, text, reply))
+    def request(self, payload, text, reply=None, path=''):
+        self.queue.append((payload, text, reply, path))
         self.pump()
 
     def pump(self):
@@ -1241,7 +1242,12 @@ class LoadpClient:
             if self.when_idle is not None:
                 self.when_idle()
             return
-        payload, text, self.reply = self.queue.pop(0)
+        payload, text, self.reply, path = self.queue.pop(0)
+        problem = self.host0_problem() if path.lower().startswith('host0:') else None
+        if problem:
+            warning = f'warning: launching {path}, but {problem}'
+            print(warning, file=sys.stderr, flush=True)
+            self.note(warning)
         self.waiting = payload[1]
         self.waiting_create_only = self.waiting == LOADP_CREATE_PROCESS and payload[0] == LOADP_CREATE_ONLY
         self.note(f'LOADP request {self.waiting:#04x} {text}')
@@ -1256,9 +1262,11 @@ class LoadpClient:
         payload = loadp_launch(target, arguments, appmgr)
         if loadp_is_title(target) and not arguments:
             text = f'launch title {target}'
+            path = ''
         else:
             text = f'{"launch" if appmgr else "spawn"} {target!r} {list(arguments)}'
-        self.request(payload, text)
+            path = target
+        self.request(payload, text, path=path)
 
     def kill(self, target):
         self.request(loadp_kill(target), f'kill {target}')
@@ -2005,7 +2013,7 @@ class TargetManager:
         self.cp_tmcp_active = False
         self.tmcp_node = None
         self.ctrlp = CtrlpClient(self.sender(PROTOCOL_CTRLP), stream.note)
-        self.loadp = LoadpClient(self.sender(PROTOCOL_LOADP), stream.note)
+        self.loadp = LoadpClient(self.sender(PROTOCOL_LOADP), stream.note, self.host0_problem)
         self.title_operations = TitleOperations(self.loadp, stream.emit)
         self.dbgp = DbgpClient(self.sender(PROTOCOL_DBGP), stream.note)
         self.dbgp_pipe = PipeServer(PROTOCOL_DBGP, self.send_dbgp_pipe, stream.note)
@@ -2018,16 +2026,19 @@ class TargetManager:
         tmcp_registry = getattr(args, 'tmcp_registry', None)
         if tmcp_registry is None and getattr(args, 'registry', None) is not None:
             tmcp_registry = TargetRegistry(args.registry)
-        drfp = DrfpServer(args.host0, self.sender(PROTOCOL_DRFP), stream.note,
-                          stream.emit if getattr(stream, 'events', None) is not None else None)
-        self.tmcp = TmcpServer(lambda: drfp.root, self.send_tmcp, stream.note, registry=tmcp_registry)
+        drfp = (DrfpServer(args.host0, self.sender(PROTOCOL_DRFP), stream.note,
+                           stream.emit if getattr(stream, 'events', None) is not None else None)
+                if args.host0 is not None else None)
+        self.tmcp = TmcpServer(lambda: drfp.root if drfp is not None else None,
+                               self.send_tmcp, stream.note, registry=tmcp_registry)
         self.servers = {
-            PROTOCOL_DRFP: drfp,
             PROTOCOL_CTRLP: self.ctrlp,
             PROTOCOL_LOADP: self.loadp,
             PROTOCOL_DBGP: self.dbgp,
             PROTOCOL_TMCP: self.tmcp,
         }
+        if drfp is not None:
+            self.servers[PROTOCOL_DRFP] = drfp
         tty_log = getattr(args, 'tty_log', None)
         self.console_cache = ConsoleCache(stream.emit, getattr(stream, 'console_processes', None))
         self.console_cache.resize(getattr(args, 'console_cache_size', 0))
@@ -2049,6 +2060,15 @@ class TargetManager:
         # The connect is repeated while DfMgr sends nothing at all (connect_due).
         self.answered = False
         self.connect_at = None
+
+    def host0_problem(self):
+        """Why host0: is not served over this link, or None."""
+        if PROTOCOL_DRFP not in self.servers:
+            return 'no --host0 was given'
+        if PROTOCOL_DRFP not in self.announced:
+            return ('the Vita has announced no host0: (DRFP) on this link; a DevKit announces it '
+                    'on its own USB port (--usb) unless DIP switch 0xC3 is set')
+        return None
 
     def next_timeout(self):
         """Seconds until a timed press has to be released or --launch is due, or None."""
@@ -3205,8 +3225,8 @@ def main():
     parser.add_argument('--console-log-mib', type=int, default=0, help='rotate each console log at this size in MiB')
     parser.add_argument('--console-log-keep', type=int, default=3, help='number of rotated files to retain per channel')
     parser.add_argument('--events', type=Path, help='write typed process, device, and file-serving events as JSON lines')
-    parser.add_argument('--host0', type=Path, required=True,
-                        help='directory served as host0:')
+    parser.add_argument('--host0', type=Path,
+                        help='directory served as host0: (required with --usb, --socket, and --network/--target)')
     parser.add_argument('--wait-for-ready', action='store_true',
                         help='do not send startup packets before a genuine manager announcement; '
                              'needed when retail DbgUsb configures before DfMgr binds')
@@ -3269,8 +3289,15 @@ def main():
         signal.signal(signal.SIGTERM, stop_network_session)
     elif args.vita_node is None:
         args.vita_node = NODE_VITA_SDIO if args.cp_usb else NODE_VITA_USB
-    if not args.host0.is_dir():
+    if args.host0 is None:
+        if not args.cp_usb:
+            parser.error('--host0 is required with --usb and --socket')
+    elif not args.host0.is_dir():
         parser.error(f'--host0 {args.host0} is not a directory')
+    elif args.cp_usb:
+        # DRFP registers on the USB unit, unless DIP switch 0xC3 is set.
+        print('warning: --host0 with --cp-usb: the Vita serves host0: (DRFP) over its debug SDIO '
+              'only with DIP switch 0xC3 set; otherwise use --usb', file=sys.stderr, flush=True)
     try:
         if args.console_log_dir is not None:
             args.console_log_dir.mkdir(parents=True, exist_ok=True)
