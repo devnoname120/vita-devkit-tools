@@ -62,7 +62,7 @@ def show_version():
         revision = result.stdout.strip() if result.returncode == 0 else ''
     except FileNotFoundError:
         revision = ''
-    print(f'psp2-tooling occam {revision or "source revision unavailable"}')
+    print(f'vita-devkit-tools occam {revision or "source revision unavailable"}')
 
 
 class Transcript:

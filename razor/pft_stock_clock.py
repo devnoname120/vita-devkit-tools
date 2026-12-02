@@ -40,7 +40,7 @@ class StockPaSlice:
             actual = timestamp_ticks(self.encoding, 'gray')
             estimated = self.anchor + self.cycles * self.quarter_rate // 4
             delta = ((actual - estimated + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
-            # PSP2Razor.dll fun_process_gprof_timestamp toggles the shared
+            # the reference GPU analyzer fun_process_gprof_timestamp toggles the shared
             # estimate on drift, even with a physically stable CPU clock.
             if delta != -(1 << 31) and abs(delta) > 10:
                 self.quarter_rate = 7 - self.quarter_rate

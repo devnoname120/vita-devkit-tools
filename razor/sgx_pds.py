@@ -5,6 +5,7 @@ import subprocess
 import zlib
 
 from sgx_yuv import yuv_rows
+from shader_diagnostics import ShaderDiagnostic
 from usse import captured_shader
 
 
@@ -109,17 +110,22 @@ def movs_slot(word, count):
     return bank * 4 + slot
 
 
-def doutt_words(constants, instruction):
-    """Read the two constant pairs consumed by a direct PDS texture output."""
+def doutt_slots(instruction, constant_words):
+    """Return captured constant offsets in descriptor order for a direct DOUTT."""
     if instruction & 0x820000:
         raise ValueError(f'PDS texture output uses a live input in {instruction:#010x}')
     first = ((instruction >> 18) & 31) * 4
     second = ((instruction >> 12) & 31) * 4 + 2
-    if max(first, second) + 2 > len(constants):
+    if max(first, second) + 2 > constant_words:
         raise ValueError('PDS texture operands exceed the captured constant block')
-    low = tuple(constants[first:first + 2])
-    high = tuple(constants[second:second + 2])
-    return high + low if instruction & 0x800 else low + high
+    if instruction & 0x800:
+        first, second = second, first
+    return first, first + 1, second, second + 1
+
+
+def doutt_words(constants, instruction):
+    """Read the two constant pairs consumed by a direct PDS texture output."""
+    return tuple(constants[index] for index in doutt_slots(instruction, len(constants)))
 
 
 def native_secondary_texture_sources(constants, instructions):
@@ -366,17 +372,18 @@ def dependent_sampler_registers(gxp):
     if not count:
         return {}
     if len(gxp) < 0x98:
-        raise ValueError('Truncated GXP parameter container table')
+        raise ShaderDiagnostic('truncated_gxp_table_header', table='GXP parameter container',
+                               table_jp='パラメーターコンテナー')
     container_count, container_offset = struct.unpack_from('<II', gxp, 0x90)
     sampler_offset += 0x84
     container_offset += 0x94
     if (sampler_offset < 0x98 or sampler_offset + 4 * count > len(gxp) or
             container_offset < 0x98 or container_offset + 8 * container_count > len(gxp)):
-        raise ValueError('GXP dependent sampler tables exceed the program')
+        raise ShaderDiagnostic('invalid_gxp_table', table='dependent sampler', table_jp='依存サンプラー')
     sampler_container = next((base for index, _, base, _ in struct.iter_unpack(
         '<4H', gxp[container_offset:container_offset + 8 * container_count]) if index == 19), None)
     if sampler_container is None:
-        raise ValueError('The GXP has no dependent sampler container')
+        raise ShaderDiagnostic('missing_gxp_sampler_container')
     registers = {}
     for layout, reg in struct.iter_unpack('<HH', gxp[sampler_offset:sampler_offset + 4 * count]):
         unit, word = divmod(layout, 4)

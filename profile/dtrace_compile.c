@@ -1,8 +1,7 @@
 /* Compile D into ILP32 DIF/DOF using a compatible libdtrace. */
-#ifndef _WIN32
 #define _LARGEFILE64_SOURCE
 #define _DEFAULT_SOURCE
-#endif
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -16,159 +15,155 @@
 #include <dlfcn.h>
 #endif
 
-#ifdef _WIN32
-#include <direct.h>
-#include <io.h>
-#include <windows.h>
-/* libdtrace10.dll uses the Vita SDK's libdtrace ABI. */
-typedef struct dtrace_hdl dtrace_hdl_t;
-typedef struct dtrace_prog dtrace_prog_t;
-typedef struct dtrace_errdata dtrace_errdata_t;
-typedef int64_t dtrace_optval_t;
-typedef uint8_t dtrace_stability_t;
-typedef uint8_t dtrace_class_t;
-typedef struct ctf_file ctf_file_t;
-typedef long ctf_id_t;
-
-typedef struct {
-    dtrace_stability_t dtat_name, dtat_data;
-    dtrace_class_t dtat_class;
-} dtrace_attribute_t;
-
-typedef struct {
-    dtrace_attribute_t dpi_descattr, dpi_stmtattr;
-    uint32_t dpi_aggregates, dpi_recgens, dpi_matches, dpi_speculations;
-} dtrace_proginfo_t;
-
-typedef struct {
-    uint32_t dtpd_id;
-    char dtpd_provider[64], dtpd_mod[64], dtpd_func[128], dtpd_name[64];
-} dtrace_probedesc_t;
-
-/* The SDK's public descriptor prefixes used by dtrace_stmt_iter. */
-typedef struct dtrace_actdesc {
-    void *dtad_difo;
-    struct dtrace_actdesc *dtad_next;
-    uint16_t dtad_kind;
-    uint32_t dtad_ntuple;
-} dtrace_actdesc_t;
-
-typedef struct {
-    dtrace_actdesc_t *dted_action;
-    struct {
-        void *dtpdd_difo, *predicate;
-    } dted_pred;
-    dtrace_probedesc_t dted_probe;
-} dtrace_ecbdesc_t;
-
-typedef struct {
-    dtrace_ecbdesc_t *dtsd_ecbdesc;
-    dtrace_actdesc_t *dtsd_action, *dtsd_action_last;
-    void *dtsd_aggdata, *dtsd_fmtdata;
-    void (*dtsd_callback)(void);
-    void *dtsd_data;
-    dtrace_attribute_t dtsd_descattr, dtsd_stmtattr;
-} dtrace_stmtdesc_t;
-
-typedef struct {
-    const char *object;
-    ctf_file_t *dtt_ctfp;
-    ctf_id_t dtt_type;
-} dtrace_typeinfo_t;
-
-typedef struct {
-    dtrace_attribute_t dtp_attr, dtp_arga;
-    const dtrace_typeinfo_t *dtp_argv;
-    int dtp_argc;
-} dtrace_probeinfo_t;
-
-typedef int dtrace_stmt_f(dtrace_hdl_t *, dtrace_prog_t *, dtrace_stmtdesc_t *, void *);
-
-__declspec(dllimport) dtrace_hdl_t *dtrace_open(int version, int flags, int *error);
-__declspec(dllimport) int dtrace_errno(dtrace_hdl_t *dt);
-__declspec(dllimport) const char *dtrace_errmsg(dtrace_hdl_t *dt, int error);
-__declspec(dllimport) const char *dtrace_version(void);
-__declspec(dllimport) int dtrace_setopt(dtrace_hdl_t *dt, const char *option, const char *value);
-__declspec(dllimport) int dtrace_getopt(dtrace_hdl_t *dt, const char *option, dtrace_optval_t *value);
-__declspec(dllimport) dtrace_prog_t *dtrace_program_strcompile(
-    dtrace_hdl_t *dt, const char *source, int spec, unsigned flags, int argc, char *const argv[]);
-__declspec(dllimport) dtrace_prog_t *dtrace_program_fcompile(
-    dtrace_hdl_t *dt, FILE *source, unsigned flags, int argc, char *const argv[]);
-__declspec(dllimport) void dtrace_program_info(dtrace_hdl_t *dt, dtrace_prog_t *program, dtrace_proginfo_t *info);
-__declspec(dllimport) int dtrace_stmt_iter(dtrace_hdl_t *dt, dtrace_prog_t *program, dtrace_stmt_f *, void *);
-__declspec(dllimport) int dtrace_probe_info(dtrace_hdl_t *dt, const dtrace_probedesc_t *, dtrace_probeinfo_t *);
-__declspec(dllimport) const char *dtrace_stability_name(dtrace_stability_t);
-__declspec(dllimport) const char *dtrace_class_name(dtrace_class_t);
-__declspec(dllimport) char *ctf_type_name(ctf_file_t *, ctf_id_t, char *, size_t);
-__declspec(dllimport) int dtrace_program_header(dtrace_hdl_t *dt, FILE *stream, const char *name);
-__declspec(dllimport) int dtrace_check_environment(dtrace_hdl_t *dt);
-__declspec(dllimport) int dtrace_provider_modules(dtrace_hdl_t *dt, const char **names, int capacity);
-__declspec(dllimport) int dtrace_program_link(dtrace_hdl_t *dt, dtrace_prog_t *program, unsigned flags,
-                                            const char *output, int count, char *const objects[]);
-__declspec(dllimport) void *dtrace_dof_create(dtrace_hdl_t *dt, dtrace_prog_t *program, unsigned flags);
-__declspec(dllimport) void *dtrace_getopt_dof(dtrace_hdl_t *dt);
-__declspec(dllimport) void *dtrace_geterr_dof(dtrace_hdl_t *dt);
-__declspec(dllimport) int dtrace_handle_err(dtrace_hdl_t *dt,
-                                          int (*handler)(const dtrace_errdata_t *, void *), void *arg);
-__declspec(dllimport) void dtrace_dof_destroy(dtrace_hdl_t *dt, void *dof);
-__declspec(dllimport) void dtrace_close(dtrace_hdl_t *dt);
-
-enum {
-    DTRACE_VERSION = 3,
-    DTRACE_O_NODEV = 1, DTRACE_O_NOSYS = 2, DTRACE_O_LP64 = 4, DTRACE_O_ILP32 = 8,
-    DTRACE_PROBESPEC_PROVIDER = 0, DTRACE_PROBESPEC_MOD = 1, DTRACE_PROBESPEC_FUNC = 2,
-    DTRACE_PROBESPEC_NAME = 3, DTRACE_C_DIFV = 1, DTRACE_C_ZDEFS = 4,
-    DTRACE_C_CPP = 0x10, DTRACE_C_PSPEC = 0x80, DTRACE_C_NOLIBS = 0x1000,
-    DTRACE_D_STRIP = 1, DTRACE_D_PROBES = 2, DTRACE_HANDLE_OK = 0
-};
-#define OPEN_OUTPUT(path) _open((path), _O_BINARY | _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE)
-#define FDOPEN_OUTPUT _fdopen
-#define CASE_COMPARE _stricmp
-#define WRITE_OUTPUT _write
-#define CLOSE_OUTPUT _close
-#define MAKE_OUTPUT_DIRECTORY(path) _mkdir(path)
-#define REMOVE_OUTPUT_DIRECTORY _rmdir
-#define VERSION_STRING dtrace_version()
-#define DTRACEOPT_UNSET (-2)
-
-static FARPROC sdk_stdio(const char *name)
-{
-    HMODULE crt = GetModuleHandleA("MSVCR100.dll");
-    return crt ? GetProcAddress(crt, name) : NULL;
-}
-#else
 #include <dtrace.h>
+#include <sys/ctf.h>
 #include <strings.h>
 #include <unistd.h>
 #pragma weak ctf_type_name
 #ifndef DTRACE_O_NOSYS
 #define DTRACE_O_NOSYS 0
 #endif
-#define OPEN_OUTPUT(path) open((path), O_CREAT | O_EXCL | O_WRONLY, 0666)
-#define FDOPEN_OUTPUT fdopen
-#define CASE_COMPARE strcasecmp
-#define WRITE_OUTPUT write
-#define CLOSE_OUTPUT close
-#define MAKE_OUTPUT_DIRECTORY(path) mkdir((path), 0700)
-#define REMOVE_OUTPUT_DIRECTORY rmdir
-#define VERSION_STRING _dtrace_version
-#endif
 
 enum { MAX_SOURCE = 1024 * 1024, DOF_LOAD_LIMIT = 384 * 1024, VITA_MODEL = 1, OFFLINE_LP64_MODEL = 2 };
 enum artifact { PROGRAM, PROBE_HEADER, PROBE_OBJECTS, ANON_DIRECTIVES };
 enum report { NO_REPORT, VERBOSE_REPORT, STATEMENT_REPORT, PROGRAM_INFO, OPTION_REPORT };
-static int host_core_requested;
+enum { OPTION_REJECTED = -2 };
+enum host_option { HOST_CORE = 1, HOST_DROPTAGS = 2, HOST_AGGPERCPU = 4, HOST_LANGUAGE_VERSION = 8 };
+static unsigned host_options;
+static char host_language_version[sizeof("255.4095.4095")];
+
+static int type_report_index(const char *name)
+{
+    if (!name)
+        return -1;
+    return strcmp(name, "ctypes") == 0 ? 0 : strcmp(name, "dtypes") == 0 ? 1 : -1;
+}
 
 #ifdef __linux__
-static int defer_host_core;
+enum { VITA_BUFPOLICY_FILL_HW = 3 };
+enum { DUPLICATE_TYPE_REPORT = -1 };
+static int export_host_options;
+static int emulate_fill_hw;
+static int opening_native_handle;
+
+struct type_report {
+    char *path;
+    int fd;
+};
+
+static struct type_report type_reports[2];
+static dtrace_hdl_t *type_report_error_handle;
+static int type_report_error;
+
+const char *dtrace_errmsg(dtrace_hdl_t *dt, int error)
+{
+    static const char *(*native_errmsg)(dtrace_hdl_t *, int);
+    if (type_report_error && dt == type_report_error_handle) {
+        /* Both the CLI and the native pragma parser retrieve this error
+         * immediately after their setter fails. */
+        int saved = type_report_error;
+        type_report_error = 0;
+        type_report_error_handle = NULL;
+        return saved == DUPLICATE_TYPE_REPORT ? "specify one report file" : strerror(saved);
+    }
+    if (!native_errmsg) {
+        native_errmsg = dlsym(RTLD_NEXT, "dtrace_errmsg");
+        if (!native_errmsg)
+            return "Could not resolve native dtrace_errmsg";
+    }
+    return native_errmsg(dt, error);
+}
+
+static int type_report_owns_path(const struct type_report *report, struct stat *info)
+{
+    struct stat path_info;
+    return fstat(report->fd, info) == 0 && lstat(report->path, &path_info) == 0 &&
+           info->st_dev == path_info.st_dev && info->st_ino == path_info.st_ino;
+}
+
+static int set_type_report(dtrace_hdl_t *dt, const char *name, const char *value,
+                           struct type_report *report,
+                           int (*native_setopt)(dtrace_hdl_t *, const char *, const char *))
+{
+    struct type_report next = {.fd = -1};
+    if (!report->path) {
+        next.path = strdup(value);
+        if (next.path)
+            next.fd = open(next.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+    }
+    if (next.fd < 0) {
+        type_report_error = report->path ? DUPLICATE_TYPE_REPORT : errno;
+        type_report_error_handle = dt;
+        free(next.path);
+        /* Set a native error without giving the library the rejected path. */
+        return native_setopt(dt, name, NULL);
+    }
+    /* The native setter reopens this descriptor, and later truncates
+     * and writes its copy. The descriptor pins the newly created file. */
+    char fd_path[sizeof("/proc/self/fd/") + 3 * sizeof(int)];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", next.fd);
+    int result = native_setopt(dt, name, fd_path);
+    if (result) {
+        struct stat info;
+        if (type_report_owns_path(&next, &info))
+            unlink(next.path);
+        close(next.fd);
+        free(next.path);
+        return result;
+    }
+    *report = next;
+    return 0;
+}
+
+ctf_id_t ctf_add_integer(ctf_file_t *container, uint32_t flags, const char *name, const ctf_encoding_t *encoding)
+{
+    static ctf_id_t (*native_add_integer)(ctf_file_t *, uint32_t, const char *, const ctf_encoding_t *);
+    if (!native_add_integer) {
+        native_add_integer = dlsym(RTLD_NEXT, "ctf_add_integer");
+        if (!native_add_integer) {
+            fputs("Could not resolve native ctf_add_integer\n", stderr);
+            exit(1);
+        }
+    }
+    if (opening_native_handle && name && encoding && strcmp(name, "char") == 0 &&
+        encoding->cte_format == CTF_INT_CHAR && encoding->cte_offset == 0 && encoding->cte_bits == 8) {
+        /* Both SDK data models use signed plain char for this intrinsic.
+           Restrict the adjustment to the compiler's initial type table. */
+        ctf_encoding_t stock = *encoding;
+        stock.cte_format |= CTF_INT_SIGNED;
+        return native_add_integer(container, flags, name, &stock);
+    }
+    return native_add_integer(container, flags, name, encoding);
+}
+
+static void remember_host_language_version(const char *value)
+{
+    /* This value already passed libdtrace's parser and version reduction.
+       Canonicalize its low-bit components while it is still owned by the caller. */
+    uint32_t components[3] = {0};
+    unsigned index = 0;
+    for (const char *digit = value; *digit; ++digit) {
+        if (*digit == '.' && index < 2) {
+            ++index;
+        } else if (*digit >= '0' && *digit <= '9') {
+            components[index] = 10 * components[index] + (*digit - '0');
+        } else {
+            host_options &= ~HOST_LANGUAGE_VERSION;
+            return;
+        }
+    }
+    snprintf(host_language_version, sizeof(host_language_version), "%" PRIu32 ".%" PRIu32 ".%" PRIu32,
+             components[0] & 255, components[1] & 4095, components[2] & 4095);
+    host_options |= HOST_LANGUAGE_VERSION;
+}
 
 int dtrace_setopt(dtrace_hdl_t *dt, const char *name, const char *value)
 {
     static int (*native_setopt)(dtrace_hdl_t *, const char *, const char *);
-    /* The native D pragma parser calls this public ELF symbol. Only the
-     * accepted, valueless host option belongs to the tracing process. */
-    if (defer_host_core && name && strcmp(name, "core") == 0 && !value) {
-        host_core_requested = 1;
+    /* The native D pragma parser calls this public ELF symbol. Register the
+     * exit action in the tracing parent when a companion was requested. */
+    if (export_host_options && name && strcmp(name, "core") == 0 && !value) {
+        host_options |= HOST_CORE;
         return 0;
     }
     if (!native_setopt) {
@@ -178,7 +173,29 @@ int dtrace_setopt(dtrace_hdl_t *dt, const char *name, const char *value)
             exit(1);
         }
     }
-    return native_setopt(dt, name, value);
+    int report = type_report_index(name);
+    if (report >= 0 && value && *value)
+        return set_type_report(dt, name, value, &type_reports[report], native_setopt);
+    int result = native_setopt(dt, name, value);
+    if (export_host_options && !result && name) {
+        if (strcmp(name, "droptags") == 0)
+            host_options |= HOST_DROPTAGS;
+        if (strcmp(name, "aggpercpu") == 0)
+            host_options |= HOST_AGGPERCPU;
+        if (strcmp(name, "version") == 0 && value)
+            remember_host_language_version(value);
+    }
+    if (name && strcmp(name, "bufpolicy") == 0) {
+        if (result && value && strcmp(value, "fill_hw") == 0 && !native_setopt(dt, name, "fill")) {
+            /* The policy only affects native buffers. Keep a valid slot in
+             * Oracle and restore its Vita value in the saved companion. */
+            emulate_fill_hw = 1;
+            return 0;
+        }
+        if (!result)
+            emulate_fill_hw = 0;
+    }
+    return result;
 }
 #endif
 
@@ -189,6 +206,7 @@ struct compile_input {
 struct compile_settings {
     unsigned flags;
     enum artifact artifact;
+    int vita_header;
     int compile_only;
     int linkmode_set;
     int link_dof;
@@ -199,10 +217,17 @@ struct compile_settings {
     const char *program_directory;
     const char **query_names;
     unsigned query_count;
+#ifndef __linux__
     const char *type_reports[2];
+#endif
     struct compile_input *inputs;
     size_t input_count;
 };
+
+static int open_output(const char *path)
+{
+    return open(path, O_CREAT | O_EXCL | O_WRONLY, 0666);
+}
 
 static char *read_source(const char *path)
 {
@@ -262,7 +287,7 @@ static int write_dof(const void *dof, const char *path, int strip, int model)
         fputs("Invalid DOF file extent\n", stderr);
         return 1;
     }
-    int fd = OPEN_OUTPUT(path);
+    int fd = open_output(path);
     if (fd < 0) {
         perror(path);
         return 1;
@@ -270,17 +295,64 @@ static int write_dof(const void *dof, const char *path, int strip, int model)
     unsigned size = (unsigned)file_size, offset = 0;
     while (offset < size) {
         unsigned remaining = size - offset;
-        int written = WRITE_OUTPUT(fd, header + offset, remaining > INT_MAX ? INT_MAX : remaining);
+        int written = write(fd, header + offset, remaining > INT_MAX ? INT_MAX : remaining);
         if (written <= 0)
             break;
         offset += (unsigned)written;
     }
-    int closed = CLOSE_OUTPUT(fd);
+    int closed = close(fd);
     if (offset == size && closed == 0)
         return 0;
     fprintf(stderr, "Could not write the complete DOF to %s\n", path);
     remove(path);
     return 1;
+}
+
+#ifdef __linux__
+static int restore_fill_hw(void *dof, unsigned size)
+{
+    const dof_hdr_t *header = dof;
+    if (header->dofh_secnum != 1 || header->dofh_secsize != sizeof(dof_sec_t) ||
+        header->dofh_secoff % _Alignof(dof_sec_t) || header->dofh_secoff > size ||
+        size - header->dofh_secoff < sizeof(dof_sec_t))
+        return -1;
+    const dof_sec_t *section = (void *)((char *)dof + header->dofh_secoff);
+    if (section->dofs_type != DOF_SECT_OPTDESC || !(section->dofs_flags & DOF_SECF_LOAD) ||
+        section->dofs_entsize != sizeof(dof_optdesc_t) || section->dofs_size % sizeof(dof_optdesc_t) ||
+        section->dofs_offset % _Alignof(dof_optdesc_t) || section->dofs_offset > size ||
+        section->dofs_size > size - section->dofs_offset)
+        return -1;
+    dof_optdesc_t *options = (void *)((char *)dof + section->dofs_offset);
+    size_t count = section->dofs_size / sizeof(*options);
+    for (size_t i = 0; i < count; ++i) {
+        dof_optdesc_t *option = &options[i];
+        if (option->dofo_option != DTRACEOPT_BUFPOLICY)
+            continue;
+        if (option->dofo_strtab != DOF_SECIDX_NONE || option->dofo_value != DTRACEOPT_BUFPOLICY_FILL)
+            return -1;
+        option->dofo_value = VITA_BUFPOLICY_FILL_HW;
+        return 0;
+    }
+    return -1;
+}
+#endif
+
+static void *compiler_options_dof(dtrace_hdl_t *dt, int model)
+{
+    void *dof = dtrace_getopt_dof(dt);
+#ifdef __linux__
+    if (dof && emulate_fill_hw) {
+        unsigned size = dof_load_size(dof, 1, model);
+        if (!size || restore_fill_hw(dof, size)) {
+            fputs("Unexpected native DOF option slot for bufpolicy=fill_hw\n", stderr);
+            dtrace_dof_destroy(dt, dof);
+            return NULL;
+        }
+    }
+#else
+    (void)model;
+#endif
+    return dof;
 }
 
 static int ignore_trace_error(const dtrace_errdata_t *error, void *arg)
@@ -290,7 +362,6 @@ static int ignore_trace_error(const dtrace_errdata_t *error, void *arg)
     return DTRACE_HANDLE_OK;
 }
 
-#ifndef _WIN32
 static int vita_error_types(void *dof, unsigned size)
 {
     /* Sony's ERROR enabling records arg1 through arg5 as 32-bit integers.
@@ -330,17 +401,14 @@ static int vita_error_types(void *dof, unsigned size)
     }
     return args != 0x1f || results != 5;
 }
-#endif
 
 static unsigned error_dof_load_size(void *dof)
 {
     unsigned size = dof_load_size(dof, 0, VITA_MODEL);
-#ifndef _WIN32
     if (size && vita_error_types(dof, size)) {
         fputs("Unexpected native ERROR DOF layout\n", stderr);
         return 0;
     }
-#endif
     return size;
 }
 
@@ -358,15 +426,15 @@ static int write_error_dof(dtrace_hdl_t *dt, const char *path)
 
 static int write_directives(const char *path, void *const dofs[3], const unsigned sizes[3])
 {
-    int fd = OPEN_OUTPUT(path);
+    int fd = open_output(path);
     if (fd < 0) {
         perror(path);
         return 1;
     }
-    FILE *file = FDOPEN_OUTPUT(fd, "wb");
+    FILE *file = fdopen(fd, "wb");
     if (!file) {
         perror(path);
-        CLOSE_OUTPUT(fd);
+        close(fd);
         remove(path);
         return 1;
     }
@@ -400,7 +468,7 @@ static int write_anonymous(dtrace_hdl_t *dt, dtrace_prog_t *program, const char 
     if (dofs[0])
         dofs[1] = dtrace_geterr_dof(dt);
     if (dofs[1])
-        dofs[2] = dtrace_getopt_dof(dt);
+        dofs[2] = compiler_options_dof(dt, VITA_MODEL);
     if (!dofs[2]) {
         fprintf(stderr, "libdtrace: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
     } else {
@@ -436,35 +504,13 @@ static int anonymous_defaults(dtrace_hdl_t *dt, const struct compile_settings *s
 
 static dtrace_prog_t *compile_file(dtrace_hdl_t *dt, unsigned flags, int argc, char **argv)
 {
-#ifdef _WIN32
-    /* A FILE belongs to its CRT. The SDK reads streams through MSVCR100. */
-    typedef FILE *(__cdecl *file_open)(const char *, const char *);
-    typedef int (__cdecl *file_close)(FILE *);
-    file_open open_source = (file_open)(void (*)(void))sdk_stdio("fopen");
-    file_close close_source = (file_close)(void (*)(void))sdk_stdio("fclose");
-    if (!open_source || !close_source) {
-        fputs("Could not locate the SDK compiler's MSVCR100 stream functions\n", stderr);
-        return NULL;
-    }
-    /* The stock preprocessor launcher uses this pathname as a format string. */
-    if (strchr(argv[0], '%')) {
-        fputs("The SDK preprocessor cannot use a source path containing '%'\n", stderr);
-        return NULL;
-    }
-    FILE *source = open_source(argv[0], "r");
-#else
     FILE *source = fopen(argv[0], "r");
-#endif
     if (!source) {
         fprintf(stderr, "Could not open D source at %s\n", argv[0]);
         return NULL;
     }
     dtrace_prog_t *program = dtrace_program_fcompile(dt, source, flags, argc, argv);
-#ifdef _WIN32
-    close_source(source);
-#else
     fclose(source);
-#endif
     return program;
 }
 
@@ -478,147 +524,104 @@ static const char *path_name(const char *path)
     return name;
 }
 
-static int write_probe_header(dtrace_hdl_t *dt, const char *path, int banner)
+static int vita_probe_header(dtrace_hdl_t *dt, FILE *output, const char *name)
 {
-    int fd = OPEN_OUTPUT(path);
+    FILE *native = tmpfile();
+    if (!native)
+        return -1;
+
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    int skip_gap = 0, provider = 0, skip_enabled = 0;
+    int failed = dtrace_program_header(dt, native, name) || fseek(native, 0, SEEK_SET);
+    while (!failed && (length = getline(&line, &capacity, native)) >= 0) {
+        if (memchr(line, '\0', (size_t)length) != NULL) {
+            failed = 1;
+            break;
+        }
+        if (skip_enabled) {
+            if (strcmp(line, "#endif\n") == 0)
+                skip_enabled = 0;
+            else if (strncmp(line, "#if", 3) == 0 || strstr(line, "__dtrace_") != NULL)
+                failed = 1;
+            continue;
+        }
+        if (skip_gap && strcmp(line, "\n") == 0) {
+            skip_gap = 0;
+            continue;
+        }
+        skip_gap = 0;
+        if (strcmp(line, "#include <unistd.h>\n") == 0 ||
+            strcmp(line, "#include <inttypes.h>\n") == 0 ||
+            strcmp(line, "#define _DTRACE_VERSION 1\n") == 0) {
+            skip_gap = 1;
+            continue;
+        }
+        if (!provider && strcmp(line, "#if _DTRACE_VERSION\n") == 0) {
+            provider = 1;
+            failed = fputs("#ifndef NDTRACE\n", output) == EOF;
+            continue;
+        }
+        if (provider && strcmp(line, "#if !defined(__aarch64__) && !defined(__sparc)\n") == 0) {
+            skip_enabled = 1;
+            continue;
+        }
+        if (provider && strncmp(line, "#define\t", 8) == 0 && strstr(line, "_ENABLED() (0)\n"))
+            continue;
+        if (provider && strcmp(line, "#endif\n") == 0)
+            provider = 0;
+        /* Reject an unrecognized backend variant before emitting a mixed
+           header. Actual probe names ending in _ENABLED are kept. */
+        if ((provider && strncmp(line, "#if", 3) == 0) ||
+            strncmp(line, "#if _DTRACE_VERSION", 19) == 0 ||
+            strncmp(line, "#define _DTRACE_VERSION", 23) == 0 ||
+            strncmp(line, "\t__dtraceenabled_", 17) == 0 ||
+            strncmp(line, "extern int __dtraceenabled_", 27) == 0) {
+            failed = 1;
+            break;
+        }
+        failed = fputs(line, output) == EOF;
+    }
+    failed = failed || provider || skip_enabled || !feof(native) || ferror(native);
+    free(line);
+    if (fclose(native) != 0)
+        failed = 1;
+    return failed ? -1 : 0;
+}
+
+static int write_probe_header(dtrace_hdl_t *dt, const char *path, int banner, int vita_header)
+{
+    int fd = open_output(path);
     if (fd < 0) {
         perror(path);
         return 1;
     }
     static const char prologue[] =
-#ifdef _WIN32
-        "/*\r\n * Generated by dtrace(1M).\r\n */\r\n\r\n";
-#else
         "/*\n * Generated by dtrace(1M).\n */\n\n";
-#endif
-    if (banner && WRITE_OUTPUT(fd, prologue, sizeof(prologue) - 1) != sizeof(prologue) - 1) {
+    if (banner && write(fd, prologue, sizeof(prologue) - 1) != sizeof(prologue) - 1) {
         perror(path);
-        CLOSE_OUTPUT(fd);
+        close(fd);
         remove(path);
         return 1;
     }
-#ifdef _WIN32
-    typedef int (__cdecl *open_handle)(intptr_t, int);
-    typedef FILE *(__cdecl *fd_open)(int, const char *);
-    typedef int (__cdecl *fd_close)(int);
-    typedef int (__cdecl *file_close)(FILE *);
-    open_handle wrap = (open_handle)(void (*)(void))sdk_stdio("_open_osfhandle");
-    fd_open open_stream = (fd_open)(void (*)(void))sdk_stdio("_fdopen");
-    fd_close close_fd = (fd_close)(void (*)(void))sdk_stdio("_close");
-    file_close close_stream = (file_close)(void (*)(void))sdk_stdio("fclose");
-    FILE *stream = NULL;
-    HANDLE copy;
-    HANDLE process = GetCurrentProcess();
-    if (wrap && open_stream && close_fd && close_stream &&
-        DuplicateHandle(process, (HANDLE)_get_osfhandle(fd), process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        int sdk_fd = wrap((intptr_t)copy, (banner ? _O_TEXT : _O_BINARY) | _O_WRONLY);
-        if (sdk_fd < 0)
-            CloseHandle(copy);
-        else if (!(stream = open_stream(sdk_fd, banner ? "w" : "wb")))
-            close_fd(sdk_fd);
-    }
-    CLOSE_OUTPUT(fd);
-#else
     FILE *stream = fdopen(fd, "w");
-    int (*close_stream)(FILE *) = fclose;
     if (!stream)
-        CLOSE_OUTPUT(fd);
-#endif
+        close(fd);
     if (!stream) {
         fprintf(stderr, "Could not open a libdtrace output stream for %s\n", path);
         remove(path);
         return 1;
     }
-    int generated = dtrace_program_header(dt, stream, path_name(path));
-    int closed = close_stream(stream);
+    int generated = vita_header ? vita_probe_header(dt, stream, path_name(path)) :
+                                  dtrace_program_header(dt, stream, path_name(path));
+    int closed = fclose(stream);
     if (!generated && !closed)
         return 0;
     fprintf(stderr, "Could not write the probe header to %s\n", path);
     remove(path);
     return 1;
 }
-
-#ifdef _WIN32
-static int check_sdk_environment(dtrace_hdl_t *dt)
-{
-    if (dtrace_check_environment(dt) == 0)
-        return 0;
-    fputs("The SDK compiler or linker environment is unavailable\n", stderr);
-    return 1;
-}
-
-static int link_probe_objects(dtrace_hdl_t *dt, dtrace_prog_t *program, const char *destination,
-                              int count, char *const inputs[])
-{
-    char work[MAX_PATH], parent[MAX_PATH], target[MAX_PATH], dof[MAX_PATH];
-    char *basename;
-    DWORD length = GetFullPathNameA(destination, sizeof target, target, &basename);
-    if (!length || length >= sizeof target || !basename || !*basename) {
-        fprintf(stderr, "Invalid USDT output directory %s\n", destination);
-        return 1;
-    }
-    size_t prefix = (size_t)(basename - target);
-    memcpy(parent, target, prefix);
-    parent[prefix] = 0;
-    if (GetFileAttributesA(target) != INVALID_FILE_ATTRIBUTES) {
-        fprintf(stderr, "USDT output directory already exists at %s\n", destination);
-        return 1;
-    }
-    if (check_sdk_environment(dt))
-        return 1;
-    if (!GetTempFileNameA(parent, "dtr", 0, work) || !DeleteFileA(work) || !CreateDirectoryA(work, NULL)) {
-        fprintf(stderr, "Could not stage USDT output in %s (Windows error %lu)\n", parent, GetLastError());
-        return 1;
-    }
-    int result = 1, copied = 0;
-    char **objects = calloc(count, sizeof *objects);
-    if (!objects) {
-        fputs("Could not allocate USDT object paths\n", stderr);
-        RemoveDirectoryA(work);
-        return 1;
-    }
-    for (; copied < count; ++copied) {
-        const char *name = path_name(inputs[copied]);
-        char path[MAX_PATH];
-        int size = snprintf(path, sizeof path, "%s\\%s", work, name);
-        if (size < 0 || size >= (int)sizeof path || !*name || _stricmp(name, "probes.o") == 0) {
-            fprintf(stderr, "Invalid USDT input object name %s\n", inputs[copied]);
-            break;
-        }
-        objects[copied] = _strdup(path);
-        if (!objects[copied] || !CopyFileA(inputs[copied], path, TRUE)) {
-            fprintf(stderr, "Could not stage USDT input %s\n", inputs[copied]);
-            free(objects[copied]);
-            break;
-        }
-        SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
-    }
-    int size = snprintf(dof, sizeof dof, "%s\\probes.o", work);
-    if (copied == count && size > 0 && size < (int)sizeof dof) {
-        if (dtrace_program_link(dt, program, DTRACE_D_PROBES, dof, count, objects) != 0) {
-            fprintf(stderr, "SDK probe link: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
-        } else if (GetFileAttributesA(dof) == INVALID_FILE_ATTRIBUTES) {
-            fputs("The SDK linker did not produce the registration object\n", stderr);
-        } else if (!MoveFileA(work, target)) {
-            fprintf(stderr, "Could not publish USDT objects at %s (Windows error %lu)\n",
-                    target, GetLastError());
-        } else {
-            result = 0;
-        }
-        if (result)
-            DeleteFileA(dof);
-    }
-    for (int i = 0; i < copied; ++i) {
-        if (result)
-            DeleteFileA(objects[i]);
-        free(objects[i]);
-    }
-    free(objects);
-    if (result)
-        RemoveDirectoryA(work);
-    return result;
-}
-#endif
 
 static void print_attributes(FILE *stream, const char *title, const dtrace_attribute_t *attributes)
 {
@@ -715,12 +718,10 @@ static int print_statement(dtrace_hdl_t *dt, dtrace_prog_t *program, dtrace_stmt
         for (int i = 0; i < info.dtp_argc; ++i) {
             const dtrace_typeinfo_t *type = &info.dtp_argv[i];
             char name[BUFSIZ];
-#ifndef _WIN32
             if (!ctf_type_name) {
                 fprintf(stream, "\t\targs[%d]: (unknown)\n", i);
                 continue;
             }
-#endif
             const char *description = ctf_type_name(type->dtt_ctfp, type->dtt_type, name, sizeof(name));
             fprintf(stream, "\t\targs[%d]: %s\n", i, description ? description : "(unknown)");
         }
@@ -740,6 +741,10 @@ static int report_options(dtrace_hdl_t *dt, FILE *stream, const struct compile_s
             fprintf(stderr, "%s: %s\n", name, dtrace_errmsg(dt, dtrace_errno(dt)));
             return 1;
         }
+#ifdef __linux__
+        if (emulate_fill_hw && value == DTRACEOPT_BUFPOLICY_FILL && strcmp(name, "bufpolicy") == 0)
+            value = VITA_BUFPOLICY_FILL_HW;
+#endif
         fputs("{\"name\":", stream);
         json_string(stream, name, strlen(name));
         fprintf(stream, ",\"value\":%" PRId64 ",\"set\":%s}\n",
@@ -775,23 +780,15 @@ static int report_programs(dtrace_hdl_t *dt, dtrace_prog_t *const *programs,
     const char *path = settings->named_output;
     FILE *stream = stdout;
     if (path) {
-        int fd = OPEN_OUTPUT(path);
+        int fd = open_output(path);
         if (fd < 0) {
             perror(path);
             return 1;
         }
-#ifdef _WIN32
-        if (_setmode(fd, _O_TEXT) < 0) {
-            perror(path);
-            CLOSE_OUTPUT(fd);
-            remove(path);
-            return 1;
-        }
-#endif
-        stream = FDOPEN_OUTPUT(fd, "w");
+        stream = fdopen(fd, "w");
         if (!stream) {
             perror(path);
-            CLOSE_OUTPUT(fd);
+            close(fd);
             remove(path);
             return 1;
         }
@@ -858,7 +855,7 @@ static dtrace_prog_t *compile_program(dtrace_hdl_t *dt, const struct compile_inp
 
 static int compile(dtrace_hdl_t *dt, const struct compile_settings *settings,
                    const struct compile_input *input, int argc, char **argv,
-                   const char *output, const char *options_output, int object_count, char **objects)
+                   const char *output, const char *options_output)
 {
     dtrace_prog_t *program = compile_program(dt, input, settings->flags, argc, argv);
     if (!program)
@@ -869,23 +866,16 @@ static int compile(dtrace_hdl_t *dt, const struct compile_settings *settings,
         return 1;
     }
     if (settings->artifact == PROBE_HEADER)
-        return write_probe_header(dt, output, settings->named_output != NULL);
+        return write_probe_header(dt, output, settings->named_output != NULL, settings->vita_header);
     if (settings->artifact == ANON_DIRECTIVES)
         return write_anonymous(dt, program, output);
-#ifdef _WIN32
-    if (settings->artifact == PROBE_OBJECTS && !settings->link_dof)
-        return link_probe_objects(dt, program, output, object_count, objects);
-#else
-    (void)object_count;
-    (void)objects;
-#endif
     if (!output)
         return 0;
 
     int raw_link = settings->artifact == PROBE_OBJECTS;
     int result = 1;
     void *dof = dtrace_dof_create(dt, program, raw_link ? DTRACE_D_PROBES : DTRACE_D_STRIP);
-    void *options = dof && options_output ? dtrace_getopt_dof(dt) : NULL;
+    void *options = dof && options_output ? compiler_options_dof(dt, settings->model) : NULL;
     if (!dof || (options_output && !options)) {
         fprintf(stderr, "libdtrace: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
     } else if (write_dof(dof, output, !raw_link, settings->model) == 0) {
@@ -901,16 +891,27 @@ static int compile(dtrace_hdl_t *dt, const struct compile_settings *settings,
     return result;
 }
 
-static int write_host_options(const char *path)
+static int write_host_options(const char *path, unsigned options)
 {
-    static const char data[] = "core\n";
-    int fd = OPEN_OUTPUT(path);
+    char data[sizeof("core\ndroptags\naggpercpu\nversion=255.4095.4095\n")] = "";
+    if (options & HOST_CORE)
+        strcat(data, "core\n");
+    if (options & HOST_DROPTAGS)
+        strcat(data, "droptags\n");
+    if (options & HOST_AGGPERCPU)
+        strcat(data, "aggpercpu\n");
+    if (options & HOST_LANGUAGE_VERSION) {
+        size_t prefix = strlen(data);
+        snprintf(data + prefix, sizeof(data) - prefix, "version=%s\n", host_language_version);
+    }
+    size_t size = strlen(data);
+    int fd = open_output(path);
     if (fd < 0) {
         perror(path);
         return 1;
     }
-    int failed = WRITE_OUTPUT(fd, data, sizeof(data) - 1) != sizeof(data) - 1;
-    if (CLOSE_OUTPUT(fd) != 0)
+    int failed = write(fd, data, size) != (ssize_t)size;
+    if (close(fd) != 0)
         failed = 1;
     if (failed) {
         fprintf(stderr, "Could not write DTrace host options at %s\n", path);
@@ -929,7 +930,7 @@ static int write_program_directory(dtrace_hdl_t *dt, dtrace_prog_t *const *progr
         perror("allocate DTrace output path");
         return 1;
     }
-    if (MAKE_OUTPUT_DIRECTORY(directory) != 0) {
+    if (mkdir(directory, 0700) != 0) {
         perror(directory);
         free(path);
         return 1;
@@ -950,7 +951,7 @@ static int write_program_directory(dtrace_hdl_t *dt, dtrace_prog_t *const *progr
         if (failed)
             goto done;
     }
-    void *options = dtrace_getopt_dof(dt);
+    void *options = compiler_options_dof(dt, settings->model);
     if (!options) {
         fprintf(stderr, "libdtrace: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
         goto done;
@@ -958,9 +959,9 @@ static int write_program_directory(dtrace_hdl_t *dt, dtrace_prog_t *const *progr
     strcpy(suffix, "/options.dof");
     result = write_dof(options, path, 1, settings->model);
     dtrace_dof_destroy(dt, options);
-    if (!result && host_core_requested) {
+    if (!result && host_options) {
         strcpy(suffix, "/host-options");
-        result = write_host_options(path);
+        result = write_host_options(path, host_options);
         if (result) {
             strcpy(suffix, "/options.dof");
             remove(path);
@@ -973,7 +974,7 @@ done:
             remove(path);
             --written;
         }
-        REMOVE_OUTPUT_DIRECTORY(directory);
+        rmdir(directory);
     }
     free(path);
     return result;
@@ -1017,14 +1018,12 @@ static void usage(FILE *stream)
           "       dtrace-compile --program-info [FLAGS] -s SCRIPT.d [-o NEW_FILE] [-- MACRO ...]\n"
           "       dtrace-compile --emit-programs NEW_DIR [FLAGS] -s SCRIPT.d [-s SCRIPT.d ...] [-- MACRO ...]\n"
           "       dtrace-compile --getopt NAME ... [FLAGS] [-s SCRIPT.d] [-o NEW_FILE]\n"
-          "       dtrace-compile --check-environment  (Vita SDK-linked adapter)\n"
           "       dtrace-compile --provider-modules   (local compiler modules)\n"
           "       dtrace-compile --error-dof NEW_FILE\n"
           "       dtrace-compile -A [FLAGS] -s SCRIPT.d -o NEW_FILE [-- MACRO ...]\n"
           "       dtrace-compile -h [FLAGS] PROVIDERS.d OUTPUT.h\n"
           "       dtrace-compile -h [FLAGS] -s PROVIDERS.d -o OUTPUT.h\n"
           "       dtrace-compile -G -x linktype=dof [FLAGS] -s SCRIPT.d -o OUTPUT.dof\n"
-          "       dtrace-compile -G [FLAGS] PROVIDERS.d NEW_DIRECTORY OBJECT.o ...  (Vita SDK)\n"
           "  -A                 write anonymous program, ERROR, and option DOF directives locally\n"
           "  -32, -64           select ILP32 (Vita default) or LP64 (offline program compilation)\n"
           "  -C                 preprocess the source using the library's C preprocessor\n"
@@ -1037,10 +1036,15 @@ static void usage(FILE *stream)
           "  -X MODE            set preprocessor conformance mode (a, c, s, or t)\n"
           "  -b SIZE            set bufsize in the companion options DOF\n"
           "  -e                 compile and exit, with optional DOF output\n"
+          "  -F                 set the flowindent option in the options DOF\n"
+          "  -q                 set the quiet option in the options DOF\n"
           "  -o FILE            new output for reports, -h, -A, or -G with raw DOF and no objects\n"
           "  -s SCRIPT          read D source from SCRIPT (repeatable for detached compilation and reports)\n"
           "  -v                 report compiled-program stability and available probe arguments\n"
           "  -w                 set the explicit destructive-action option in the options DOF\n"
+          "  --vita-header      use Vita SDK probe macros and NDTRACE with -h\n"
+          "  -CeFHqSvwZ         group these switches with at most one of -A, -G or -h\n"
+          "                     an operand-taking switch ends the group\n"
           "  --statements       report each compiled statement as a JSON line\n"
           "  --program-info     report native program counts and minimum stability as JSON\n"
           "  --emit-programs    write ordered program DOFs, shared options and any host option to a new directory\n"
@@ -1078,57 +1082,110 @@ static int probe_spec(char flag)
     }
 }
 
+struct option_cursor {
+    int index;
+    char *short_flags;
+};
+
+static int short_option_takes_value(char flag)
+{
+    return flag && flag != 'H' && (compiler_option(flag) || probe_spec(flag) >= 0 || strchr("36xso", flag));
+}
+
+static const char *next_option(int argc, char **argv, struct option_cursor *cursor,
+                               char name[3], char **value)
+{
+    *value = NULL;
+    if (!cursor->short_flags) {
+        if (cursor->index >= argc || argv[cursor->index][0] != '-' || !argv[cursor->index][1])
+            return NULL;
+        char *argument = argv[cursor->index++];
+        /* Long options remain whole arguments. */
+        const char *end = argument + 1 + strspn(argument + 1, "ACeFGHhqSvwZ");
+        if (*end && !short_option_takes_value(*end))
+            return argument;
+        cursor->short_flags = argument + 1;
+    }
+
+    char flag = *cursor->short_flags++;
+    name[1] = flag;
+    if (short_option_takes_value(flag)) {
+        if (*cursor->short_flags)
+            *value = cursor->short_flags;
+        /* Stock getopt consumes "--" as a required setter operand. */
+        else if (cursor->index < argc && (flag == 'x' || compiler_option(flag) ||
+                                         strcmp(argv[cursor->index], "--") != 0))
+            *value = argv[cursor->index++];
+        cursor->short_flags = NULL;
+    } else if (!*cursor->short_flags) {
+        cursor->short_flags = NULL;
+    }
+    return name;
+}
+
+static int option_model(const char *argument, const char *value)
+{
+    /* Stock getopt treats -32 and -64 as short options with exact operands. */
+    if (strcmp(argument, "-3") == 0)
+        return value && strcmp(value, "2") == 0 ? VITA_MODEL : -1;
+    if (strcmp(argument, "-6") == 0)
+        return value && strcmp(value, "4") == 0 ? OFFLINE_LP64_MODEL : -1;
+    return 0;
+}
+
 static int model_from_args(int argc, char **argv)
 {
     /* libdtrace selects its data model at open, before the options are applied. */
     int model = VITA_MODEL;
-    for (int i = 1; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (arg[0] != '-' || !arg[1] || strcmp(arg, "--") == 0)
-            break;
-        if (strcmp(arg, "-32") == 0)
-            model = VITA_MODEL;
-        else if (strcmp(arg, "-64") == 0)
-            model = OFFLINE_LP64_MODEL;
+    struct option_cursor cursor = {.index = 1};
+    char short_name[] = "- ", *value;
+    const char *arg;
+    while ((arg = next_option(argc, argv, &cursor, short_name, &value)) && strcmp(arg, "--") != 0) {
+        int selected = option_model(arg, value);
+        if (selected > 0)
+            model = selected;
         else if (strcmp(arg, "--emit-programs") == 0) {
 #ifdef __linux__
-            defer_host_core = 1;
+            export_host_options = 1;
 #endif
-            ++i;
-        } else if (strcmp(arg, "--getopt") == 0 ||
-                 (!arg[2] && arg[1] != 'H' && (compiler_option(arg[1]) ||
-                  probe_spec(arg[1]) >= 0 || strchr("xso", arg[1]))))
-            ++i;
+            if (cursor.index < argc)
+                ++cursor.index;
+        } else if (strcmp(arg, "--getopt") == 0 && cursor.index < argc)
+            ++cursor.index;
     }
     return model;
 }
 
-static int set_option(dtrace_hdl_t *dt, struct compile_settings *settings, const char *name,
+static int set_option(dtrace_hdl_t *dt, struct compile_settings *settings, char flag, const char *name,
                       const char *value)
 {
-    int type_report = strcmp(name, "ctypes") == 0 ? 0 : strcmp(name, "dtypes") == 0 ? 1 : -1;
+    int type_report = type_report_index(name);
+#ifndef __linux__
     if (type_report >= 0 && value && *value) {
         if (settings->type_reports[type_report]) {
             fprintf(stderr, "%s: specify one report file\n", name);
-            return -1;
+            return OPTION_REJECTED;
         }
         /* libdtrace opens and truncates the report itself during compilation. */
-        int fd = OPEN_OUTPUT(value);
+        int fd = open_output(value);
         if (fd < 0) {
             perror(value);
-            return -1;
+            return OPTION_REJECTED;
         }
-        int closed = CLOSE_OUTPUT(fd);
+        int closed = close(fd);
         if (closed) {
             perror(value);
             remove(value);
-            return -1;
+            return OPTION_REJECTED;
         }
         settings->type_reports[type_report] = value;
     }
+#endif
     if (dtrace_setopt(dt, name, value) != 0) {
-        fprintf(stderr, "%s: %s\n", name, dtrace_errmsg(dt, dtrace_errno(dt)));
-        return -1;
+        const char *operand = flag == 'x' ? name : value;
+        fprintf(stderr, "dtrace-compile: failed to set -%c%s%s: %s\n", flag,
+                operand ? " " : "", operand ? operand : "", dtrace_errmsg(dt, dtrace_errno(dt)));
+        return OPTION_REJECTED;
     }
     if (strcmp(name, "libdir") == 0 || strcmp(name, "syslibdir") == 0)
         settings->flags &= ~DTRACE_C_NOLIBS;
@@ -1139,7 +1196,7 @@ static int set_option(dtrace_hdl_t *dt, struct compile_settings *settings, const
     if (strcmp(name, "linkmode") == 0)
         settings->linkmode_set = 1;
     if (strcmp(name, "linktype") == 0)
-        settings->link_dof = CASE_COMPARE(value, "dof") == 0;
+        settings->link_dof = strcasecmp(value, "dof") == 0;
     if (strcmp(name, "unodefs") == 0 || strcmp(name, "udefs") == 0)
         settings->user_definitions_set = 1;
     if (type_report >= 0 || strcmp(name, "tree") == 0 || strcmp(name, "debug") == 0)
@@ -1149,6 +1206,26 @@ static int set_option(dtrace_hdl_t *dt, struct compile_settings *settings, const
 
 static int check_type_reports(const struct compile_settings *settings, int result)
 {
+#ifdef __linux__
+    (void)settings;
+    for (unsigned i = 0; i < sizeof(type_reports) / sizeof(type_reports[0]); ++i) {
+        struct type_report *report = &type_reports[i];
+        if (!report->path)
+            continue;
+        struct stat info;
+        int owns_path = type_report_owns_path(report, &info);
+        if (!owns_path || !info.st_size) {
+            if (owns_path)
+                unlink(report->path);
+            if (!result) {
+                fprintf(stderr, "libdtrace did not write the type report at %s\n", report->path);
+                result = 1;
+            }
+        }
+        close(report->fd);
+        free(report->path);
+    }
+#else
     for (unsigned i = 0; i < sizeof(settings->type_reports) / sizeof(settings->type_reports[0]); ++i) {
         const char *path = settings->type_reports[i];
         struct stat info;
@@ -1160,33 +1237,48 @@ static int check_type_reports(const struct compile_settings *settings, int resul
             }
         }
     }
+#endif
     return result;
 }
 
 static int flags_from_args(dtrace_hdl_t *dt, int argc, char **argv, struct compile_settings *settings)
 {
-    int index = 1;
-    while (index < argc && argv[index][0] == '-' && argv[index][1] != 0) {
-        char *argument = argv[index++];
+    struct option_cursor cursor = {.index = 1};
+    char short_name[] = "- ", *value;
+    const char *argument;
+    while ((argument = next_option(argc, argv, &cursor, short_name, &value))) {
         if (strcmp(argument, "--") == 0)
-            return settings->input_count ? index - 1 : index;
+            return settings->input_count ? cursor.index - 1 : cursor.index;
         char flag = argument[1];
-        if (strcmp(argument, "-32") == 0 || strcmp(argument, "-64") == 0 || strcmp(argument, "-Z") == 0)
+        int selected = option_model(argument, value);
+        if (selected < 0)
+            return -1;
+        if (selected || strcmp(argument, "-Z") == 0)
             continue;
         if (strcmp(argument, "-e") == 0) {
             settings->compile_only = 1;
             continue;
         }
-        if (strcmp(argument, "--emit-programs") == 0) {
-            if (settings->program_directory || index == argc || !argv[index][0] ||
-                strcmp(argv[index], "--") == 0)
-                return -1;
-            settings->program_directory = argv[index++];
+        if (strcmp(argument, "--vita-header") == 0) {
+            settings->vita_header = 1;
             continue;
         }
-        if (strcmp(argument, "-w") == 0) {
-            if (set_option(dt, settings, "destructive", NULL))
+        if (strcmp(argument, "--emit-programs") == 0) {
+            if (settings->program_directory || cursor.index == argc || !argv[cursor.index][0] ||
+                strcmp(argv[cursor.index], "--") == 0)
                 return -1;
+            settings->program_directory = argv[cursor.index++];
+            continue;
+        }
+        if (!argument[2] && (flag == 'F' || flag == 'q' || flag == 'w')) {
+            const char *name = "destructive";
+            if (flag == 'F')
+                name = "flowindent";
+            else if (flag == 'q')
+                name = "quiet";
+            int applied = set_option(dt, settings, flag, name, NULL);
+            if (applied)
+                return applied;
             continue;
         }
         enum report mode = NO_REPORT;
@@ -1197,9 +1289,9 @@ static int flags_from_args(dtrace_hdl_t *dt, int argc, char **argv, struct compi
         else if (strcmp(argument, "--program-info") == 0)
             mode = PROGRAM_INFO;
         else if (strcmp(argument, "--getopt") == 0) {
-            if (index == argc || !argv[index][0] || argv[index][0] == '-')
+            if (cursor.index == argc || !argv[cursor.index][0] || argv[cursor.index][0] == '-')
                 return -1;
-            settings->query_names[settings->query_count++] = argv[index++];
+            settings->query_names[settings->query_count++] = argv[cursor.index++];
             mode = OPTION_REPORT;
         }
         if (mode != NO_REPORT) {
@@ -1224,18 +1316,13 @@ static int flags_from_args(dtrace_hdl_t *dt, int argc, char **argv, struct compi
         }
         const char *option = compiler_option(flag);
         int spec = probe_spec(flag);
-        char *value = NULL;
-        if ((!option && spec < 0 && flag != 'x' && flag != 's' && flag != 'o') ||
-            (flag == 'H' && argument[2]))
+        if (flag != 'H' && !value) {
+            if (!argument[2] && (option || flag == 'x'))
+                fprintf(stderr, "dtrace-compile: option requires an argument -- %c\n", flag);
             return -1;
-        if (flag != 'H') {
-            if (argument[2])
-                value = argument + 2;
-            else if (index < argc && strcmp(argv[index], "--") != 0)
-                value = argv[index++];
-            else
-                return -1;
         }
+        if (argument[2])
+            return -1;
         if (spec >= 0 || flag == 's') {
             settings->inputs[settings->input_count++] =
                 (struct compile_input){.text = value, .probe_spec = spec};
@@ -1247,20 +1334,21 @@ static int flags_from_args(dtrace_hdl_t *dt, int argc, char **argv, struct compi
             settings->named_output = value;
             continue;
         }
+        int applied;
         if (flag == 'x') {
             char *separator = strchr(value, '=');
             if (separator)
                 *separator = 0;
-            int applied = *value ? set_option(dt, settings, value, separator ? separator + 1 : NULL) : -1;
+            applied = set_option(dt, settings, flag, value, separator ? separator + 1 : NULL);
             if (separator)
                 *separator = '=';
-            if (applied)
-                return -1;
-        } else if (set_option(dt, settings, option, value)) {
-            return -1;
+        } else {
+            applied = set_option(dt, settings, flag, option, value);
         }
+        if (applied)
+            return applied;
     }
-    return index;
+    return cursor.index;
 }
 
 int main(int argc, char **argv)
@@ -1270,13 +1358,12 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && (strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "--version") == 0)) {
-        puts(VERSION_STRING);
+        puts(_dtrace_version);
         return 0;
     }
     int error_dof = argc > 1 && strcmp(argv[1], "--error-dof") == 0;
-    int environment_check = argc > 1 && strcmp(argv[1], "--check-environment") == 0;
     int provider_modules = argc > 1 && strcmp(argv[1], "--provider-modules") == 0;
-    if ((error_dof && (argc != 3 || !argv[2][0])) || ((environment_check || provider_modules) && argc != 2)) {
+    if ((error_dof && (argc != 3 || !argv[2][0])) || (provider_modules && argc != 2)) {
         usage(stderr);
         return 2;
     }
@@ -1284,15 +1371,21 @@ int main(int argc, char **argv)
 #ifdef __linux__
     host_output = getenv("PSP2_DTRACE_HOST_OPTIONS_OUT");
     if (host_output && *host_output)
-        defer_host_core = 1;
+        export_host_options = 1;
     else
         host_output = NULL;
 #endif
     int model = error_dof ? VITA_MODEL : model_from_args(argc, argv);
     int model_flag = model == VITA_MODEL ? DTRACE_O_ILP32 : DTRACE_O_LP64;
     int error;
+#ifdef __linux__
+    opening_native_handle = 1;
+#endif
     dtrace_hdl_t *dt = dtrace_open(DTRACE_VERSION,
         DTRACE_O_NODEV | DTRACE_O_NOSYS | model_flag, &error);
+#ifdef __linux__
+    opening_native_handle = 0;
+#endif
     if (!dt) {
         fprintf(stderr, "dtrace_open: %s\n", dtrace_errmsg(NULL, error));
         return 1;
@@ -1307,16 +1400,6 @@ int main(int argc, char **argv)
         dtrace_close(dt);
         return result;
     }
-    if (environment_check) {
-#ifdef _WIN32
-        int result = check_sdk_environment(dt);
-#else
-        fputs("--check-environment requires an adapter linked against the Vita SDK's libdtrace10.dll\n", stderr);
-        int result = 1;
-#endif
-        dtrace_close(dt);
-        return result;
-    }
     struct compile_settings settings = {.flags = DTRACE_C_ZDEFS | DTRACE_C_NOLIBS, .model = model};
     settings.query_names = calloc((size_t)argc, sizeof(*settings.query_names));
     settings.inputs = calloc((size_t)argc, sizeof(*settings.inputs));
@@ -1327,8 +1410,8 @@ int main(int argc, char **argv)
         dtrace_close(dt);
         return 1;
     }
-    int result = 2;
     int start = flags_from_args(dt, argc, argv, &settings);
+    int result = start == OPTION_REJECTED ? 1 : 2;
     if (start >= 0) {
         int end = start;
         while (end < argc && strcmp(argv[end], "--") != 0)
@@ -1341,14 +1424,16 @@ int main(int argc, char **argv)
             input.text = argv[output++];
         char *source = input.probe_spec >= 0 ? argv[0] : input.text;
         int outputs = end - output;
-        int sdk_link = settings.artifact == PROBE_OBJECTS && !settings.link_dof;
+        int object_link = settings.artifact == PROBE_OBJECTS && !settings.link_dof;
         const char *artifact_path = settings.artifact == PROGRAM ? NULL : settings.named_output;
-        if (model == OFFLINE_LP64_MODEL && settings.artifact != PROGRAM) {
+        if (settings.vita_header && settings.artifact != PROBE_HEADER) {
+            fputs("--vita-header requires -h\n", stderr);
+        } else if (model == OFFLINE_LP64_MODEL && settings.artifact != PROGRAM) {
             fputs("-64 is available only for offline D program compilation and reports\n", stderr);
         } else if (settings.report >= STATEMENT_REPORT &&
             (settings.artifact != PROGRAM || settings.flags & DTRACE_C_DIFV)) {
             fputs("A JSON report cannot be combined with DIF listings or artifact modes\n", stderr);
-        } else if (settings.named_output && (sdk_link || (settings.artifact == PROGRAM && !settings.report))) {
+        } else if (settings.named_output && (object_link || (settings.artifact == PROGRAM && !settings.report))) {
             fputs("-o requires a report, -h, -A, or -G with -x linktype=dof\n", stderr);
         } else if (artifact_path && outputs) {
             fputs("Specify one artifact output path\n", stderr);
@@ -1374,23 +1459,10 @@ int main(int argc, char **argv)
             fputs("Preprocessing and USDT generation require a D source file\n", stderr);
         } else if (!source && end == argc && settings.report == OPTION_REPORT) {
             result = report_programs(dt, NULL, NULL, 0, &settings);
-        } else if (sdk_link && source && end == argc && outputs >= 2) {
-#ifdef _WIN32
-            if ((!settings.linkmode_set && dtrace_setopt(dt, "linkmode", "dynamic")) ||
-                (!settings.user_definitions_set && dtrace_setopt(dt, "unodefs", NULL))
-                || dtrace_setopt(dt, "linktype", "elf")) {
-                fprintf(stderr, "SDK probe link: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
-                result = 1;
-            } else {
-                char *macros[] = {source, NULL};
-                result = compile(dt, &settings, &input, 1, macros, argv[output], NULL,
-                                 outputs - 1, argv + output + 1);
-            }
-#else
-            fputs("Use profile/dtrace_link.py -G for native ARM USDT linking of provider-only scripts\n", stderr);
+        } else if (object_link) {
+            fputs("Use profile/dtrace_link.py -G for native ARM USDT linking\n", stderr);
             result = 1;
-#endif
-        } else if (!sdk_link && source) {
+        } else if (source) {
             int report_only = settings.compile_only || (settings.flags & DTRACE_C_DIFV);
             if (artifact_path || outputs == 1 || (settings.artifact == PROGRAM &&
                                  (outputs == 2 || (report_only && outputs == 0)))) {
@@ -1413,7 +1485,7 @@ int main(int argc, char **argv)
                     result = 1;
                 } else {
                     result = compile(dt, &settings, &input, count, macros, path,
-                                     outputs == 2 ? argv[output + 1] : NULL, 0, NULL);
+                                     outputs == 2 ? argv[output + 1] : NULL);
                 }
             }
         }
@@ -1423,7 +1495,8 @@ int main(int argc, char **argv)
     free(settings.query_names);
     free(settings.inputs);
     dtrace_close(dt);
-    if (host_output && host_core_requested && write_host_options(host_output))
-        return 1;
+    unsigned exported = result ? host_options & HOST_CORE : host_options;
+    if (host_output && exported && write_host_options(host_output, exported))
+        result = 1;
     return check_type_reports(&settings, result);
 }

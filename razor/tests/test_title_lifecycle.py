@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,9 +25,11 @@ from deci4p_host import (DBGP_HDR, PROTOCOL_DBGP, PROTOCOL_DCMP, PROTOCOL_LOADP,
                          packet_event, pdump_arguments, serve_link)
 from deci4p_wire import encode_packet, encode_string
 from devkit_console import NODE_CP
-from pfs_mount import BOOT_SETTLE_SECONDS, Filesystem, PowerOnAccess
+from pfs_map import map_pfs, unmap_pfs
+from pfs_mount import BOOT_SETTLE_SECONDS, Filesystem, PowerOnAccess, start_mount
 from title_lifecycle import (COMMAND_INTERRUPTED, TitleOperations, command as control_command,
-                             main as lifecycle_main, module_load_info, process_load_info, request_payload)
+                             main as lifecycle_main, module_load_info, process_load_info, request_payload,
+                             run_operation)
 
 
 def report(opcode, status, result, message=b''):
@@ -104,7 +107,7 @@ class TitleLifecycleTests(unittest.TestCase):
         events = []
         self.tools.emit = events.append
         host = SimpleNamespace(title_operations=self.tools, servers={PROTOCOL_LOADP: self.loadp},
-                               observe_console_processes=Mock())
+                               observe_console_processes=Mock(), custom_protocols=set())
         target = 'host0:/fixture.self'
         token = self.tools.submit(loadp_command('launch', [target]), 'launch', target)
         for opcode, path, percent in ((0x83, 'host0:unrelated.self', 100), (0x92, 'host0:fixture.self', 100),
@@ -207,6 +210,75 @@ class TitleLifecycleTests(unittest.TestCase):
                           ('target_operation_progress', remove, 100), ('target_operation_complete', remove, 100)])
         self.assertFalse(operations[0]['done'])
         self.assertTrue(operations[-1]['done'])
+
+    def test_pairing_retains_native_progress_and_uses_the_first_completion_word(self):
+        events = []
+        self.tools.emit = events.append
+        pair = self.tools.start('pair', None)
+        self.assertEqual(self.sent[-1], struct.pack('<BBH', 0, 0x34, 0))
+        self.assertIsNone(self.tools.receive_dcmp(report(0x10, 0, 0)))
+        self.assertTrue(self.tools.receive_dcmp(report(0x0e, 0x012501, 40, b'Controller search')))
+        self.assertTrue(self.tools.receive_dcmp(report(0x0f, 0, 9, b'Pairing complete')))
+        self.assertFalse(self.tools.status(pair)['done'])
+        self.loadp.receive(struct.pack('<BBHII', 0x34, 0x35, 0, 0, 734))
+        self.assertTrue(self.tools.status(pair)['success'])
+        self.assertEqual(self.tools.status(pair)['tool_result'], 9)
+        progress = [row for row in events if row['kind'] == 'target_operation_progress']
+        self.assertEqual([row['id'] for row in progress], [pair])
+        self.assertEqual(progress[0]['progress'],
+                         dict(kind=1, percent=37, flags=1, value=40, message='Controller search'))
+
+    def test_native_tool_success_preserves_a_nonzero_raw_completion_word(self):
+        cases = (('install', 'host0:/test.pkg', 0x30, 0x0b),
+                 ('uninstall', 'VSDK00007', 0x32, 0x0d),
+                 ('sd-install', 'host0:/save', 0x36, 0x11),
+                 ('sd-format', 'VSDK00007', 0x38, 0x13))
+        for tool, target, loadp, dcmp in cases:
+            with self.subTest(tool=tool):
+                token = self.tools.start(tool, target)
+                self.loadp.receive(struct.pack('<BBHII', loadp, loadp + 1, 0, 0, 123))
+                self.assertTrue(self.tools.receive_dcmp(report(dcmp, 0, 0x80106b22)))
+                result = self.tools.status(token)
+                self.assertTrue(result['success'])
+                self.assertEqual((result['dcmp_status'], result['tool_result']), (0, 0x80106b22))
+
+    def test_operation_progress_subscribes_before_submit_and_filters_other_tokens(self):
+        reader, writer = socket.socketpair()
+        control = Path('/tmp/fixture-control.sock')
+        phase = dict(kind=1, percent=17, flags=0, value=45, message='Copying package')
+        result = dict(id='owned', done=True, success=True, dcmp_status=0, tool_result=9)
+        progress = []
+
+        def send(kind, **payload):
+            event = dict(kind=kind, queue='title', **payload)
+            writer.sendall(json.dumps(event).encode('utf-8') + b'\n')
+
+        def submit(path, request):
+            opened.assert_called_once_with(control, 'operations', 5)
+            self.assertEqual((path, request), (control, 'title-operation ["install", "host0:/test.pkg"]'))
+            send('target_operation_progress', id='other', progress={'percent': 100})
+            send('target_operation_progress', id='owned', progress=phase)
+            return 'owned'
+
+        def observe(row):
+            progress.append(row)
+            send('target_operation_complete', **result)
+
+        with (reader, writer, patch('title_lifecycle.subscribe', return_value=reader) as opened,
+              patch('title_lifecycle.command', side_effect=submit)):
+            self.assertEqual(run_operation(control, 'title-operation ["install", "host0:/test.pkg"]',
+                                           None, 1, False, announce=False, on_progress=observe), result)
+        self.assertEqual(progress, [phase])
+
+    def test_operation_progress_timeout_leaves_one_pending_native_request(self):
+        reader, writer = socket.socketpair()
+        control = Path('/tmp/fixture-control.sock')
+        request = 'title-operation ["install", "host0:/test.pkg"]'
+        with (reader, writer, patch('title_lifecycle.subscribe', return_value=reader),
+              patch('title_lifecycle.command', return_value='waiting') as submit):
+            with self.assertRaisesRegex(TimeoutError, 'Target operation waiting is still pending'):
+                run_operation(control, request, None, .01, False, announce=False, on_progress=Mock())
+        submit.assert_called_once_with(control, request)
 
     def test_package_cli_waits_on_each_selected_socket(self):
         primary = Path('/tmp/package-primary.sock').resolve()
@@ -555,6 +627,50 @@ class TitleLifecycleTests(unittest.TestCase):
                     server.join(timeout=2)
                     self.assertFalse(server.is_alive())
 
+    def test_pfs_background_mount_waits_for_local_mount_confirmation(self):
+        path = Path('/tmp/pfs-target')
+        child = Mock()
+        child.poll.return_value = None
+        with (patch('pfs_mount.subprocess.Popen', return_value=child) as launch,
+              patch('pfs_mount.os.path.ismount', side_effect=[False, True]) as mounted,
+              patch('pfs_mount.time.sleep') as pause):
+            self.assertIs(start_mount([str(path), '--target=', '--power-on'], path), child)
+        self.assertEqual(launch.call_args.args[0][-3:], [str(path), '--target=', '--power-on'])
+        self.assertTrue(launch.call_args.kwargs['start_new_session'])
+        self.assertEqual(mounted.call_count, 2)
+        pause.assert_called_once_with(.05)
+        child.terminate.assert_not_called()
+
+    def test_pfs_map_lease_and_mount_identity_survive_the_starting_command(self):
+        def start(_arguments, _mountpoint, *, pass_fds):
+            return subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.buffer.read()'],
+                                    stdin=subprocess.PIPE, pass_fds=pass_fds)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_RUNTIME_DIR': folder}):
+            mountpoint = Path(folder, 'mount')
+            mountpoint.mkdir()
+            with patch('pfs_map.start_mount', side_effect=start) as launch:
+                child = map_pfs([], mountpoint)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'already active'):
+                        map_pfs([], mountpoint)
+                    launch.assert_called_once()
+                    with (patch('pfs_map.os.path.ismount', return_value=True),
+                          patch('pfs_map.unmount') as release):
+                        self.assertIsNone(unmap_pfs(expected=Path(folder, 'elsewhere')))
+                        with patch('pfs_map.mount_identity', return_value=[-1, -1]):
+                            with self.assertRaisesRegex(ValueError, 'no longer belongs to PFS'):
+                                unmap_pfs()
+                        release.assert_not_called()
+                        release.side_effect = [OSError('mount busy'), None]
+                        with self.assertRaisesRegex(OSError, 'mount busy'):
+                            unmap_pfs()
+                        self.assertEqual(unmap_pfs(), mountpoint)
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=5)
+            self.assertIsNone(unmap_pfs())
+
     def test_pfs_keeps_completed_bytes_when_a_later_packet_hits_enospc(self):
         target = Mock()
         target.write.side_effect = (READ_LIMIT, RdrfpError(0x0a, 0x1201c))
@@ -899,6 +1015,8 @@ class TitleLifecycleTests(unittest.TestCase):
                 ('launch', 'host0', ['/title.self', 'one'], ['host0:/title.self', 'one']),
                 ('launch', 'sd0', ['/title.self'], ['sd0:/title.self']),
                 ('launch', 'raw', ['host0:/title.self'], ['host0:/title.self']),
+                ('launch', 'raw', ['VSDK00007'], ['VSDK00007', {'raw_path': True}]),
+                ('spawn', 'raw', ['VSDK00007'], ['VSDK00007', {'raw_path': True}]),
                 ('moduleload', 'sd0', ['0x40009', '/sample.suprx'], ['0x40009', 'sd0:/sample.suprx'])):
             argv = ['title_lifecycle', '/tmp/unit.sock', '--submit-only', action, '--device', selected, *args]
             with (self.subTest(device=selected, action=action), patch.object(sys, 'argv', argv),
@@ -907,6 +1025,26 @@ class TitleLifecycleTests(unittest.TestCase):
                 self.assertEqual(lifecycle_main(), 0)
                 _, request = send.call_args.args
                 self.assertEqual(json.loads(request.split(' ', 1)[1]), [None, action, *native])
+
+    def test_raw_self_selects_loadp_zero_even_when_its_basename_matches_a_title(self):
+        target = 'VSDK00007'
+        self.assertEqual(loadp_command('launch', [target])[:4], bytes([0, 6, 0, 0]))
+        for operation, flags in (('launch', 2), ('launch-suspended', 3), ('spawn', 0), ('spawn-suspended', 3)):
+            with self.subTest(operation=operation):
+                packet = loadp_command(operation, [target, '', 'two words'], options={'raw_path': True})
+                self.assertEqual(packet[:4], bytes([flags, 0, 0, 0]))
+                strings = b''.join(encode_string(text) for text in (target, '', 'two words'))
+                self.assertEqual(packet[24:24 + len(strings)], strings)
+                self.assertEqual(len(packet) - 24 - len(strings), 0x814 if operation.startswith('launch') else 0)
+        with self.assertRaisesRegex(ValueError, 'Invalid SELF launch options'):
+            loadp_command('launch', [target], options={'raw_path': 'yes'})
+        with tempfile.TemporaryDirectory() as folder:
+            manager = TargetManager(Deci4pStream(None, None), SimpleNamespace(host0=Path(folder)), 0xa100)
+            with patch.object(manager.loadp, 'send') as send:
+                manager.loadp.opened()
+                result = manager.command('target-submit ' + json.dumps(['fixture', 'launch', target, {'raw_path': True}]))
+                self.assertTrue(result.startswith('ok '), result)
+                send.assert_called_once_with(loadp_command('launch', [target], options={'raw_path': True}))
 
     def test_client_cancel_interrupts_only_its_active_and_queued_waits(self):
         stream = Deci4pStream(None, None)

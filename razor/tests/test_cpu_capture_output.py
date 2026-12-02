@@ -19,7 +19,7 @@ from dtrace_script import (AGG_SNAPSHOT, Aggregations, DTRACEACT_STACK, DTRACEAC
                            verify_program)
 from occam import read_rzr
 from pc_samples import ASYNC, capture_samples, sample_stream
-from pft import ArchivedCalls, Calls, ELF_SYMBOL, image_functions, image_instruction_ranges
+from pft import ArchivedCalls, Calls, ELF_SYMBOL, WaypointCycles, image_functions, image_instruction_ranges
 from rzr import (CPU, CPU_LOADED_MODULE, CPU_MODULES, CPU_MODULE_COUNT, CPU_MODULE_IMAGE, CPU_MODULE_MAPPING,
                  Document, FILETIME_EPOCH, HEADER, PLATFORM)
 from rzr_write import (BLOCK_SIZE, Executable, PftEpoch, PftSlice, archived_segments, chunk, cpu_document,
@@ -255,6 +255,45 @@ class CpuCaptureOutputTests(unittest.TestCase):
                     else:
                         self.assertIsNone(interval)
                         self.assertIsNone(observed['recorded_pa_interval'])
+
+    def test_pc_sample_rzr_preserves_nondefault_periods_from_each_capture_source(self):
+        pid, base = 0x10009, 0x81000000
+        frame = bytearray(16)
+        frame[0] = 3
+        for offset, value in enumerate(ASYNC + struct.pack('<BIB', 8, base | 1, 0x20), 1):
+            frame[offset] = value & 0xfe if offset % 2 == 0 else value
+            if offset % 2 == 0:
+                frame[15] |= (value & 1) << (offset // 2)
+        raw = struct.pack('<8H', 0, 0x1000, *([0] * 6)) + bytes(frame).ljust(112, b'\0')
+        wrapped = struct.pack('<4sII', b'2WAR', len(raw), 0x50002) + raw + struct.pack('<5I', 3, 0, 6, 1200 << 16, pid)
+        code = bytes(16)
+        recorded = dict(etmcr=0, mode=6, timestamp_period=0, counter_period=1200)
+        with TemporaryDirectory() as directory, patch('sys.stdout', new_callable=StringIO):
+            root = Path(directory)
+            elf = root / 'text.bin'
+            elf.write_bytes(code)
+            for source, data in (('explicit', raw), ('manifest', raw), ('2WAR', wrapped)):
+                with self.subTest(source=source):
+                    capture = root / f'{source}.raw'
+                    capture.write_bytes(data)
+                    manifest = dict(pid=pid, executable=[dict(module='app', address=base, bytes=len(code),
+                                                              file=elf.name, sha256=sha256(code).hexdigest())])
+                    if source == 'manifest':
+                        manifest['ptm_config'] = recorded
+                    with capture.open('rb') as stream:
+                        bind_capture(root, manifest, stream)
+                    args = ['--pid', str(pid), '--name', 'app', '--runtime-maps', str(root / 'run.json')]
+                    output = root / f'{source}.rzr'
+                    explicit = ['--arm-config', '0:0:1200'] if source == 'explicit' else []
+                    write_rzr([str(capture), str(output), *args, *explicit])
+                    (config, hits), = Document(output.read_bytes()).pc_samples()
+                    self.assertEqual({key: config[key] for key in recorded}, recorded)
+                    self.assertEqual(hits, {base: 1})
+                    if not explicit:
+                        conflicting = root / 'conflicting.rzr'
+                        with self.assertRaisesRegex(ValueError, 'disagrees with the recorded settings'):
+                            write_rzr([str(capture), str(conflicting), *args, '--arm-config', '0:0:1000'])
+                        self.assertFalse(conflicting.exists())
 
     def test_dtrace_enable_matches_sdk_inline_and_multipart_requests(self):
         dt = Dtracep.__new__(Dtracep)
@@ -937,6 +976,161 @@ class CpuCaptureOutputTests(unittest.TestCase):
         ioctl, sent = client.ioctl_data.call_args.args
         self.assertEqual(ioctl, IOC_AGGDESC)
         self.assertEqual(struct.unpack_from('<I', sent, 20), (4,))
+
+    def test_pft_flanking_exception_recovers_active_clock_and_fragment_rate(self):
+        # 444 MHz: 4 PA ticks per 3 cycles -> 600 cycles = 450 PA ticks.
+        # Put an exception handler BEFORE the clean call [30..40] inside the
+        # [10..60] stamp interval so across_handlers=False rejects it while
+        # across_handlers=True recovers 444 MHz once call_cycle_evidence == cycles.
+        clock = WaypointCycles('binary')
+        # Leading clean 444 MHz flank [0..10] (400 cyc -> 300 PA ticks)
+        clock.feed('cycle', (0, 0, 1, -1))
+        clock.feed('cycle_stamp', (0, 700, 48, 0))
+        clock.feed('cycle', (10, 400, 1, -1))
+        clock.feed('cycle_stamp', (10, 1000, 48, 0))
+        clock.feed('cycle_exception', (15, 100))
+        clock.feed('cycle', (20, 200, 1, -1))
+        clock.feed('cycle', (30, 100, 1, -1))
+        clock.feed('cycle', (40, 120, 1, -1))
+        clock.feed('cycle', (60, 80, 1, -1))
+        clock.feed('cycle_stamp', (60, 1450, 48, 0))
+        # Trailing clean 444 MHz flank [60..90] (400 cyc -> 300 PA ticks)
+        clock.feed('cycle', (90, 400, 1, -1))
+        clock.feed('cycle_stamp', (90, 1750, 48, 0))
+        clock.handlers[15] = 20
+
+        calls = Calls(StringIO(), infer_clock=True)
+        calls.thread = (1, 2)
+        calls.segment = 0
+        calls.cycle_index = clock
+        calls.cycle_scope = lambda a, b, thread: True
+        calls.schedule_bounds = (900, 2000)
+
+        clean_entry = SimpleNamespace(segment=0, trace_offset=30, next_range_offset=30,
+                                      thread=(1, 2), before_interrupt=False, matched_resume_address=None)
+        self.assertIsNone(clock.estimate_clock(30, 40, across_handlers=False))
+        self.assertEqual(calls.estimated_clock(clean_entry, 40, 120, measured=False)[0], 444_000_000)
+        self.assertEqual(calls.fragment_clock_rate(30, 40, (1000, 1450)), 444_000_000)
+
+        # Negative control 1: a call that ITSELF crosses the exception must stay None.
+        crossing_entry = SimpleNamespace(segment=0, trace_offset=10, next_range_offset=10,
+                                         thread=(1, 2), before_interrupt=False, matched_resume_address=None)
+        self.assertIsNone(calls.estimated_clock(crossing_entry, 40, 520, measured=False))
+
+        # Negative control 2: a fragment spanning a rate change or gap must stay None.
+        clock_gap = WaypointCycles('binary')
+        clock_gap.feed('cycle', (10, 0, 1, -1))
+        clock_gap.feed('cycle_stamp', (10, 1000, 48, 0))
+        clock_gap.feed('cycle', (20, 100, 1, -1))
+        clock_gap.feed('cycle_gap', (25,))
+        clock_gap.feed('cycle', (30, 100, 1, -1))
+        clock_gap.feed('cycle_stamp', (30, 1200, 48, 0))
+        calls.cycle_index = clock_gap
+        self.assertIsNone(calls.fragment_clock_rate(10, 30, (1000, 1200)))
+
+    def test_pft_estimate_around_restarts_supports_physical_222_mhz(self):
+        # 222 MHz: 6 quarter PA ticks per cycle -> 200 cycles = 300 PA ticks.
+        def build_clock(*, coherent_right=True, uncounted_gap=False):
+            clock = WaypointCycles('binary')
+            # Two clean 222 MHz intervals before the restart: [10..20] and [20..30]
+            clock.feed('cycle', (10, 0, 1, -1))
+            clock.feed('cycle_stamp', (10, 1000, 48, 0))
+            clock.feed('cycle', (20, 200, 1, -1))
+            clock.feed('cycle_stamp', (20, 1300, 48, 0))
+            clock.feed('cycle', (30, 200, 1, -1))
+            clock.feed('cycle_stamp', (30, 1600, 48, 0))
+            # Restart inside a closed exception handler [35..45]
+            clock.feed('cycle_exception', (35, 40))
+            if uncounted_gap:
+                clock.feed('cycle_gap', (40,))
+            else:
+                clock.feed('cycle_restart', (40, 0x81000000, 20))
+            clock.feed('cycle', (45, 40, 1, -1))
+            clock.feed('cycle', (50, 100, 1, -1))
+            clock.feed('cycle_stamp', (50, 1900, 48, 0))
+            clock.handlers[35] = 45
+            # Two intervals after the restart: [50..60] and [60..70]
+            clock.feed('cycle', (60, 200, 1, -1))
+            clock.feed('cycle_stamp', (60, 2200, 48, 0))
+            clock.feed('cycle', (70, 200, 1, -1))
+            # Break 222 MHz coherence on right if coherent_right=False (use 333 MHz: 200 ticks)
+            clock.feed('cycle_stamp', (70, 2500 if coherent_right else 2400, 48, 0))
+            return clock
+
+        good = build_clock()
+        self.assertEqual(good.estimate_clock(32, 48, across_handlers=True), (222_000_000, (1000, 2500)))
+        self.assertIsNone(build_clock(coherent_right=False).estimate_clock(32, 48, across_handlers=True))
+        self.assertIsNone(build_clock(uncounted_gap=True).estimate_clock(32, 48, across_handlers=True))
+
+    def test_pft_counted_restart_accepts_direct_bl_and_cross_schedule_waypoints(self):
+        # 333 MHz: 1 PA tick per cycle.
+        # Stamp 0 at off=10 (t=900, before owned[0]=1000)
+        # Counted restart at off=20 (restart_cycles=150)
+        # Direct Thumb BL waypoint at off=30 (branch_target is None, +50 cyc -> t=1100)
+        # Stamp 1 at off=40 (+100 cyc -> t=1200, inside owned=[1000, 1600])
+        # Stamp 2 at off=50 (+200 cyc -> t=1400, inside owned=[1000, 1600], proves 333 MHz)
+        def build_clock(*, post_exact=True, with_post_stamp=True, restart_cyc=150):
+            clock = WaypointCycles('binary')
+            clock.feed('cycle', (10, 0, 1, -1))
+            clock.feed('cycle_stamp', (10, 900, 48, 0))
+            clock.feed('cycle_restart', (20, 0x81000000, restart_cyc))
+            clock.feed('cycle', (30, 50, 1, -1))
+            clock.feed('cycle', (40, 100, 1, -1))
+            clock.feed('cycle_stamp', (40, 1200, 48, 0))
+            if with_post_stamp:
+                clock.feed('cycle', (50, 200, 1, -1))
+                clock.feed('cycle_stamp', (50, 1400 if post_exact else 1402, 48, 0))
+            return clock
+
+        clock = build_clock()
+        self.assertIsNone(clock.branch_target(30))
+        self.assertEqual(clock.counted_restart_pa_tick(30, 333_000_000), 1100)
+        self.assertIsNone(clock.counted_restart_pa_tick(30, 333_000_000, require_branch_target=True))
+        self.assertIsNone(clock.counted_restart_pa_tick(25, 333_000_000))
+
+        resolved = clock.cross_schedule_counted_restart_pa(30, (1000, 1600), restart_offset=20)
+        self.assertEqual(resolved, (1100, 333_000_000, (1000, 1200), (1000, 1400), (900, 1400)))
+        # Negative controls: missing owned post-stamp interval, slack != 0, wrong restart offset, or non-zero slack.
+        self.assertIsNone(build_clock(with_post_stamp=False).cross_schedule_counted_restart_pa(30, (1000, 1600)))
+        self.assertIsNone(build_clock(post_exact=False).cross_schedule_counted_restart_pa(30, (1000, 1600)))
+        self.assertIsNone(build_clock(restart_cyc=149).cross_schedule_counted_restart_pa(30, (1000, 1600)))
+        self.assertIsNone(clock.cross_schedule_counted_restart_pa(30, (1000, 1600), restart_offset=21))
+
+    def test_pft_333mhz_quantized_adjacent_bracket_recovers_one_cycle_slip(self):
+        # 333 MHz: stamps at off=10 (t=1000), off=20 (t=1101, +101 ticks for 100 cyc),
+        # waypoint at off=30 (+40 cyc), off=40 (t=1200, +99 ticks for 100 cyc -> 1-cycle slip!),
+        # combined [10..40] has 200 cyc == 200 PA ticks -> exact conservation gives t=1140.
+        clock = WaypointCycles('binary')
+        clock.feed('cycle', (10, 0, 1, -1))
+        clock.feed('cycle_stamp', (10, 1000, 48, 0))
+        clock.feed('cycle', (20, 100, 1, -1))
+        clock.feed('cycle_stamp', (20, 1101, 48, 0))
+        clock.feed('cycle', (30, 40, 1, -1))
+        clock.feed('cycle', (40, 60, 1, -1))
+        clock.feed('cycle_stamp', (40, 1200, 48, 0))
+        clock.feed('cycle', (50, 100, 1, -1))
+        clock.feed('cycle_stamp', (50, 1300, 48, 0))
+
+        self.assertEqual(clock.anchored_pa_limits(30, 333_000_000), (4564, 4564))
+        self.assertEqual(clock.quantized_adjacent_pa_bracket(30, 333_000_000), ((1140, 1140), (1000, 1200)))
+        self.assertEqual(clock.anchored_pa_ticks(30, 333_000_000), (1140, 1140))
+        self.assertIsNone(clock.anchored_pa_ticks(30, 333_000_000, allow_slip=False))
+        # Outside allowed_bounds refuses the left adjacent stamp.
+        self.assertIsNone(clock.quantized_adjacent_pa_bracket(30, 333_000_000, allowed_bounds=(1050, 1300)))
+        # Non-333 MHz refuses slip fallback.
+        self.assertIsNone(clock.quantized_adjacent_pa_bracket(30, 444_000_000))
+        # Ambiguous double slip (both left [10..40] and right [20..50] match exact dt==cyc) must refuse!
+        ambiguous = WaypointCycles('binary')
+        ambiguous.feed('cycle', (10, 0, 1, -1))
+        ambiguous.feed('cycle_stamp', (10, 1000, 48, 0))
+        ambiguous.feed('cycle', (20, 100, 1, -1))
+        ambiguous.feed('cycle_stamp', (20, 1101, 48, 0))
+        ambiguous.feed('cycle', (30, 40, 1, -1))
+        ambiguous.feed('cycle', (40, 60, 1, -1))
+        ambiguous.feed('cycle_stamp', (40, 1200, 48, 0))
+        ambiguous.feed('cycle', (50, 100, 1, -1))
+        ambiguous.feed('cycle_stamp', (50, 1301, 48, 0))
+        self.assertIsNone(ambiguous.quantized_adjacent_pa_bracket(30, 333_000_000))
 
 
 if __name__ == '__main__':

@@ -2,7 +2,7 @@
 from io import BytesIO
 
 
-def snapshot_records(stream, header, profiles):
+def snapshot_records(stream, header, profiles, *, include_records=False):
     from netfleece.netfleece import DNBinary, RecordStream
 
     class SnapshotRecordStream(RecordStream):
@@ -51,8 +51,9 @@ def snapshot_records(stream, header, profiles):
             raise ValueError('Duplicate node in Sulpha snapshot')
         seen.add(node)
         parents.append((node, item['<ChildCount>k__BackingField']))
-        created = item['<Timestamp>k__BackingField'] & mask
-        destroyed = item['<DestructionTime>k__BackingField'] & mask
+        created_data = item['<Timestamp>k__BackingField']
+        destroyed_data = item['<DestructionTime>k__BackingField']
+        created, destroyed = created_data & mask, destroyed_data & mask
         if not created <= stamp <= destroyed:
             continue
         agent_id, event_id = item['<AgentId>k__BackingField'], item['<EventId>k__BackingField']
@@ -67,9 +68,13 @@ def snapshot_records(stream, header, profiles):
             if prop['type'] == 254:
                 value = bytes(value)
             props.append(dict(id=identifier, name=prop['name'], value=value))
-        yield dict(kind='snapshot', agent_id=agent_id, agent=agent['name'], event_id=event_id, event=schema['name'],
+        row = dict(kind='snapshot', agent_id=agent_id, agent=agent['name'], event_id=event_id, event=schema['name'],
                    node_state=0, node=node, parent=parent, timestamp=stamp, dotnet_time=stamp, properties=props,
                    creation_ticks=created, destruction_ticks=destroyed,
                    snapshot_name=item.get('<Name>k__BackingField', schema['name']))
+        if include_records:
+            # NRBF stores CLR dateData (wall ticks and kind), not ToBinary.
+            row.update(creation_date_data=created_data, destruction_date_data=destroyed_data)
+        yield row
     if snapshot.tell() != size:
         raise ValueError('Trailing bytes in Sulpha snapshot')

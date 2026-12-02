@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inspect native rzrA documents and extract GPU, CPU PFT and screenshot payloads.
 
-PSP2Razor.dll 3.60.0.5 routines 10046EF0, 1028A5E0, and 10289FB0 describe
+the reference GPU analyzer 3.60.0.5 routines 10046EF0, 1028A5E0, and 10289FB0 describe
 the file length, indexed chunks and compressed data store respectively.
 """
 import argparse
@@ -612,7 +612,7 @@ class Document:
     def pft(self):
         """Yield (stream metadata, payload reference) from the saved PTM streams.
 
-        PSP2Razor.dll 10225DD0 writes a 28-byte stream descriptor and packs
+        the reference GPU analyzer 10225DD0 writes a 28-byte stream descriptor and packs
         two u64s plus three u32s before each segment in the referenced array.
         Descriptor word 5 is the index of the native PFT data set.
         """
@@ -735,6 +735,13 @@ def extract_screenshots(directory, frames):
             (directory / file).write_bytes(pixels)
         index.append(dict(slot=name, file=file, **image))
     (directory / 'manifest.json').write_text(json.dumps(index, indent=2) + '\n', encoding='utf-8')
+
+
+def cg_association_slot(stage, program, ordinal):
+    program, ordinal = int(program, 0), int(ordinal, 0)
+    if stage not in ('vertex', 'fragment') or not 0 <= program < 1 << 31 or not 0 <= ordinal < 1 << 16:
+        raise ValueError('Cg association needs a stage and native program and association indices')
+    return stage, program, ordinal
 
 
 def extract_cg_sources(directory, associations):

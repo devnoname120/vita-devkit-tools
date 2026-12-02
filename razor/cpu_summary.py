@@ -139,23 +139,48 @@ def thread_selected(thread, pid, tid):
             and (tid is None or thread.get('ThreadId') == tid))
 
 
-def syscall_intervals(tables, threads, window, pid, tid):
+def thread_visibility(include, exclude):
+    """Apply Occam's enabled include list before its per-process exclusions."""
+    included, excluded = defaultdict(set), defaultdict(set)
+    for pairs, index in ((include, included), (exclude, excluded)):
+        for pid, tid in pairs:
+            index[pid].add(tid)
+
+    def visible(thread):
+        pid, tid = thread.get('ProcessId'), thread.get('ThreadId')
+        return tid in included[pid] if pid in included else tid not in excluded.get(pid, ())
+
+    return visible
+
+
+def thread_filter(tid, include_threads, exclude_threads):
+    include, exclude = sorted(set(include_threads)), sorted(set(exclude_threads))
+    if not include and not exclude:
+        return None, None
+    if tid is not None:
+        raise ValueError('Thread visibility filters and --tid focus are separate modes')
+    return dict(include=include, exclude=exclude), thread_visibility(include, exclude)
+
+
+def syscall_intervals(tables, threads, window, pid, tid, *, visible=None):
     start, stop = window if window is not None else (0, (1 << 64) - 1)
     for bar in tables.get('SyscallBar', ()):
         thread = threads.get(bar.get('ProcessThreadId'))
         if thread is None or not thread_selected(thread, pid, tid):
+            continue
+        if visible is not None and not visible(thread):
             continue
         first, last = max(start, bar['Start']), min(stop, bar['Stop'])
         if first < last:
             yield bar, thread, first, last
 
 
-def syscall_summary(tables, window, pid, tid):
+def syscall_summary(tables, window, pid, tid, *, visible=None):
     """Rank intersecting syscall intervals by syscall and physical thread."""
     threads = {row['ProcessThreadId']: row for row in tables.get('Thread', ())}
     names = {row['SyscallId']: row.get('SyscallName') for row in tables.get('Syscall', ())}
     grouped = defaultdict(Counter)
-    for bar, _, first, last in syscall_intervals(tables, threads, window, pid, tid):
+    for bar, _, first, last in syscall_intervals(tables, threads, window, pid, tid, visible=visible):
         row = grouped[bar['ProcessThreadId'], bar['SyscallId']]
         row['duration_ticks'] += last - first
         row['calls'] += 1
@@ -196,7 +221,7 @@ def syscall_object_labels(bar, process, arg_count, objects):
     return labels
 
 
-def syscall_search(tables, query, window, pid, tid):
+def syscall_search(tables, query, window, pid, tid, *, visible=None):
     """Find saved calls by name or schema SyscallId, with verbose labels."""
     threads = {row['ProcessThreadId']: row for row in tables.get('Thread', ())}
     calls = {row['SyscallId']: row for row in tables.get('Syscall', ())}
@@ -207,7 +232,7 @@ def syscall_search(tables, query, window, pid, tid):
     except ValueError:
         identifier = None
     matches = []
-    for bar, thread, first, last in syscall_intervals(tables, threads, window, pid, tid):
+    for bar, thread, first, last in syscall_intervals(tables, threads, window, pid, tid, visible=visible):
         syscall = bar['SyscallId']
         signature = calls.get(syscall, {})
         name = signature.get('SyscallName')
@@ -226,8 +251,10 @@ def syscall_search(tables, query, window, pid, tid):
     return dict(query=query, range=window, pid=pid, tid=tid, matches=matches)
 
 
-def marker_search(tables, query, window, pid, tid, order='time', limit=None):
+def marker_search(tables, query, window, pid, tid, order='time', limit=None, *,
+                  include_threads=(), exclude_threads=()):
     """Find saved marker bars and optionally order them by full span."""
+    filters, visible = thread_filter(tid, include_threads, exclude_threads)
     owners = {(row.get('ObjectTypeId'), row['ObjectId']): dict(row) for row in tables.get('ScheduledObject', ())}
     for kind, table, key, name in (
         (2, 'Process', 'ProcessId', 'ProcessName'),
@@ -251,8 +278,12 @@ def marker_search(tables, query, window, pid, tid, order='time', limit=None):
         # window, then orders the matching bars by their full duration.
         if begin >= stop or end <= start:
             continue
-        owner = owners.get((bar['ScheduledObjectTypeId'], bar['ScheduledObjectId']), {})
+        kind = bar['ScheduledObjectTypeId']
+        owner = owners.get((kind, bar['ScheduledObjectId']), {})
         if not thread_selected(owner, pid, tid):
+            continue
+        # The SDK's filtered marker finder searches physical thread vectors.
+        if visible is not None and (kind != 3 or owner.get('ThreadId') is None or not visible(owner)):
             continue
         matches.append(dict(bar, ObjectName=owner.get('ObjectName'), ProcessId=owner.get('ProcessId'),
                             ThreadId=owner.get('ThreadId'), duration_ticks=end - begin,
@@ -260,7 +291,10 @@ def marker_search(tables, query, window, pid, tid, order='time', limit=None):
     matches.sort(key=lambda row: (row['Start'], row['UserMarkerBarId']))
     if order == 'longest':
         matches.sort(key=lambda row: -row['duration_ticks'])
-    return dict(query=query, range=window, pid=pid, tid=tid, order=order, matches=matches[:limit])
+    result = dict(query=query, range=window, pid=pid, tid=tid, order=order, matches=matches[:limit])
+    if filters:
+        result['thread_filter'] = filters
+    return result
 
 
 def frames_in_range(tables, clock, start, stop, *, whole_capture=False):
@@ -293,7 +327,9 @@ def frames_in_range(tables, clock, start, stop, *, whole_capture=False):
                    mean_fps=clock * len(rows) / duration if clock and duration else None)
 
 
-def summarize(tables, window=None, pid=None, tid=None, *, thread_order='runtime'):
+def summarize(tables, window=None, pid=None, tid=None, *, thread_order='runtime',
+              include_threads=(), exclude_threads=()):
+    filters, visible = thread_filter(tid, include_threads, exclude_threads)
     capture, = tables['CpuCapture']
     threads = {row['ProcessThreadId']: row for row in tables.get('Thread', ())}
     processes = {row['ProcessId']: row for row in tables.get('Process', ())}
@@ -330,7 +366,7 @@ def summarize(tables, window=None, pid=None, tid=None, *, thread_order='runtime'
         if not thread:
             times[core]['unidentified_ticks'] += span
             continue
-        if not thread_selected(thread, pid, tid):
+        if not thread_selected(thread, pid, tid) or (visible is not None and not visible(thread)):
             times[core]['filtered_ticks'] += span
             continue
         times[core][scheduler_kind(thread, kernel)] += span
@@ -402,7 +438,9 @@ def summarize(tables, window=None, pid=None, tid=None, *, thread_order='runtime'
                    processes=process_rows, threads=thread_rows,
                    frames=list(frames_in_range(tables, clock, start, stop, whole_capture=window is None)))
     if tables.get('SyscallBar'):
-        summary['syscalls'] = syscall_summary(tables, window, pid, tid)
+        summary['syscalls'] = syscall_summary(tables, window, pid, tid, visible=visible)
+    if filters:
+        summary['thread_filter'] = filters
     return summary
 
 

@@ -1,11 +1,13 @@
 from io import BytesIO, StringIO
 from contextlib import contextmanager, nullcontext
 from argparse import ArgumentTypeError
+import errno
 from hashlib import sha256
 from itertools import product
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import struct
 import sys
@@ -15,18 +17,25 @@ from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'profile'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dtrace_script import (Formatter, StackSymbols, address_text, bind_user_symbols, capture_source, compiled_string_sizes,
-                           drop_message, elf_search_paths,
+from dtrace_script import (ActiveCompilerVersion, ActiveCtfFiles, AggregationOrder, Aggregations, CaptureOptionUnresolved,
+                           DTRACEACT_SYSTEM, Formatter,
+                           PollSchedule, StackSymbols,
+                           address_text, bind_user_symbols, capture_source,
+                           compiled_aggregation_tokens, compiled_string_sizes, drop_message, elf_search_paths,
                            event_fields, fault_message, find_process_symbols, flow_annotation, interrupt_capture,
-                           list_probes, main, options_dof,
+                           list_probes, main, matches_aggregation_key, options_dof,
                            override_layout_options, pin_probe_ids, probe_display, probe_report,
-                           probe_report_attributes, profile_selectors, saved_option_rows, selector_program,
-                           trace, trace_option, user_symbol_binding, verify_program)
+                           probe_report_attributes, profile_selectors, read_host_options, saved_option_rows, selector_program,
+                           runtime_setting, trace, trace_option, user_symbol_binding, verify_program)
 from dtrace_hw import HardwareCapture, decode_hardware
-from vita_prof import (AGGDESC, BUFDESC, CMD_UPLOAD, DOF_HEADER, DOF_SECTION, Dof, DTRACEOPT_AGGSIZE, DtraceError,
+from vita_prof import (AGGDESC, BUFDESC, CMD_UPLOAD, CTF_K_INTEGER, DIF_OP_RET, DIF_OP_SETX, DIF_TF_BYREF,
+                       DIF_TYPE_CTF, DIF_TYPE_STRING,
+                       DOF_HEADER, DOF_SECTION,
+                       DOF_SECT_ACTDESC, DOF_SECT_ECBDESC, DOF_SECT_PROBEDESC, DOF_SECT_STRTAB, DOF_SECIDX_NONE,
+                       Dof, DTRACEOPT_AGGSIZE, DtraceError,
                        DtraceIoctlError, Dtracep, DtraceStatus, IOC_AGGDESC, IOC_AGGSNAP, IOC_BUFSNAP, IOC_CONF, IOC_ENABLE,
                        IOC_GO, IOC_STATUS, IOC_STOP, RECDESC,
-                       RecordDescriptor, error_dof, ioctl_cmd, profile_dof)
+                       RecordDescriptor, dif, error_dof, ioctl_cmd, profile_dof)
 
 
 def data_reply(command, data, result=0, more=0):
@@ -66,6 +75,82 @@ def symbol_velf():
 
 
 class DtraceRuntimeTests(unittest.TestCase):
+    def test_system_records_are_inert_and_keep_following_trace(self):
+        pattern = b'record metadata: %d %s'
+        formats = {1: b'output %d', 2: pattern, 3: pattern, 4: b'literal label %%'}
+        layout = [
+            RecordDescriptor(3, 4, 4, 4, 1, 0, 81),
+            RecordDescriptor(DTRACEACT_SYSTEM, 4, 8, 4, 2, 0, 82),
+            RecordDescriptor(DTRACEACT_SYSTEM, 16, 12, 4, 3, 0, 82),
+            RecordDescriptor(DTRACEACT_SYSTEM, 8, 32, 8, 4, 0, 83),
+            RecordDescriptor(1, 4, 40, 4, 0, 0, 84),
+        ]
+        payload = [struct.pack('<I', 17), struct.pack('<I', 41), b'data\x00padding\xff'.ljust(16, b'\0'),
+                   bytes(8), struct.pack('<I', 42)]
+        fields = [(desc.action, raw) for desc, raw in zip(layout, payload)]
+
+        mock_formatter = Mock()
+        for formatter in (None, mock_formatter):
+            with self.subTest(formatted=formatter is not None):
+                mock_formatter.render.side_effect = [(1, 'output 17'), (1, '42')]
+                mock_formatter.render_system.side_effect = [
+                    (2, 'record metadata: 41 data'),
+                    (1, 'literal label %'),
+                ]
+                rows = event_fields(9, 44, layout, fields, formats.get, formatter,
+                                    render_trace=formatter is not None)
+                self.assertEqual([row['action'] for row in rows], [desc.action for desc in layout])
+                one = rows[1]
+                self.assertEqual(one['format'], pattern.decode())
+                expected_one = dict(format_hex=pattern.hex(), records=[
+                    dict(value=41, raw_hex=payload[1].hex()),
+                    dict(value=payload[2].hex(), raw_hex=payload[2].hex()),
+                ])
+                expected_two = dict(format_hex=formats[4].hex(),
+                                    records=[dict(value=0, raw_hex=bytes(8).hex())])
+                if formatter is not None:
+                    expected_one['command'] = 'record metadata: 41 data'
+                    expected_two['command'] = 'literal label %'
+                self.assertEqual(one['system'], expected_one)
+                self.assertNotIn('system', rows[2])
+                self.assertEqual(rows[2]['value'], payload[2].hex())
+                self.assertEqual(rows[3]['system'], expected_two)
+                self.assertNotIn('text', one)
+                self.assertNotIn('text', rows[3])
+                self.assertEqual(rows[4]['value'], 42)
+
+        printf, scalar = mock_formatter.render.call_args_list
+        self.assertEqual(printf.args[:2], (formats[1], layout[:1]))
+        self.assertEqual(printf.args[2][8:40], bytes(32))
+        self.assertEqual((scalar.args[1][0].action, scalar.args[2][8:]), (1, payload[-1]))
+        self.assertEqual(rows[-1]['text'], '42')
+        first_sys, second_sys = mock_formatter.render_system.call_args_list
+        self.assertEqual(first_sys.args[:2], (pattern, layout[1:3]))
+        self.assertEqual(first_sys.args[2][4:8], bytes(4))
+        self.assertEqual(first_sys.args[2][8:28], payload[1] + payload[2])
+        self.assertEqual(first_sys.args[2][28:], bytes(16))
+        self.assertEqual(second_sys.args[:2], (formats[4], layout[3:4]))
+        self.assertEqual(second_sys.args[2][4:32], bytes(28))
+
+    def test_system_records_refuse_malformed_formats_and_operands(self):
+        first = RecordDescriptor(DTRACEACT_SYSTEM, 4, 4, 4, 1, 0, 42)
+        second = RecordDescriptor(DTRACEACT_SYSTEM, 4, 8, 4, 2, 0, 42)
+        descriptors = [first, second]
+        field = DTRACEACT_SYSTEM, b'data'
+        cases = (
+            ([first._replace(format_id=0), second], [field, field], {}, 'Invalid DTrace system'),
+            (descriptors, [field, field], {1: b'bad\0format'}, 'Invalid DTrace system'),
+            (descriptors, [field, field], {1: b'one', 2: b'two'}, 'Inconsistent DTrace system'),
+            (descriptors, [field], {1: b'same', 2: b'same'}, 'Truncated DTrace system'),
+            (descriptors, [field, (DTRACEACT_SYSTEM, b'x')], {1: b'same', 2: b'same'}, 'Invalid DTrace system'),
+        )
+        for layout, fields, formats, error in cases:
+            with self.subTest(error=error, formats=formats):
+                formatter = Mock()
+                with self.assertRaisesRegex(DtraceError, error):
+                    event_fields(9, 12, layout, fields, formats.get, formatter)
+                self.assertEqual(formatter.mock_calls, [])
+
     def test_address_actions_use_captured_process_and_symbol_scope(self):
         base = 0x81000250
         symbols = StackSymbols(
@@ -88,6 +173,63 @@ class DtraceRuntimeTests(unittest.TestCase):
                 self.assertEqual(address_text(action, raw, symbols), f'  {expected:<50}')
         with self.assertRaisesRegex(DtraceError, 'address record extent'):
             address_text(0x105, kernel, symbols)
+
+    def test_address_actions_resolve_verified_module_padding_without_borrowing_process_symbols(self):
+        base = 0x81000250
+        gap = base + 0x10
+        symbols = StackSymbols(
+            [(base, base + 8, 'kernel', 'entry')],
+            [(14, base, base + 8, 'first', 'mark')],
+            module_ranges=[(None, base, base + 0x28, 'kernel'),
+                           (14, base, base + 0x28, 'first'), (23, base, base + 0x28, 'second'),
+                           (24, base, base + 0x28, 'unproven'), (24, base, base + 0x20, 'overlap')],
+        )
+        cases = (
+            (0x402, struct.pack('<Q', gap), f'kernel`{gap:#x}'),
+            (0x403, struct.pack('<Q', gap), 'kernel'),
+            (0x103, struct.pack('<QQ', 14, gap), f'first`{gap:#x}'),
+            (0x104, struct.pack('<QQ', 23, gap), 'second'),
+            (0x105, struct.pack('<QQ', 23, gap), f'second`{gap:#x}'),
+        )
+        for action, raw, expected in cases:
+            with self.subTest(action=action):
+                desc = RecordDescriptor(action, len(raw), 8, 8, 0, 0, 0)
+                row, = event_fields(9, 8 + len(raw), [desc], [(action, raw)], None, None, symbols)
+                self.assertEqual(row['text'], f'  {expected:<50}')
+                self.assertEqual(row['address'], gap)
+        for pid in (0, 24, 25):
+            raw = struct.pack('<QQ', pid, gap)
+            self.assertEqual(address_text(0x105, raw, symbols), f'  {gap:#x}'.ljust(52))
+
+    @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
+    def test_linked_address_aggregation_renders_module_only_ranges_with_native_fallback(self):
+        base = 0x81000250
+        gap = base + 0x10
+        payload = bytearray()
+        layouts = {}
+        for identifier, action, key in ((1, 0x402, struct.pack('<Q', gap)),
+                                        (2, 0x403, struct.pack('<Q', gap)),
+                                        (3, 0x105, struct.pack('<QQ', 23, gap))):
+            extent = 24 + len(key)
+            layouts[identifier] = extent, [
+                RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                RecordDescriptor(action, len(key), 16, 8, 0, 0, 0),
+                RecordDescriptor(0x701, 8, 16 + len(key), 8, 0, 0, 0),
+            ]
+            payload.extend(struct.pack('<I4xQ', identifier, identifier) + key + struct.pack('<Q', 1))
+        with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter:
+            formatter.symbols([(base, base + 8, 'kernel', 'entry')],
+                              scoped=[[23, base, base + 8, 'second', 'mark']],
+                              module_ranges=[(None, base, base + 0x28, 'kernel'),
+                                             (23, base, base + 0x28, 'second')])
+            formatter.snapshot(bytes(payload), set(layouts), layouts.__getitem__)
+            for variable, pattern, expected in ((1, None, f'kernel`{gap:#x}'),
+                                                 (2, None, 'kernel'),
+                                                 (3, b'%A %@llu\n', f'second`{gap:#x}')):
+                action = RecordDescriptor(4, 8, 8, 8, variable if pattern else 0, 0, variable)
+                _, rendered = formatter.render(pattern, [action], struct.pack('<I4xQ', 7, variable),
+                                               event=(7, variable))
+                self.assertEqual(rendered.split(), [expected, '1'])
 
     @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
     def test_address_actions_keep_vita_record_metadata_in_buffered_reports(self):
@@ -164,15 +306,20 @@ class DtraceRuntimeTests(unittest.TestCase):
             correct.write_bytes(image)
             roots = elf_search_paths([first], {'SCE_PSP2_DTRACE_SELF_DIR': f'{first};{second}'})
             self.assertEqual(roots, (first, second))
-            rows, provenance = find_process_symbols(dt, [(pid, None), (pid, 'fixture.self')], roots)
+            module_ranges = []
+            rows, provenance = find_process_symbols(dt, [(pid, None), (pid, 'fixture.self')], roots,
+                                                    module_ranges=module_ranges)
             self.assertEqual(len(rows), 2)
             self.assertEqual(provenance, [dict(pid=pid, module_id=module['id'], module=module['name'],
                                                elf=str(correct.resolve()), sha256=digest.hex(),
                                                fingerprint=fingerprint, text_base=0x81041000)])
-            labels = StackSymbols(processes=rows)
+            labels = StackSymbols(processes=rows, module_ranges=module_ranges)
             self.assertEqual(labels.label(pid, 0x81041001), 'fixture.velf`first')
             self.assertEqual(labels.label(pid, 0x81080001), 'fixture.velf`second')
             self.assertIsNone(labels.label(pid + 1, 0x81041001))
+            self.assertIsNone(labels.label(pid, 0x8104103f))
+            self.assertEqual(labels.module(pid, 0x8104103f), 'fixture.velf')
+            self.assertIsNone(labels.module(pid + 1, 0x8104103f))
             dt.module_info.assert_called_once_with(pid)
             dt.process_info.assert_called_once_with(pid)
             with self.assertRaisesRegex(DtraceError, 'No symbol-bearing VitaSDK VELF'):
@@ -205,7 +352,7 @@ class DtraceRuntimeTests(unittest.TestCase):
             dt = target.return_value
             dt.hello.assert_called_once_with()
             dt.sock.close.assert_called_once_with()
-            resolve.assert_called_once_with(dt, [(0x51, 'fixture')], (root,), explicit=[])
+            resolve.assert_called_once_with(dt, [(0x51, 'fixture')], (root,), explicit=[], module_ranges=[])
             self.assertEqual(capture.call_args.kwargs['symbol_modules'], [module])
 
     def test_target_pid_binds_compile_macro_after_native_process_lookup(self):
@@ -367,7 +514,10 @@ class DtraceRuntimeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             source = Path(directory) / 'program.d'
             source.write_text('BEGIN { trace(41); }\n')
-            flags = ['-x', 'libdir=first library', '-x', 'version=1.1', '-x', 'errtags',
+            flags = ['-x', 'cpp', '-x', 'incdir=include directory', '-x', 'define=PHASE=1',
+                     '-x', 'undef=PHASE', '-x', 'define=PHASE=2',
+                     '-x', 'linkmode=dynamic', '-x', 'iregs=8', '-x', 'tregs=8', '-x', 'strip',
+                     '-x', 'libdir=first library', '-x', 'version=1.1', '-x', 'errtags',
                      '-x', 'syslibdir=system library', '-x', 'libdir=second library', '-x', 'version=1.0']
             argv = ['dtrace_script.py', '--socket', '/unused', '--script', str(source),
                     '--compiler', 'dtrace-compile', '--compiler-options', *flags]
@@ -383,6 +533,71 @@ class DtraceRuntimeTests(unittest.TestCase):
                     patch('dtrace_script.trace') as capture:
                 main()
             self.assertEqual(capture.call_args.args[6], {})
+
+    def test_capture_options_obey_stock_value_spellings_and_setup_limits(self):
+        for spec, expected in (
+                ('bufresize=manual', (9, 1)), ('aggsize=010k', (3, 8192)), ('aggsize', (3, 0)),
+                ('cpu= +0x2', (8, 2)), ('nspec', (5, 0)), ('quiet=-0', (12, 1)),
+                ('stackindent= +010', (19, 8))):
+            with self.subTest(spec=spec):
+                self.assertEqual(trace_option(spec), expected)
+        for spec in ('bufresize=MANUAL', 'bufpolicy=FILL', 'bufsize=1_024', 'quiet=0b1',
+                     'stackindent=1_2', 'nspec=8 '):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ArgumentTypeError, 'Invalid value for specified option'):
+                trace_option(spec)
+        with self.assertRaisesRegex(ArgumentTypeError, '512 KiB'):
+            trace_option('bufsize=1m')
+        for spec in ('ldpath=/unused', 'ctypes=unused', 'linktype=elf'):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ArgumentTypeError, 'a detached compiler option'):
+                trace_option(spec)
+
+    def test_host_companion_selects_display_and_per_cpu_before_opening_capture(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'program.d'
+            source.write_text('#pragma D option aggpercpu\n#pragma D option droptags\n'
+                              'BEGIN { @samples = count(); }\n')
+            options = root / 'host-options'
+            program = root / 'program.dof'
+            program.write_bytes(Dof().image())
+            options.write_bytes(b'droptags\naggpercpu\nversion=1.4.1\n')
+            base = ['dtrace_script.py', '--socket', '/unused']
+            script = [*base, '--script', str(source), '--compiler', 'dtrace-compile']
+            precompiled = [*base, '--dof', str(program), '--host-options', str(options)]
+
+            def compile_program(command, *, check, env):
+                self.assertTrue(check)
+                Path(command[-1]).write_bytes(program.read_bytes())
+                Path(env['PSP2_DTRACE_HOST_OPTIONS_OUT']).write_bytes(options.read_bytes())
+
+            for argv in (script, precompiled):
+                with (self.subTest(argv=argv), patch.object(sys, 'argv', [*argv, '--formatter', '/unused/formatter']),
+                      patch('dtrace_script.Dtracep'), patch('dtrace_script.Formatter') as formatter,
+                      patch('dtrace_script.atexit.register') as register,
+                      patch('dtrace_script.subprocess.run', side_effect=compile_program),
+                      patch('dtrace_script.trace') as capture):
+                    main()
+                formatter.assert_called_once_with(Path('/unused/formatter'), aggpercpu=True)
+                register.assert_not_called()
+                self.assertEqual(capture.call_args.args[6], {})
+                self.assertTrue(capture.call_args.kwargs['aggpercpu'])
+                self.assertTrue(capture.call_args.kwargs['drop_tags'])
+                self.assertEqual(capture.call_args.kwargs['initial_language_version'], (1, 4, 1))
+            with (patch.object(sys, 'argv', script), patch.object(sys, 'stderr', StringIO()) as error,
+                  patch('dtrace_script.Dtracep') as target,
+                  patch('dtrace_script.subprocess.run', side_effect=compile_program), self.assertRaises(SystemExit)):
+                main()
+            self.assertIn('Source option aggpercpu requires --formatter', error.getvalue())
+            target.assert_not_called()
+            for invalid in (b'aggpercpu', b'droptags\nextra\n', b'core\ncore\n',
+                            b'version=1.0.0\nversion=1.1.0\n', b'version=1.4\n'):
+                options.write_bytes(invalid)
+                with (self.subTest(invalid=invalid), patch.object(sys, 'argv', precompiled),
+                      patch('dtrace_script.Dtracep') as target, patch('dtrace_script.atexit.register') as register,
+                      self.assertRaisesRegex(ValueError, 'Invalid DTrace host options')):
+                    main()
+                target.assert_not_called()
+                register.assert_not_called()
 
     def test_source_companion_applies_speculation_and_resize_before_source_pragma(self):
         with TemporaryDirectory() as directory:
@@ -786,6 +1001,57 @@ class DtraceRuntimeTests(unittest.TestCase):
         client.close.assert_called_once_with()
         client.sock.close.assert_called_once_with()
 
+    def test_saved_probes_render_stock_tables_without_target_access(self):
+        attributes = dict(name='Private', data='Private', dependency='Unknown')
+        provider = dict(attributes={field: attributes for field in ('provider', 'module', 'function', 'name', 'args')})
+        first = dict(id=40, provider='fixture', module='', function='trace', name='start', provider_info=provider,
+                     arguments=[dict(index=0, mapping=1, native_type='int', translated_type='fixture_t')])
+        second = dict(first, id=41, name='end', arguments=[])
+        missing = dict(id=42, provider='fixture', module='', function='trace', name='missing', provider_info=provider,
+                       arguments_error=0x80010016)
+        rows = [first, second, missing]
+        heading = '%5s %10s %17s %33s %s\n' % ('ID', 'PROVIDER', 'MODULE', 'FUNCTION', 'NAME')
+        row = '%5d %10s %17s %33s %s\n'
+        lines = [row % (probe['id'], 'fixture', '', 'trace', probe['name']) for probe in rows]
+        details = ('\n\tProbe Description Attributes\n'
+                   '\t\tIdentifier Names: Private\n\t\tData Semantics:   Private\n\t\tDependency Class: Unknown\n'
+                   '\n\tArgument Attributes\n'
+                   '\t\tIdentifier Names: Private\n\t\tData Semantics:   Private\n\t\tDependency Class: Unknown\n'
+                   '\n\tArgument Types\n')
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'probes.jsonl'
+            source.write_text(''.join(json.dumps(probe) + '\n' for probe in rows))
+            argv = ['dtrace_script.py', '--read-probes', str(source)]
+            formatter = Mock()
+            formatter.type_name.return_value = 'unsigned long'
+            verbose = heading + lines[0] + details + '\t\targs[0]: unsigned long\n\n' + \
+                lines[1] + details + '\t\tNone\n\n' + lines[2]
+            for flags, expected in (([], heading + ''.join(lines)),
+                                    (['-v'], verbose.replace('unsigned long', 'fixture_t')),
+                                    (['-v', '--formatter', '/unused'], verbose)):
+                with self.subTest(flags=flags), patch.object(sys, 'argv', argv + flags), \
+                        patch.object(sys, 'stdout', StringIO()) as output, \
+                        patch('dtrace_script.Dtracep') as transport, \
+                        patch('dtrace_script.Formatter', return_value=nullcontext(formatter)):
+                    main()
+                    transport.assert_not_called()
+                    self.assertEqual(output.getvalue(), expected)
+            formatter.type_name.assert_called_once_with('fixture_t')
+
+    def test_saved_probe_report_rejects_bad_metadata_before_creating_output(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'probes.jsonl'
+            output = Path(folder) / 'probes.txt'
+            probe = dict(id=40, provider='dtrace', module='', function='', name='BEGIN')
+            malformed = dict(probe, provider_info={}, arguments='not a descriptor array')
+            source.write_text(json.dumps(probe) + '\n\n' + json.dumps(malformed) + '\n')
+            argv = ['dtrace_script.py', '--read-probes', str(source), '-v', '--out', str(output)]
+            with patch.object(sys, 'argv', argv), patch('dtrace_script.Dtracep') as transport:
+                with self.assertRaisesRegex(ValueError, 'line 3.*argument descriptors'):
+                    main()
+                transport.assert_not_called()
+            self.assertFalse(output.exists())
+
     def test_list_preserves_rows_when_native_probe_metadata_is_unavailable(self):
         probes = [dict(id=40, provider='gone', module='', function='', name='old'),
                   dict(id=41, provider='live', module='', function='', name='raced'),
@@ -908,6 +1174,50 @@ class DtraceRuntimeTests(unittest.TestCase):
             trace(dt, program, 1, StringIO())
         self.assertLess(dt.mock_calls.index(call.probes('profile:::profile-2931')),
                         dt.mock_calls.index(call.enable(program)))
+
+    def test_unqualified_and_patterned_timer_names_are_provided_before_enable(self):
+        dof = Dof()
+        clauses = (('', '', '', 'tick-17ms', 0), ('profile', '', '', 'tick-17ms', 0),
+                   ('*', '*', '*', 'profile-71hz', 0), ('prof*', '', '', 'tick-31ms', 0),
+                   ('pro?ile', '', '', 'tick-37ms', 0), ('[p]rofile', '**', '***', 'tick-41ms', 0),
+                   ('pro\\file', '', '', 'tick-31ms', 0), ('proc', '', '', 'tick-19ms', 0),
+                   ('profile', 'unused', '', 'tick-20ms', 0), ('profile', '', '', 'tick-*', 0),
+                   ('prof*', 'name*', '', 'tick-22ms', 0), ('profile', '', '', 'tick-23ms', 4130))
+        for provider, module, function, name, identifier in clauses:
+            strings = bytearray(b'\0')
+            offsets = []
+            for field in (provider, module, function, name):
+                offsets.append(len(strings) if field else 0)
+                if field:
+                    strings.extend(field.encode() + b'\0')
+            table = dof.add(8, 1, 0, bytes(strings))
+            probe = dof.add(4, 4, 0, struct.pack('<6I', table, *offsets, identifier))
+            dof.add(3, 8, 0, struct.pack('<IIIIQ', probe, 0xffffffff, 0xffffffff, 0, 0))
+        program = dof.image()
+
+        expected = ['profile:::profile-71hz', 'profile:::tick-17ms', 'profile:::tick-31ms',
+                    'profile:::tick-37ms', 'profile:::tick-41ms']
+        self.assertEqual(profile_selectors(program), expected)
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.probes.side_effect = lambda name: iter([dict(id=4141, name=name)])
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.snapshot.return_value = (0, b'', 0, 0)
+
+        def enable(data):
+            if data != program:
+                return 0  # Runtime options DOF.
+            self.assertEqual(dt.probes.call_args_list, [call(name) for name in expected])
+            return len(expected)
+
+        dt.enable.side_effect = enable
+        output = StringIO()
+        with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+            self.assertEqual(trace(dt, program, 1, output), 0)
+        self.assertEqual(json.loads(output.getvalue())['matched_probes'], len(expected))
 
     def test_ordered_dof_cli_enables_all_images_with_one_handle_and_option_table(self):
         programs = tuple(override_layout_options(profile_dof(hz, None, size), {2: size})
@@ -1214,6 +1524,40 @@ class DtraceRuntimeTests(unittest.TestCase):
             self.assertEqual(runner.call_args.args[6], {})
             self.assertTrue(runner.call_args.kwargs['drop_tags'])
             self.assertIs(runner.call_args.kwargs['drop_output'], sys.stderr)
+
+    def test_active_droptags_changes_later_drop_text_without_target_option_write(self):
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (0, {
+            IOC_CONF: struct.pack('<4I', 2, 8, 8, 1),
+            IOC_GO: struct.pack('<i', 0), IOC_STOP: struct.pack('<i', 3),
+        }.get(command, bytes(4)))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.option_dof.return_value = options_dof({DTRACEOPT_AGGSIZE: 0})
+        layout = [RecordDescriptor(5, 16, 4, 4, 0, 75, 91), RecordDescriptor(5, 16, 20, 4, 0, 75, 91)]
+        event = struct.pack('<I', 1) + b'droptags'.ljust(16, b'\0') + b'off'.ljust(16, b'\0')
+        dt.eprobe.return_value = (40, len(event), layout, 0)
+        dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+
+        def snapshot(cpu, aggregation=False):
+            if aggregation:
+                return 0, b'', 0, 0
+            return (0, event if cpu == 1 else b'', 0, 1 if cpu <= 1 else 0)
+
+        output, drops, callbacks = StringIO(), StringIO(), []
+        dt.snapshot.side_effect = snapshot
+        with patch('dtrace_script.time.monotonic_ns', return_value=1):
+            self.assertEqual(trace(dt, Dof().image(), 1, output, stop_requested=lambda: True,
+                                   show_options=True, sample_drop_output=drops, option_handler=callbacks.append), 130)
+        before = drop_message('PRINCIPAL', 1, 0)
+        after = drop_message('PRINCIPAL', 1, 1, tagged=True)
+        self.assertEqual(drops.getvalue(), before + after)
+        self.assertEqual([(row['name'], row['previous'], row['value']) for row in callbacks], [('droptags', 0, 0)])
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(rows[-1]['host_options']['droptags'])
+        self.assertNotIn('droptags', rows[-1]['options'])
 
     def test_aggregate_description_can_report_its_native_enabled_probe(self):
         dt = Dtracep.__new__(Dtracep)
@@ -1678,6 +2022,338 @@ class DtraceRuntimeTests(unittest.TestCase):
         self.assertEqual(sleeps, [0, 30_000_000, 50_000_000, 20_000_000, 30_000_000, 20_000_000])
         self.assertEqual(json.loads(output.getvalue())['stop_reason'], 'timeout')
 
+    def test_dynamic_rate_records_update_later_polls_on_the_existing_phase(self):
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        options = dict(map(trace_option, ('aggrate=80ms', 'switchrate=100ms', 'statusrate=100ms')))
+        dt.option_dof.return_value = options_dof(options)
+        dt.aggdesc.return_value = (24, [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                                        RecordDescriptor(0x701, 8, 16, 8, 0, 0, 0)])
+        dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+        changes = ((b'aggrate', b' \t+0x1eMS'), (b'switchrate', b'+40Hz'), (b'statusrate', b'10ms'),
+                   (b'stackframes', b'8'), (b'aggpercpu', b'1'), (b'no_such_option', b'1'))
+        tokens = [text for pair in changes for text in pair]
+        layout = [RecordDescriptor(5, 32, 4 + index * 32, 4, 0, 75, 90 + index // 2)
+                  for index in range(len(tokens))]
+        event = struct.pack('<I', 1) + b''.join(token.ljust(32, b'\0') for token in tokens)
+        dt.eprobe.return_value = (40, len(event), layout, 0)
+        now_ms = 0
+        visits = {'status': [], 'agg': [], 'buf': []}
+
+        def status():
+            visits['status'].append(now_ms)
+            return DtraceStatus(*([0] * 10), False, False)
+
+        def snapshot(cpu, aggregation=False):
+            if cpu:
+                return 0, b'', 0, 0
+            visits['agg' if aggregation else 'buf'].append(now_ms)
+            if aggregation:
+                return 0, struct.pack('<I4xQQ', 1, 77, 1), 0, 0
+            return 0, event if now_ms == 100 else b'', 0, 0
+
+        def sleep(seconds):
+            nonlocal now_ms
+            now_ms += round(seconds * 1000)
+
+        dt.status.side_effect, dt.snapshot.side_effect = status, snapshot
+        output, callbacks = StringIO(), []
+        with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now_ms * 10**6), \
+                patch('dtrace_script.time.sleep', side_effect=sleep):
+            self.assertEqual(trace(dt, Dof().image(), 0.245, output, overrides=options,
+                                   diagnostics=True, show_options=True, option_handler=callbacks.append), 0)
+        # The timeout drain also reads STATUS for the diagnostic counters.
+        self.assertEqual(visits, {'status': [0, 100, 200, 245], 'agg': [0, 80, 110, 140, 170, 200, 230, 245],
+                                  'buf': [0, 100, 125, 150, 175, 200, 225, 245]})
+        self.assertEqual([(row['name'], row['previous'], row['value']) for row in callbacks],
+                         [('aggrate', 80_000_000, 30_000_000), ('switchrate', 100_000_000, 25_000_000)])
+        rows = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual([row['value'] for row in rows if row['kind'] == 'aggregation'], [8])
+        self.assertEqual([row['message'] for row in rows if row['kind'] == 'fault'],
+                         ['couldn\'t set option "statusrate" to "10ms": Operation illegal when tracing is active',
+                          'couldn\'t set option "stackframes" to "8": Operation illegal when tracing is active',
+                          'couldn\'t set option "aggpercpu" to "1": Invalid value for specified option',
+                          'couldn\'t set option "no_such_option" to "1": Invalid option name'])
+        self.assertEqual(rows[-1]['host_options'],
+                         dict(statusrate=100_000_000, aggrate=30_000_000, switchrate=25_000_000))
+
+    def test_wrapped_negative_rates_preserve_words_and_bound_snapshot_catchup(self):
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+        layout = [RecordDescriptor(5, 32, 4 + index * 32, 4, 0, 74, 90 + index // 2) for index in range(4)]
+
+        def record(aggregation_rate, switch_rate):
+            fields = (b'aggrate', aggregation_rate, b'switchrate', switch_rate)
+            return struct.pack('<I', 1) + b''.join(field.ljust(32, b'\0') for field in fields)
+
+        wrapped = b'18446744073709551us'
+        captured = {0: record(wrapped, wrapped), 100_000_000: record(b'150ms', b'20ms')}
+        dt.eprobe.return_value = (40, len(captured[0]), layout)
+        now, sleeps = 0, []
+        visits = {True: [], False: []}
+
+        def snapshot(cpu, aggregation=False):
+            if cpu:
+                return 0, b'', 0, 0
+            visits[aggregation].append(now)
+            return 0, b'' if aggregation else captured.pop(now, b''), 0, 0
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertGreaterEqual(seconds, 0)
+            self.assertLess(len(sleeps), 20)
+            delay = round(seconds * 10**9)
+            now += delay
+            sleeps.append(delay)
+
+        dt.snapshot.side_effect = snapshot
+        output, callbacks = StringIO(), []
+        with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                patch('dtrace_script.time.sleep', side_effect=sleep):
+            self.assertEqual(trace(dt, Dof().image(), 0.245, output, option_handler=callbacks.append), 0)
+        self.assertEqual(visits[True], [0, 100_000_000, 149_999_384, 245_000_000])
+        self.assertEqual(visits[False], [0] + [100_000_000] * 6 +
+                         [119_999_384, 139_999_384, 159_999_384, 179_999_384, 199_999_384,
+                          219_999_384, 239_999_384, 245_000_000])
+        self.assertEqual(sleeps.count(0), 5)
+        self.assertEqual([(row['name'], row['previous'], row['value']) for row in callbacks], [
+            ('aggrate', 100_000_000, -616), ('switchrate', 100_000_000, -616),
+            ('aggrate', -616, 150_000_000), ('switchrate', -616, 20_000_000),
+        ])
+
+    def test_wrapped_rate_recovery_uses_the_current_interval(self):
+        poll = PollSchedule()
+        poll.reanchor(0)
+        now = 100_000_000
+        self.assertTrue(poll.ready(now, -616))
+        for restored, expected in ((150_000_000, 149_999_384), (50_000_308, 100_000_000), (1, 100_000_000),
+                                   (0, 200_000_000), (100_000_617, 100_000_001)):
+            with self.subTest(restored=restored):
+                self.assertEqual(poll.next_poll(now, restored), expected)
+        self.assertTrue(poll.ready(104_000_000, 100_000_617))
+        self.assertEqual(poll.last, 100_000_001)
+        self.assertEqual(poll.next_poll(104_000_000, 100_000_617), 200_000_618)
+
+    def test_wrapped_rate_keeps_each_positive_phase_after_a_late_poll(self):
+        controls = ((100_000_616, 100_000_000, (100_000_000,)),
+                    (100_000_615, 100_000_000, (99_999_999,)),
+                    (150_000_000, 160_000_000, (149_999_384,)),
+                    (100_000_616, 400_000_000, (100_000_000, 200_000_616, 300_001_232)))
+        for restored, poll_time, phases in controls:
+            with self.subTest(restored=restored, poll_time=poll_time):
+                schedule = PollSchedule()
+                schedule.reanchor(0)
+                self.assertTrue(schedule.ready(100_000_000, -616))
+                for phase in phases:
+                    self.assertTrue(schedule.ready(poll_time, restored))
+                    self.assertEqual(schedule.last, phase)
+                self.assertFalse(schedule.ready(poll_time, restored))
+                self.assertEqual(schedule.next_poll(poll_time, restored), phases[-1] + restored)
+
+    def test_wrapped_rate_exact_positive_recovery_ends_at_the_first_future_phase(self):
+        now = 100_000_000
+        for count in (2, 3, 8, 9, 17, 64):
+            restored = (now + 616) // count
+            with self.subTest(count=count):
+                schedule = PollSchedule()
+                schedule.reanchor(0)
+                self.assertTrue(schedule.ready(now, -616))
+                for ordinal in range(1, count + 1):
+                    self.assertEqual(schedule.next_poll(now, restored), now)
+                    self.assertTrue(schedule.ready(now, restored))
+                    self.assertEqual(schedule.last, -616 + ordinal * restored)
+                    if ordinal < count:
+                        self.assertEqual(schedule.next_poll(now, 0), 2 * now)
+                self.assertFalse(schedule.ready(now, restored))
+                self.assertEqual(schedule.next_poll(now, restored), -616 + (count + 1) * restored)
+                self.assertEqual(schedule.next_poll(now, 0), now)
+
+        for rate in (0, -616):
+            with self.subTest(nonpositive=rate):
+                schedule = PollSchedule()
+                schedule.reanchor(0)
+                self.assertTrue(schedule.ready(now, -616))
+                self.assertTrue(schedule.ready(now, 11_111_179))
+                phase = schedule.last
+                self.assertEqual(schedule.next_poll(now, rate), 2 * now)
+                self.assertFalse(schedule.ready(2 * now - 1, rate))
+                self.assertTrue(schedule.ready(2 * now, rate))
+                self.assertEqual(schedule.last, phase + rate)
+                self.assertEqual(schedule.next_poll(2 * now, rate), 3 * now)
+                self.assertTrue(schedule.ready(2 * now, 11_111_179))
+                self.assertEqual(schedule.last, phase + rate + 11_111_179)
+
+    def test_overdue_rate_sweeps_preserve_work_order_and_stop_conditions(self):
+        cases = (
+            ('status-agg', 33_333_333, 50_000_308, 150_000_000, (('status', 'agg'),) * 2),
+            ('status-buf', 33_333_333, 150_000_000, 50_000_308, (('status', 'buf'),) * 2),
+            ('agg-buf', 100_000_000, 50_000_308, 33_333_538, (('agg', 'buf'),) * 2 + (('buf',),)),
+            ('all', 33_333_333, 50_000_308, 33_333_538, (('status', 'agg', 'buf'),) * 2 + (('buf',),)),
+        )
+        cases += tuple((end, *cases[-1][1:]) for end in ('interrupt', 'exit', 'error'))
+        cases += (('extended', 12_500_000, 6_250_038, 11_111_179,
+                   (('status', 'agg', 'buf'),) * 7 + (('agg', 'buf'),) * 2 + (('agg',),) * 7),)
+        for scenario, status_rate, aggregation_rate, switch_rate, sweeps in cases:
+            with self.subTest(scenario=scenario):
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+                layout = [RecordDescriptor(5, 32, 4 + index * 32, 4, 0, 74, 90 + index // 2)
+                          for index in range(4)]
+                layout.append(RecordDescriptor(1, 4, 132, 4, 0, 0, 92))
+
+                def record(agg, switch):
+                    fields = (b'aggrate', agg, b'switchrate', switch)
+                    return struct.pack('<I', 1) + b''.join(field.ljust(32, b'\0') for field in fields) + struct.pack('<I', 41)
+
+                wrapped = b'18446744073709551us'
+                boundary = 100_000_000
+                captured = {0: record(wrapped, wrapped),
+                            boundary: record(f'{aggregation_rate}ns'.encode(), f'{switch_rate}ns'.encode())}
+                dt.eprobe.return_value = (40, len(captured[0]), layout)
+                now, visits, sleeps = 0, [], []
+
+                def ioctl(opcode, _):
+                    if opcode == IOC_STOP:
+                        visits.append((now, 'stop'))
+                    return 0, struct.pack('<4I', 2, 8, 8, 1) if opcode == IOC_CONF else bytes(4)
+
+                def native_status():
+                    visits.append((now, 'status'))
+                    if now == boundary and visits.count((boundary, 'status')) >= 2:
+                        if scenario == 'error':
+                            raise DtraceError('fixture status failure')
+                        if scenario == 'exit':
+                            return DtraceStatus(*([0] * 10), False, True)
+                    return DtraceStatus(*([0] * 10), False, False)
+
+                def snapshot(cpu, aggregation=False):
+                    if cpu:
+                        return 0, b'', 0, 0
+                    visits.append((now, 'agg' if aggregation else 'buf'))
+                    return 0, b'' if aggregation else captured.pop(now, b''), 0, 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    self.assertLess(len(sleeps), len(sweeps) + 3)
+                    delay = round(seconds * 10**9)
+                    sleeps.append(delay)
+                    # Simulate a delayed worker so the setup-only status
+                    # deadline can be overdue at the restore boundary.
+                    now = boundary if now == 0 else now + delay
+
+                def stop_requested():
+                    # The first boundary visit supplies the restore, followed by two replays.
+                    return scenario == 'interrupt' and visits.count((boundary, 'buf')) == 3
+
+                dt.ioctl.side_effect, dt.status.side_effect, dt.snapshot.side_effect = ioctl, native_status, snapshot
+                output = StringIO()
+                expected_error = (self.assertRaisesRegex(DtraceError, 'fixture status failure')
+                                  if scenario == 'error' else nullcontext())
+                end = 101_000_000 if scenario == 'extended' else 120_000_000
+                with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                        patch('dtrace_script.time.sleep', side_effect=sleep), expected_error:
+                    result = trace(dt, Dof().image(), end / 10**9, output, stop_requested=stop_requested,
+                                   overrides={17: status_rate})
+                common = [(0, 'status'), (0, 'agg'), (0, 'buf'), (boundary, 'status')]
+                common += [(boundary, 'agg'), (boundary, 'buf')]
+                if scenario == 'error':
+                    self.assertEqual(visits, common + [(boundary, 'status'), (boundary, 'stop')])
+                elif scenario == 'exit':
+                    self.assertEqual(result, 0)
+                    self.assertEqual(visits, common + [(boundary, 'status'), (boundary, 'stop'),
+                                                       (boundary, 'status'), (boundary, 'agg'), (boundary, 'buf')])
+                elif scenario == 'interrupt':
+                    self.assertEqual(result, 130)
+                    first_steps = [(boundary, step) for sweep in sweeps[:2] for step in sweep]
+                    self.assertEqual(visits, common + first_steps + [(boundary, 'stop'), (boundary, 'status'),
+                                                                     (boundary, 'agg'), (boundary, 'buf')])
+                else:
+                    self.assertEqual(result, 0)
+                    due_steps = [(boundary, step) for sweep in sweeps for step in sweep]
+                    self.assertEqual(visits, common + due_steps + [(end, 'stop'), (end, 'agg'), (end, 'buf')])
+                self.assertEqual(sleeps.count(0), 1 if scenario in ('exit', 'error') else len(sweeps))
+                rows = list(map(json.loads, output.getvalue().splitlines()))
+                self.assertEqual([row['fields'][-1]['value'] for row in rows if row['kind'] == 'event'], [41, 41])
+
+    def test_positive_backlog_checks_stop_and_errors_between_sweeps(self):
+        boundary, cutoff = 100_000_000, 100_004_000
+        wrapped = b'18446744073709551us'
+        layout = [RecordDescriptor(5, 32, 4 + index * 32, 4, 0, 74, 90 + index // 2)
+                  for index in range(4)]
+
+        def record(rate):
+            fields = (b'aggrate', rate, b'switchrate', rate)
+            return struct.pack('<I', 1) + b''.join(field.ljust(32, b'\0') for field in fields)
+
+        for outcome in ('interrupt', 'timeout', 'snapshot-error'):
+            with self.subTest(outcome=outcome):
+                now, sleeps, calls = 0, [], []
+                events = {0: record(wrapped), boundary: record(b'1ns')}
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.eprobe.return_value = (40, len(events[0]), layout)
+                dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+
+                def ioctl(opcode, _):
+                    if opcode == IOC_STOP:
+                        calls.append((now, 'stop'))
+                    return 0, struct.pack('<4I', 2, 8, 8, 1) if opcode == IOC_CONF else bytes(4)
+
+                def snapshot(cpu, aggregation=False):
+                    if cpu:
+                        return 0, b'', 0, 0
+                    calls.append((now, 'agg' if aggregation else 'buf'))
+                    if outcome == 'snapshot-error' and aggregation and now == cutoff - 1_000:
+                        raise DtraceError('fixture snapshot failure')
+                    return 0, b'' if aggregation else events.pop(now, b''), 0, 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    sleeps.append(round(seconds * 10**9))
+                    self.assertLessEqual(len(sleeps), 5)
+                    # The clock advances faster than a 1 ns phase can catch up.
+                    now = boundary if now == 0 else now + 1_000
+
+                def stop_requested():
+                    return outcome == 'interrupt' and now >= cutoff
+
+                dt.ioctl.side_effect, dt.snapshot.side_effect = ioctl, snapshot
+                expected_error = (self.assertRaisesRegex(DtraceError, 'fixture snapshot failure')
+                                  if outcome == 'snapshot-error' else nullcontext())
+                seconds = cutoff / 10**9 if outcome == 'timeout' else 0.2
+                with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                        patch('dtrace_script.time.sleep', side_effect=sleep), expected_error:
+                    result = trace(dt, Dof().image(), seconds, StringIO(), stop_requested=stop_requested)
+
+                expected = [(tick, step) for tick in (0, boundary, boundary + 1_000, boundary + 2_000)
+                            for step in ('agg', 'buf')]
+                if outcome == 'snapshot-error':
+                    expected.extend(((cutoff - 1_000, 'agg'), (cutoff - 1_000, 'stop')))
+                    self.assertEqual(sleeps, [boundary, 0, 0, 0])
+                else:
+                    expected.extend(((cutoff - 1_000, 'agg'), (cutoff - 1_000, 'buf'),
+                                     (cutoff, 'stop'), (cutoff, 'agg'), (cutoff, 'buf')))
+                    self.assertEqual(sleeps, [boundary, 0, 0, 0, 0])
+                    self.assertEqual(result, 130 if outcome == 'interrupt' else 0)
+                self.assertEqual(calls, expected)
+                dt.close.assert_called_once()
+
     def test_stock_aggregation_refresh_follows_each_principal_pass(self):
         cases = ((False, 4096, 1), (True, 4096, 6), (True, 0, 0))
         for refresh, aggsize, aggregate_sweeps in cases:
@@ -1721,6 +2397,1012 @@ class DtraceRuntimeTests(unittest.TestCase):
                 self.assertEqual([row['value'] for row in rows], [aggregate_sweeps] if aggregate_sweeps else [])
                 self.assertEqual(dt.option_dof.call_count, int(refresh))
                 dt.close.assert_called_once()
+
+    def test_json_aggregation_clear_resets_count_and_retains_histogram_parameters(self):
+        counts = (32, [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                       RecordDescriptor(1, 8, 16, 8, 0, 0, 0),
+                       RecordDescriptor(0x701, 8, 24, 8, 0, 0, 0)])
+        histogram = (40, [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                          RecordDescriptor(0x708, 24, 16, 8, 0, 0, 0)])
+        parameters = 0x0001000A0000F7BC
+        before = (struct.pack('<I4xQQq', 1, 1, 11, 6) + struct.pack('<I4xQQq', 1, 1, 22, 14)
+                  + struct.pack('<I4xQQq', 2, 2, 11, 9) + struct.pack('<I4xQ3q', 3, 3, parameters, 4, 3))
+        after = (struct.pack('<I4xQQq', 1, 1, 22, 2) + struct.pack('<I4xQQq', 2, 2, 11, 1)
+                 + struct.pack('<I4xQ3q', 3, 3, parameters, 0, 5))
+        for clear in (61, 62):
+            with self.subTest(clear=clear):
+                event_layout = [RecordDescriptor(5, 8, 8, 8, 0, clear, 101),
+                                RecordDescriptor(5, 8, 16, 8, 0, clear + 1, 102),
+                                RecordDescriptor(5, 4, 24, 4, 0, clear + 1, 102),
+                                RecordDescriptor(5, 8, 32, 8, 0, clear, 103)]
+                event = struct.pack('<I4xQQI4xQ', 1, 1, 2, 2, 3)
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.ioctl.side_effect = lambda command, _: (
+                    0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.aggdesc.side_effect = lambda identifier, **_: histogram if identifier == 3 else counts
+                dt.eprobe.return_value = (40, len(event), event_layout)
+                dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+                now = 0
+
+                def snapshot(cpu, aggregation=False):
+                    if cpu:
+                        return 0, b'', 0, 0
+                    if aggregation:
+                        return 0, {0: before, 100_000_000: after}.get(now, b''), 0, 0
+                    return 0, event if now == 0 else b'', 0, 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += round(seconds * 10**9)
+
+                dt.snapshot.side_effect = snapshot
+                output = StringIO()
+                with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                        patch('dtrace_script.time.sleep', side_effect=sleep):
+                    self.assertEqual(trace(dt, Dof().image(), 0.15, output), 0)
+                rows = [row for row in map(json.loads, output.getvalue().splitlines())
+                        if row['kind'] == 'aggregation']
+                self.assertEqual([(row['variable'], row['keys'][0]['value'], row['value'])
+                                  for row in rows if row['operation'] == 'count'],
+                                 [(1, 11, 0), (1, 22, 2), (2, 11, 10)])
+                self.assertEqual([row['buckets'] for row in rows if row['operation'] == 'lquantize'],
+                                 [[parameters, 0, 5]])
+
+    def test_json_aggregation_normalization_tracks_existing_keys_and_unsigned_divisors(self):
+        def add_count(aggregations, variable, key, count):
+            fields = [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)),
+                      (0x701, struct.pack('<q', count))]
+            aggregations.update(variable, fields)
+
+        def consume(aggregations, action, variable, divisor=None, width=8):
+            layout = [RecordDescriptor(5, 8, 8, 8, 0, action, 60)]
+            fields = [(5, struct.pack('<Q', variable))]
+            if divisor is not None:
+                layout.append(RecordDescriptor(5, width, 16, width, 0, action, 60))
+                fields.append((5, divisor.to_bytes(width, 'little')))
+            event_fields(1, 24, layout, fields, None, None, aggregations=aggregations)
+
+        def rows(aggregations):
+            return {(row['variable'], row['keys'][0]['value']): row for row in aggregations.results()}
+
+        for normalize in (62, 63):
+            with self.subTest(normalize=normalize):
+                aggregations = Aggregations()
+                add_count(aggregations, 1, 11, 6)
+                add_count(aggregations, 1, 22, 14)
+                add_count(aggregations, 2, 11, 9)
+                consume(aggregations, normalize, 2, 3)
+
+                for width in (1, 2, 4, 8):
+                    divisor = (1 << (width * 8)) - 1
+                    consume(aggregations, normalize, 1, divisor, width)
+                    self.assertEqual(rows(aggregations)[(1, 11)]['normalization'], divisor)
+
+                consume(aggregations, normalize, 1, 2)
+                add_count(aggregations, 1, 11, 1)
+                add_count(aggregations, 1, 33, 3)
+                current = rows(aggregations)
+                self.assertEqual(current[(1, 11)]['value'], 7)
+                self.assertEqual(current[(1, 11)]['normalization'], 2)
+                self.assertNotIn('normalization', current[(1, 33)])
+
+                consume(aggregations, normalize, 1, 7)
+                consume(aggregations, normalize, 1, 0)
+                current = rows(aggregations)
+                self.assertNotIn('normalization', current[(1, 33)])
+                self.assertEqual([current[(1, key)]['normalization'] for key in (11, 22)], [7, 7])
+
+                consume(aggregations, normalize + 1, 1)
+                current = rows(aggregations)
+                self.assertTrue(all('normalization' not in current[(1, key)] for key in (11, 22, 33)))
+                self.assertEqual([current[(1, key)]['value'] for key in (11, 22, 33)], [7, 14, 3])
+                self.assertEqual(current[(2, 11)]['normalization'], 3)
+
+    def test_json_printa_snapshots_single_aggregation_at_each_action(self):
+        counts = (32, [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                       RecordDescriptor(1, 8, 16, 8, 0, 0, 0),
+                       RecordDescriptor(0x701, 8, 24, 8, 0, 0, 0)])
+        initial = b''.join(struct.pack('<I4xQQq', variable, variable, key, count)
+                           for variable, key, count in ((1, 11, 6), (1, 22, 2), (1, 256, 6), (2, 99, 1)))
+        # Each tuple supplies the native action, format, action argument,
+        # statement ID and raw value. printa snapshots bracket later mutations.
+        controls = [(4, 0, 0, 101, 1), (5, 0, 63, 102, 1), (5, 0, 63, 102, 2),
+                    (4, 0, 0, 103, 1), (5, 0, 62, 104, 1), (4, 0, 0, 105, 1),
+                    (4, 0, 0, 106, 99), (4, 0, 0, 107, 1), (4, 0, 0, 107, 2), (4, 1, 0, 108, 1)]
+        layout = [RecordDescriptor(action, 8, 8 + index * 8, 8, fmt, argument, group)
+                  for index, (action, fmt, argument, group, _) in enumerate(controls)]
+        event = struct.pack(f'<I4x{len(controls)}Q', 1, *(row[-1] for row in controls))
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.aggdesc.return_value = counts
+        dt.eprobe.return_value = (40, len(event), layout)
+        dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+        dt.format_string.return_value = b'count=%@d'
+        now = 0
+
+        def snapshot(cpu, aggregation=False):
+            if cpu or now:
+                return 0, b'', 0, 0
+            return 0, initial if aggregation else event, 0, 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += round(seconds * 10**9)
+
+        dt.snapshot.side_effect = snapshot
+        output = StringIO()
+        with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                patch('dtrace_script.time.sleep', side_effect=sleep):
+            self.assertEqual(trace(dt, Dof().image(), 0.1, output), 0)
+        rows = list(map(json.loads, output.getvalue().splitlines()))
+        event, = (row for row in rows if row['kind'] == 'event')
+        fields = event['fields']
+
+        def counts_at(index):
+            return [(row['variable'], row['keys'][0]['value'], row['value'], row.get('normalization', 1))
+                    for row in fields[index]['aggregations']]
+
+        self.assertEqual(counts_at(0), [(1, 22, 2, 1), (1, 11, 6, 1), (1, 256, 6, 1)])
+        self.assertEqual(counts_at(3), [(1, 22, 2, 2), (1, 11, 6, 2), (1, 256, 6, 2)])
+        self.assertEqual(counts_at(5), [(1, 11, 0, 2), (1, 22, 0, 2), (1, 256, 0, 2)])
+        self.assertEqual(fields[6]['aggregations'], [])
+        self.assertTrue(all('aggregations' not in fields[index] for index in (7, 8)))
+        joined = fields[7]['joined_aggregations']
+        self.assertEqual([row['keys'][0]['value'] for row in joined], [11, 22, 256, 99])
+        self.assertEqual([[column['value'] for column in row['columns']] for row in joined],
+                         [[0, 0], [0, 0], [0, 0], [0, 1]])
+        self.assertEqual(joined[-1]['columns'][0]['normalization'], 2)
+        self.assertTrue(joined[-1]['columns'][0]['missing'])
+        self.assertNotIn('joined_aggregations', fields[8])
+        self.assertEqual(fields[9]['format'], 'count=%@d')
+        self.assertEqual(counts_at(9), counts_at(5))
+        self.assertEqual([row['value'] for row in rows if row['kind'] == 'aggregation' and row['variable'] == 2], [1])
+
+    def test_formatted_json_printa_uses_native_low_word_variable_filter(self):
+        aggregates = Aggregations()
+        high = (1 << 32) + 7
+        for variable, key, count in ((7, 11, 6), (7, 22, 2), (8, 44, 5), (high, 33, 1)):
+            aggregates.update(1, [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)),
+                                  (0x701, struct.pack('<q', count))])
+        fields = [(4, struct.pack('<Q', high))]
+        formatted = [RecordDescriptor(4, 8, 8, 8, 1, 0, 1)]
+        unformatted = [formatted[0]._replace(format_id=0)]
+
+        record, = event_fields(1, 16, formatted, fields, lambda _: b'count=%@lld', None,
+                               aggregations=aggregates)
+        self.assertEqual(record['format'], 'count=%@lld')
+        self.assertEqual(record['value'], high)
+        self.assertEqual([(row['variable'], row['keys'][0]['value'], row['value'])
+                          for row in record['aggregations']], [(7, 22, 2), (7, 11, 6), (high, 33, 1)])
+
+        plain, = event_fields(1, 16, unformatted, fields, None, None, aggregations=aggregates)
+        self.assertEqual([row['variable'] for row in plain['aggregations']], [high])
+
+    def test_json_joined_printa_preserves_caller_columns_and_stock_missing_cells(self):
+        aggregates = Aggregations()
+        for variable, key, operation, value, normal in (
+                (1, 11, 0x701, 4, 1), (2, 22, 0x705, 10, 1), (1, 22, 0x701, 2, 2),
+                (1, 2, 0x701, 4, 5), (1, 256, 0x701, 4, 2),
+                (2, 33, 0x705, 20, 3), (2, 11, 0x705, 80, 4)):
+            aggregates.update(variable, [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)),
+                                         (operation, struct.pack('<q', value))], normal=normal,
+                              per_cpu=tuple(struct.pack('<q', current) for current in (value, 0, 0, 0)))
+
+        def printa(variables, format_id):
+            descriptors = [RecordDescriptor(4, 8, 8 + i * 8, 8, format_id, 0, 1)
+                           for i in range(len(variables))]
+            fields = [(4, struct.pack('<Q', var)) for var in variables]
+            return event_fields(1, 8 + len(variables) * 8, descriptors, fields, lambda _: b'%u %@d %@d', None,
+                                aggregations=aggregates)[0]
+
+        expected = {
+            33: [(0, 2, True), (20, 3, False)],
+            22: [(2, 2, False), (10, 1, False)],
+            2: [(4, 5, False), (0, 4, True)],
+            256: [(4, 2, False), (0, 4, True)],
+            11: [(4, 1, False), (80, 4, False)],
+        }
+        for variables, format_id, order in (((1, 2), 1, [33, 22, 2, 256, 11]),
+                                             ((2, 1), 0, [2, 256, 22, 33, 11])):
+            with self.subTest(variables=variables):
+                output = printa(variables, format_id)
+                rows = output['joined_aggregations']
+                self.assertEqual([row['keys'][0]['value'] for row in rows], order)
+                if format_id:
+                    self.assertEqual(output['format'], '%u %@d %@d')
+                for key, row in zip(order, rows):
+                    self.assertEqual([column['variable'] for column in row['columns']], list(variables))
+                    cells = [(cell['value'], cell.get('normalization', 1), cell.get('missing', False))
+                             for cell in row['columns']]
+                    wanted = expected[key] if variables == (1, 2) else list(reversed(expected[key]))
+                    self.assertEqual(cells, wanted)
+                    for cell in row['columns']:
+                        if cell.get('missing'):
+                            self.assertNotIn('per_cpu', cell)
+                        else:
+                            self.assertEqual(cell['per_cpu'][0]['value'], cell['value'])
+        repeated = printa((1, 2, 2), 0)['joined_aggregations']
+        self.assertEqual([row['keys'][0]['value'] for row in repeated], [33, 22, 2, 256, 11])
+        self.assertTrue(all(row['columns'][1] == row['columns'][2] for row in repeated))
+        self.assertTrue(repeated[3]['columns'][1]['missing'])
+        self.assertNotIn('joined_aggregations', printa((1, 99), 0))
+        self.assertNotIn('joined_aggregations', printa((1, (1 << 32) + 2), 0))
+
+    def test_json_joined_printa_resolves_unseen_column_from_compiler_and_native_descriptors(self):
+        linear = 0x1000a0000f7bc
+
+        def compiled_program(operation, extra_tuple_width):
+            dof = Dof()
+            names = b'\0dtrace\0BEGIN\0profile\0tick-27ms\0'
+            strings = dof.add(DOF_SECT_STRTAB, 1, 0, names)
+
+            def constant(number, width=8):
+                return dof.difo([dif(DIF_OP_SETX, rd=1), dif(DIF_OP_RET, rd=1)], (number,),
+                                return_type=struct.pack('<BBBBI', DIF_TYPE_CTF, CTF_K_INTEGER, 0, 0, width))
+
+            def statement(variable, token, kind, expression, extra_width=None):
+                members = [(constant(variable), 1, 0), (constant(11), 1, 0)]
+                if extra_width is not None:
+                    members.append((constant(3, extra_width), 1, 0))
+                return b''.join(struct.pack('<4I2Q', difo, DOF_SECIDX_NONE, action, tuples,
+                                            linear if action == 0x708 else 0, token)
+                                for difo, action, tuples in (*members, (expression, kind, len(members))))
+
+            for provider, name, body in ((b'dtrace', b'BEGIN', statement(1, 101, 0x701, DOF_SECIDX_NONE)),
+                                         (b'profile', b'tick-27ms',
+                                          statement(2, 102, operation, constant(57), extra_tuple_width))):
+                probe = dof.add(DOF_SECT_PROBEDESC, 4, 0,
+                                struct.pack('<6I', strings, names.index(provider), 0, 0, names.index(name), 0))
+                actions = dof.add(DOF_SECT_ACTDESC, 8, 32, body)
+                dof.add(DOF_SECT_ECBDESC, 8, 0, struct.pack('<4IQ', probe, DOF_SECIDX_NONE, actions, 0, 0))
+            return dof.image()
+
+        initial = struct.pack('<I4xQQqI4xQQq', 1, 1, 11, 4, 1, 1, 22, 2)
+        layout = [RecordDescriptor(4, 8, 8 + index * 8, 8, 0, 0, group)
+                  for index, group in enumerate((201, 201, 202, 202))]
+        event = struct.pack('<I4x4Q', 1, 1, 2, 2, 1)
+
+        quantized_zero = {'buckets': [0] * 127}
+        linear_zero = {'buckets': [linear] + [0] * 12}
+        for opcode, name, empty, width, token, parameter, extra_width in (
+                (0x705, 'sum', {'value': 0}, 8, 102, 0, None), (0x702, 'min', {'value': 0}, 8, 102, 0, None),
+                (0x703, 'max', {'value': 0}, 8, 102, 0, None),
+                (0x704, 'avg', {'count': 0, 'sum': 0}, 16, 102, 0, None),
+                (0x704, 'avg', None, 16, 999, 0, None), (0x704, 'avg', None, 8, 102, 0, None),
+                (0x707, 'quantize', quantized_zero, 1016, 102, 0, None),
+                (0x708, 'lquantize', linear_zero, 104, 102, linear, None),
+                (0x708, 'lquantize', None, 104, 102, 0, None), (0x708, 'lquantize', None, 96, 102, linear, None),
+                (0x707, 'quantize', quantized_zero, 1016, 102, 0, 0),
+                (0x708, 'lquantize', linear_zero, 104, 102, linear, 0),
+                (0x708, 'lquantize', None, 104, 102, linear, 8),
+                (0x705, 'sum', None, 8, 102, 0, 0), (0x709, 'llquantize', None, 104, 102, linear, 0)):
+            with self.subTest(action=name, size=width, native_statement_token=token, argument=parameter,
+                              extra_tuple_width=extra_width):
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.ioctl.side_effect = lambda command, _: (
+                    0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.eprobe.return_value = 40, len(event), layout
+                dt.probe.return_value = dict(id=40, provider='dtrace', module='', function='', name='BEGIN')
+                dt.probes.side_effect = lambda _: iter(())
+                now = 0
+
+                def descriptor(identifier, *, metadata):
+                    if identifier == 3:
+                        raise DtraceIoctlError('AGGDESC', 0x80010016)
+                    statement_token = 101 if identifier == 1 else token
+                    size, operation = (8, 0x701) if identifier == 1 else (width, opcode)
+                    return 24 + size, [RecordDescriptor(action, extent, offset, 8, 0,
+                                                        parameter if action == 0x708 else 0, statement_token)
+                                       for offset, action, extent in ((8, 1, 8), (16, 1, 8), (24, operation, size))]
+
+                def snapshot(cpu, aggregation=False):
+                    data = (initial if aggregation else event) if not (cpu or now) else b''
+                    return 0, data, 0, 0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += round(seconds * 10**9)
+
+                dt.aggdesc.side_effect = descriptor
+                dt.snapshot.side_effect = snapshot
+                output = StringIO()
+                with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                        patch('dtrace_script.time.sleep', side_effect=sleep):
+                    self.assertEqual(trace(dt, compiled_program(opcode, extra_width), 0.1, output), 0)
+                rows = list(map(json.loads, output.getvalue().splitlines()))
+                rendered, = (row for row in rows if row['kind'] == 'event')
+                if empty is None:
+                    requests = (1,) if name in ('llquantize', 'sum') else (1, 2, 3, 3)
+                    self.assertEqual(dt.aggdesc.call_args_list, [call(n, metadata=True) for n in requests])
+                    self.assertTrue(all('joined_aggregations' not in row for row in rendered['fields']))
+                    continue
+                self.assertEqual(dt.aggdesc.call_args_list, [call(n, metadata=True) for n in (1, 2)])
+                missing = dict(kind='aggregation', variable=2, operation=name, missing=True, **empty)
+                for field, missing_column in zip(rendered['fields'][::2], (1, 0)):
+                    joined = field['joined_aggregations']
+                    self.assertEqual([row['keys'][0]['value'] for row in joined], [22, 11])
+                    self.assertEqual([row['columns'][missing_column] for row in joined], [missing] * 2)
+                    self.assertEqual([row['columns'][1 - missing_column]['value'] for row in joined], [2, 4])
+                self.assertTrue(all('joined_aggregations' not in field for field in rendered['fields'][1::2]))
+                self.assertEqual([row['variable'] for row in rows if row['kind'] == 'aggregation'], [1, 1])
+
+    def test_compiled_aggregation_keys_use_native_types_extents_and_arguments(self):
+        dof = Dof()
+        strings = dof.add(DOF_SECT_STRTAB, 1, 0, b'\0dtrace\0BEGIN\0')
+        probe = dof.add(DOF_SECT_PROBEDESC, 4, 0, struct.pack('<6I', strings, 1, 0, 0, 8, 0))
+
+        def constant(value, width, *, kind=DIF_TYPE_CTF, flags=0):
+            ctf_kind = CTF_K_INTEGER if kind == DIF_TYPE_CTF else 0
+            return dof.difo([dif(DIF_OP_SETX, rd=1), dif(DIF_OP_RET, rd=1)], (value,),
+                            return_type=struct.pack('<BBBBI', kind, ctf_kind, flags, 0, width))
+
+        packed = bytearray()
+
+        def aggregate(variable, opcode, keys):
+            token = variable + 100
+            layout = [(1, 0, constant(variable, 8)), *keys, (opcode, 0, DOF_SECIDX_NONE)]
+            for action, argument, difo in layout:
+                packed.extend(struct.pack('<4I2Q', difo, DOF_SECIDX_NONE, action,
+                                          len(keys) + 1 if action == opcode else 0, argument, token))
+
+        aggregate(1, 0x701, [(0x101, 4, DOF_SECIDX_NONE)])
+        aggregate(2, 0x701, [(0x101, 0, DOF_SECIDX_NONE)])
+        aggregate(3, 0x701, [(0x401, 4, DOF_SECIDX_NONE)])
+        aggregate(4, 0x701, [(0x105, 0, constant(0x81000064, 8))])
+        aggregate(5, 0x701, [(1, 0, constant(11, 2))])
+        aggregate(6, 0x707, [(0x101, 4, DOF_SECIDX_NONE),
+                             (1, 0, constant(0, 0, kind=DIF_TYPE_STRING, flags=DIF_TF_BYREF)),
+                             (1, 0, constant(3, 0))])
+        aggregate(7, 0x701, [(0x102, 4, DOF_SECIDX_NONE)])
+        acts = dof.add(DOF_SECT_ACTDESC, 8, 32, packed)
+        dof.add(DOF_SECT_ECBDESC, 8, 0, struct.pack('<4IQ', probe, DOF_SECIDX_NONE, acts, 0, 0))
+        identities = compiled_aggregation_tokens([dof.image()], include_key_layout=True)
+        self.assertEqual(identities, {
+            101: (1, 0x701, ((0x101, 40, 4),)), 102: (2, 0x701, ((0x101, 0, 0),)),
+            103: (3, 0x701, ((0x401, 16, 4),)), 104: (4, 0x701, ((0x105, 16, 0),)),
+            105: (5, 0x701, ((1, 2, 0),)), 106: (6, 0x707, ((0x101, 40, 4), (1, 0, 0))),
+        })
+        for token, action, width, argument in ((101, 0x101, 40, 4), (102, 0x101, 40, 4),
+                                              (103, 0x401, 16, 4), (104, 0x105, 16, 0),
+                                              (105, 1, 2, 0)):
+            expected, = identities[token][2]
+            field = RecordDescriptor(action, width, 16, 8, 0, argument, token)
+            self.assertTrue(matches_aggregation_key(field, expected))
+            self.assertFalse(matches_aggregation_key(field._replace(size=width + 8), expected))
+            self.assertFalse(matches_aggregation_key(field._replace(arg=argument + 1), expected))
+        self.assertTrue(matches_aggregation_key(RecordDescriptor(1, 64, 56, 8, 0, 0, 106), identities[106][2][1]))
+
+    def test_json_joined_printa_orders_min_max_and_average_using_raw_native_values(self):
+        aggregations = Aggregations()
+        for variable, action, rows in (
+                (1, 0x702, ((11, (-5,), 2), (22, (7,), 1), (44, (0,), 4), (256, (-5,), 3))),
+                (2, 0x703, ((11, (9,), 1), (22, (4,), 2), (33, (-10,), 4), (44, (0,), 1))),
+                (3, 0x704, ((11, (2, -11), 7), (22, (2, -4), 2), (33, (1, 7), 1),
+                            (50, (0, 0), 5), (256, (4, -21), 9)))):
+            for key, words, divisor in rows:
+                aggregations.update(variable, [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)),
+                                               (action, struct.pack(f'<{len(words)}q', *words))], normal=divisor)
+
+        for variables, expected in (((1, 2, 3), [256, 11, 33, 44, 50, 22]),
+                                    ((3, 2, 1), [256, 11, 22, 44, 50, 33])):
+            descriptors = [RecordDescriptor(4, 8, 8 + index * 8, 8, 0, 0, 101)
+                           for index in range(len(variables))]
+            fields = [(4, struct.pack('<Q', variable)) for variable in variables]
+            action, *_ = event_fields(1, 32, descriptors, fields, None, None, aggregations=aggregations)
+            ordered = {row['keys'][0]['value']: dict(zip(variables, row['columns']))
+                       for row in action['joined_aggregations']}
+            self.assertEqual(list(ordered), expected)
+            self.assertEqual(ordered[33][1], dict(kind='aggregation', variable=1, operation='min',
+                                                  value=0, normalization=3, missing=True))
+            self.assertEqual(ordered[256][2], dict(kind='aggregation', variable=2, operation='max',
+                                                   value=0, missing=True))
+            self.assertEqual(ordered[44][3], dict(kind='aggregation', variable=3, operation='avg',
+                                                  count=0, sum=0, normalization=9, missing=True))
+            self.assertEqual(ordered[11][3], dict(kind='aggregation', variable=3, operation='avg',
+                                                  count=2, sum=-11, normalization=7))
+            self.assertFalse(ordered[50][3].get('missing', False))
+
+    def test_json_joined_printa_preserves_histogram_geometry_and_ranks_valid_deviations(self):
+        aggregations = Aggregations()
+        linear = 0x1000a0000f7bc
+
+        def update(variable, key, kind, words, divisor=1):
+            aggregations.update(variable, [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)),
+                                           (kind, struct.pack(f'<{len(words)}q', *words))], normal=divisor)
+
+        for key, moments in ((11, (1, 7, 49, 0)), (22, (2, 10, 100, 0)),
+                             (33, (2, -5, 17, 0)), (44, (3, 6, 14, 0))):
+            update(1, key, 0x706, moments, 2)
+        for key, index, value in ((11, 66, 1), (22, 63, 4), (33, 62, 2)):
+            buckets = [0] * 127
+            buckets[index] = value
+            update(2, key, 0x707, buckets, 7)
+        for key, index, value in ((11, 9, 4), (22, 1, 1), (44, 2, 1)):
+            buckets = [linear] + [0] * 12
+            buckets[index + 1] = value
+            update(3, key, 0x708, buckets, 3)
+
+        def printa(variables):
+            descriptors = [RecordDescriptor(4, 8, 8 + index * 8, 8, 0, 0, 101)
+                           for index in range(len(variables))]
+            fields = [(4, struct.pack('<Q', variable)) for variable in variables]
+            return event_fields(1, 8 + 8 * len(variables), descriptors, fields, None, None,
+                                aggregations=aggregations)[0]
+
+        for variables, order in (((1, 2, 3), [44, 11, 33, 22]), ((3, 2, 1), [33, 22, 44, 11])):
+            joined = printa(variables)['joined_aggregations']
+            cells = {row['keys'][0]['value']: dict(zip(variables, row['columns'])) for row in joined}
+            self.assertEqual(list(cells), order)
+            self.assertEqual(cells[11][1], dict(kind='aggregation', variable=1, operation='stddev',
+                                               count=1, sum=7, sum_squares=49, normalization=2))
+            self.assertEqual(cells[44][2], dict(kind='aggregation', variable=2, operation='quantize',
+                                               buckets=(0,) * 127, normalization=7, missing=True))
+            self.assertEqual(cells[33][3], dict(kind='aggregation', variable=3, operation='lquantize',
+                                               buckets=(linear,) + (0,) * 12, normalization=3, missing=True))
+            self.assertEqual(cells[11][3]['buckets'][10], 4)
+        aggregations.clear(1)
+        self.assertNotIn('joined_aggregations', printa((1, 2, 3)))
+        aggregations.truncate(1, 0)
+        self.assertNotIn('joined_aggregations', printa((1, 2, 3)))
+        update(1, 11, 0x706, (1, 7, 49, 0))
+        self.assertNotIn('joined_aggregations', printa((1, 2, 3)))
+
+    def test_json_aggregation_truncates_using_stock_signed_limits_and_raw_values(self):
+        def run(action, values, limit, width, truncate, late=()):
+            def aggregation_layout(action, extent):
+                return (24 + extent, [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                                     RecordDescriptor(1, 8, 16, 8, 0, 0, 0),
+                                     RecordDescriptor(action, extent, 24, 8, 0, 0, 0)])
+
+            def snapshot_data(values):
+                return b''.join(struct.pack('<I4xQQ', 1, 1, key)
+                                + struct.pack(f'<{len(words)}q', *words) for key, words in values)
+
+            def control(epid, argument, operand, width):
+                row = struct.pack('<I4xQ', epid, 1) + operand.to_bytes(width, 'little', signed=True)
+                return row.ljust(24, b'\0'), [RecordDescriptor(5, 8, 8, 8, 0, argument, epid),
+                                             RecordDescriptor(5, width, 16, width, 0, argument, epid)]
+
+            normal, normal_layout = control(1, truncate - 2, 100, 4)
+            trim, trim_layout = control(2, truncate, limit, width)
+            initial = snapshot_data(values[:2]) + struct.pack('<I4xQQq', 2, 2, 99, 1)
+            snapshots = {0: initial, 100_000_000: snapshot_data(values[2:]), 150_000_000: snapshot_data(late)}
+            dt = Mock(spec=Dtracep)
+            dt.handle, dt.sock = 1, Mock()
+            dt.enable.return_value = 1
+            dt.check.side_effect = Dtracep.check.__get__(dt)
+            dt.ioctl.side_effect = lambda command, _: (
+                0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+            dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+            layouts = {1: aggregation_layout(action, len(values[0][1]) * 8), 2: aggregation_layout(0x701, 8)}
+            dt.aggdesc.side_effect = lambda identifier, **_: layouts[identifier]
+            dt.eprobe.side_effect = lambda epid, **_: (40, 24, normal_layout if epid == 1 else trim_layout)
+            dt.probe.return_value = dict(id=40, provider='profile', module='', function='', name='tick-10hz')
+            now = 0
+
+            def snapshot(cpu, aggregation=False):
+                if cpu:
+                    return 0, b'', 0, 0
+                records = snapshots if aggregation else {0: normal, 100_000_000: trim}
+                return 0, records.get(now, b''), 0, 0
+
+            def sleep(seconds):
+                nonlocal now
+                now += round(seconds * 10**9)
+
+            dt.snapshot.side_effect = snapshot
+            output = StringIO()
+            with patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now), \
+                    patch('dtrace_script.time.sleep', side_effect=sleep):
+                self.assertEqual(trace(dt, Dof().image(), 0.15, output), 0)
+            rows = [row for row in map(json.loads, output.getvalue().splitlines()) if row['kind'] == 'aggregation']
+            self.assertEqual([row['value'] for row in rows if row['variable'] == 2], [1])
+            return {row['keys'][0]['value']: row for row in rows if row['variable'] == 1}
+
+        counts = [(2, (9,)), (256, (9,)), (11, (3,)), (22, (6,))]
+        for truncate in (64, 65):
+            for limit, width, expected in ((1, 1, {256}), (-2, 1, {11, 22}), (2, 2, {2, 256}),
+                                           (-3, 4, {2, 11, 22}), (0, 8, set()),
+                                           (-(1 << 63), 8, {2, 11, 22, 256})):
+                with self.subTest(truncate=truncate, limit=limit, width=width):
+                    selected = run(0x701, counts, limit, width, truncate)
+                    self.assertEqual(set(selected), expected)
+                    self.assertEqual({key: row['value'] for key, row in selected.items()},
+                                     {key: raw[0] for key, raw in counts if key in expected})
+                    if 256 in selected:
+                        self.assertEqual(selected[256]['normalization'], 100)
+            repopulated = run(0x701, counts, 1, 8, truncate, late=[(2, (1,))])
+            self.assertEqual(set(repopulated), {2, 256})
+            self.assertEqual(repopulated[2]['value'], 1)
+            self.assertNotIn('normalization', repopulated[2])
+
+        encoded = (2 << 48) | (3 << 32) | 0xfffffffe
+        histograms = [(11, (encoded, 0, 0, 4, 0, 0)), (22, (encoded, 0, 1, 1, 1, 0)),
+                      (33, (encoded, 0, 0, 0, 0, 2)), (44, (encoded, 0, 1, 0, 0, 0))]
+        for limit, expected in ((2, {11, 33}), (-2, {22, 44})):
+            selected = run(0x708, histograms, limit, 8, 65)
+            self.assertEqual({key: row['buckets'] for key, row in selected.items()},
+                             {key: list(raw) for key, raw in histograms if key in expected})
+
+        signed = [(1, (-5,)), (2, (1,)), (3, (2,))]
+        self.assertEqual(set(run(0x705, signed, -1, 4, 65)), {1})
+        self.assertEqual(set(run(0x705, signed, 1, 4, 65)), {3})
+
+        averages = [(33, (1, 7)), (256, (2, 7)), (2, (3, 11)),
+                    (11, (2, -6)), (44, (2, -7)), (50, (0, 0))]
+        for truncate in (64, 65):
+            for limit, expected in ((2, {33, 256}), (-1, {11}), (-3, {11, 44, 50})):
+                with self.subTest(avg_limit=limit, truncate=truncate):
+                    selected = run(0x704, averages, limit, 2, truncate)
+                    self.assertEqual({key: (row['count'], row['sum']) for key, row in selected.items()},
+                                     {key: words for key, words in averages if key in expected})
+                    if 33 in selected:
+                        self.assertEqual(selected[33]['normalization'], 100)
+
+        minimum, maximum = -(1 << 63), (1 << 63) - 1
+        boundaries = [(1, (-1, minimum)), (2, (1, minimum)), (3, (-1, maximum)),
+                      (4, (minimum, minimum)), (5, (1, maximum))]
+        self.assertEqual(set(run(0x704, boundaries, -3, 8, 65)), {1, 2, 3})
+        self.assertEqual(set(run(0x704, boundaries, 2, 8, 65)), {4, 5})
+
+        deviations = [(33, (1, 7, 49, 0)), (256, (2, -5, 17, 0)),
+                      (2, (2, -5, 25, 0)), (44, (2, 10, 100, 0))]
+        for truncate in (64, 65):
+            for limit, expected in ((2, {44, 256}), (-2, {2, 33}), (3, {2, 44, 256})):
+                with self.subTest(stddev_limit=limit, truncate=truncate):
+                    selected = run(0x706, deviations, limit, 2, truncate)
+                    self.assertEqual({key: (row['count'], row['sum'], row['sum_squares'])
+                                      for key, row in selected.items()},
+                                     {key: words[:3] for key, words in deviations if key in expected})
+                    if 256 in selected:
+                        self.assertEqual(selected[256]['normalization'], 100)
+
+        high_words = [(1, (2, -1, 1, maximum)), (2, (2, 1 << 50, 0, 1 << 36)),
+                      (3, (1, minimum, 0, 1 << 62))]
+        selected = run(0x706, high_words, 1, 8, 65)
+        self.assertEqual(set(selected), {1})
+        self.assertEqual(selected[1]['sum_squares'], (maximum << 64) | 1)
+        self.assertEqual(set(run(0x706, high_words, -1, 8, 65)), {3})
+        with self.assertRaisesRegex(DtraceError, 'requires positive sample counts'):
+            run(0x706, [(1, (0, 0, 0, 0)), (2, (1, 7, 49, 0))], 1, 8, 65)
+        with self.assertRaisesRegex(DtraceError, 'Invalid DTrace stddev aggregation moments'):
+            run(0x706, [(1, (1, 7, 0, 0)), (2, (1, 7, 49, 0))], 1, 8, 65)
+
+        def buckets(frequencies):
+            return tuple(frequencies.get(index, 0) for index in range(127))
+
+        quantized = [(33, buckets({66: 1})), (256, buckets({63: 4})), (11, buckets({63: 4})),
+                     (22, buckets({61: 1, 63: 1, 65: 1})), (44, buckets({64: -2}))]
+        for limit, expected in ((2, {33, 256}), (-2, {22, 44}), (3, {11, 33, 256}), (0, set())):
+            with self.subTest(quantize_limit=limit):
+                selected = run(0x707, quantized, limit, 2, 65)
+                self.assertEqual({key: row['buckets'] for key, row in selected.items()},
+                                 {key: list(raw) for key, raw in quantized if key in expected})
+                if 33 in selected:
+                    self.assertEqual(selected[33]['normalization'], 100)
+
+        wide_quantized = [(11, buckets({66: 1})), (22, buckets({124: 3})), (33, buckets({2: 3})),
+                          (44, buckets({2: 3, 63: 4, 124: 3})), (55, buckets({2: 2, 64: 512, 124: 2})),
+                          (66, buckets({63: 1}))]
+        self.assertEqual(set(run(0x707, wide_quantized, 2, 8, 65)), {22, 55})
+        self.assertEqual(set(run(0x707, wide_quantized, -4, 8, 65)), {11, 33, 44, 66})
+
+        linear_parameters = 0x1000a0000f7bc
+        linear = [(key, (linear_parameters,) + tuple(bins.get(index, 0) for index in range(12)))
+                  for key, bins in ((11, {9: 4}), (22, {1: 1 << 56}), (33, {1: -(1 << 56)}),
+                                    (44, {1: 63421 << 47, 2: -(63420 << 47)}),
+                                    (55, {1: 1 << 56, 2: 1 << 56}))]
+        for limit, expected in ((2, {22, 55}), (-2, {33, 44})):
+            selected = run(0x708, linear, limit, 8, 65)
+            self.assertEqual({key: row['buckets'] for key, row in selected.items()},
+                             {key: list(words) for key, words in linear if key in expected})
+
+        for control, frequencies in (('sum', {64: 1, 124: 1}), ('prefix', {2: 1, 64: 1, 124: 1}),
+                                     ('product', {84: (1 << 54) + 2})):
+            with self.subTest(inexact_operation=control):
+                inexact = [(1, buckets(frequencies)), (2, buckets({124: 1}))]
+                with self.assertRaisesRegex(DtraceError, r'quantize trunc\(\) comparison requires --formatter'):
+                    run(0x707, inexact, 1, 8, 65)
+        linear_base_one = (1 << 48) | (3 << 32) | 1
+        with self.assertRaisesRegex(DtraceError, r'lquantize trunc\(\) comparison requires --formatter'):
+            run(0x708, [(1, (linear_base_one, 0, (1 << 54) + 2, 0, 0, 0)),
+                        (2, (linear_base_one, 1, 1 << 54, 0, 0, 0))], 1, 8, 65)
+
+    def test_json_histogram_coalescing_wraps_native_signed_bucket_words(self):
+        minimum, maximum = -(1 << 63), (1 << 63) - 1
+        linear_parameters = 0x1000a0000f7bc
+        for action, prefix, bucket_count in ((0x707, (), 127), (0x708, (linear_parameters,), 12)):
+            with self.subTest(action=action):
+                reducer = Aggregations()
+                for counters in ((maximum, minimum, 3), (1, -1, -4)):
+                    words = (*prefix, *counters, *(0,) * (bucket_count - len(counters)))
+                    reducer.update(1, [(1, struct.pack('<Q', 1)), (1, struct.pack('<I', 11)),
+                                       (action, struct.pack(f'<{len(words)}q', *words))])
+                row, = reducer.results()
+                self.assertEqual(row['buckets'], (*prefix, minimum, maximum, -1, *(0,) * (bucket_count - 3)))
+
+    def test_json_mixed_stack_key_widths_follow_native_order_and_truncation(self):
+        def aggregate():
+            reducer = Aggregations()
+            for depth, tag, count in ((2, 9, 10), (2, 1, 2), (4, 5, 1), (4, 0, 6)):
+                stack = struct.pack('<QQ', 20, 0x81000200) + bytes((depth - 1) * 8)
+                width = len(stack)
+                layout = [RecordDescriptor(action, size, offset, 8, 0, argument, 0)
+                          for action, size, offset, argument in (
+                              (1, 8, 8, 0), (0x101, width, 16, depth), (1, 4, 16 + width, 0),
+                              (0x701, 8, 24 + width, 0))]
+                fields = [(1, struct.pack('<Q', 1)), (0x101, stack), (1, struct.pack('<I', tag)),
+                          (0x701, struct.pack('<q', count))]
+                reducer.update(depth, fields, descriptors=layout, normal=tag + 2)
+            return reducer
+
+        layout = [RecordDescriptor(4, 8, 8, 8, 0, 0, 1)]
+        fields = [(4, struct.pack('<Q', 1))]
+        reducer = aggregate()
+        for options, tags in (({}, [1, 9, 5, 0]), ({26: 1}, [1, 9, 5, 0]),
+                              ({24: 0, 26: 1}, [0, 5, 9, 1]), ({23: 0}, [1, 9, 0, 5]),
+                              ({23: 0, 26: 1}, [0, 1, 5, 9]), ({23: 0, 24: 0, 26: 1}, [9, 5, 1, 0])):
+            with self.subTest(options=options):
+                action, = event_fields(1, 16, layout, fields, None, None, runtime_options=options,
+                                       aggregations=reducer)
+                rows = action['aggregations']
+                self.assertEqual([row['keys'][1]['value'] for row in rows], tags)
+                self.assertTrue(all(row['keys'][0]['stack']['depth'] == (2 if tag in (1, 9) else 4)
+                                    and row['normalization'] == tag + 2 for row, tag in zip(rows, tags)))
+                self.assertEqual(reducer.ordered_rows(reducer.rows, AggregationOrder(options)), rows)
+        for limit, expected in ((1, {0}), (-1, {1}), (2, {0, 5}), (-2, {1, 9})):
+            reducer = aggregate()
+            reducer.truncate(1, limit)
+            self.assertEqual({row['keys'][1]['value'] for row in reducer.results()}, expected)
+
+    def test_json_mixed_widths_with_overlapping_record_extents_still_require_formatter(self):
+        reducer = Aggregations()
+        for width, key in ((2, b'\x01\0'), (4, b'\x01\0\0\0')):
+            layout = [RecordDescriptor(action, size, offset, 8, 0, 0, 0)
+                      for action, size, offset in ((1, 8, 8), (1, width, 16), (0x701, 8, 24))]
+            reducer.update(width, [(1, struct.pack('<Q', 1)), (1, key), (0x701, struct.pack('<q', 1))],
+                           descriptors=layout)
+        self.assertIsNone(reducer.printa_rows(1))
+        with self.assertRaisesRegex(DtraceError, 'mixed aggregation layouts requires --formatter'):
+            reducer.truncate(1, 1)
+        self.assertEqual(len(list(reducer.results())), 2)
+
+    def test_json_joined_mixed_stack_widths_use_native_offsets_and_missing_templates(self):
+        empty = {2: ('sum', ((0x101, 40), (1, 4)), (0,))}
+        reducer = Aggregations(describe_variable=empty.get)
+
+        def add(variable, depth, tag, count, normal):
+            stack = struct.pack('<QQ', 20, 0x81000200) + bytes((depth - 1) * 8)
+            width = len(stack)
+            opcode = 0x705 if variable == 2 else 0x701
+            layout = [RecordDescriptor(action, size, offset, 8, 0, argument, 0)
+                      for action, size, offset, argument in ((1, 8, 8, 0), (0x101, width, 16, depth),
+                          (1, 4, 16 + width, 0), (opcode, 8, 24 + width, 0))]
+            fields = [(1, struct.pack('<Q', variable)), (0x101, stack), (1, struct.pack('<I', tag)),
+                      (opcode, struct.pack('<q', count))]
+            reducer.update(variable, fields, descriptors=layout, normal=normal)
+
+        def event(variables, options):
+            layout = [RecordDescriptor(4, 8, 8 + index * 8, 8, 0, 0, 1)
+                      for index in range(len(variables))]
+            fields = [(4, struct.pack('<Q', variable)) for variable in variables]
+            action, *_ = event_fields(1, 8 + 8 * len(variables), layout, fields, None, None,
+                                      runtime_options=options, aggregations=reducer)
+            return action
+
+        def row_keys(rows):
+            return [(row['keys'][0]['stack']['depth'], row['keys'][1]['value']) for row in rows]
+
+        add(1, 2, 9, 10, 2)
+        add(1, 2, 1, 2, 4)
+        unseen = event((1, 2), {})['joined_aggregations']
+        self.assertEqual(row_keys(unseen), [(2, 1), (2, 9)])
+        self.assertEqual([row['columns'][1] for row in unseen],
+                         [dict(kind='aggregation', variable=2, operation='sum', value=0, missing=True)] * 2)
+        for row in ((1, 4, 5, 1, 3), (2, 2, 9, 7, 2), (2, 4, 5, 8, 6), (2, 4, 0, 6, 5)):
+            add(*row)
+        for variables, options, expected in (
+                ((1, 2), {}, [(2, 1), (2, 9), (4, 0), (4, 5)]),
+                ((2, 1), {}, [(2, 9), (2, 1), (4, 0), (4, 5)]),
+                ((1, 2), {25: 1}, [(2, 9), (2, 1), (4, 0), (4, 5)]),
+                ((1, 2), {23: 0, 26: 1}, [(4, 0), (2, 1), (4, 5), (2, 9)])):
+            with self.subTest(variables=variables, options=options):
+                rows = event(variables, options)['joined_aggregations']
+                self.assertEqual(row_keys(rows), expected)
+                self.assertTrue(all([cell['variable'] for cell in row['columns']] == list(variables) for row in rows))
+        rows = event((1, 2, 2), {})['joined_aggregations']
+        self.assertTrue(all(row['columns'][1] == row['columns'][2] for row in rows))
+        self.assertEqual(rows[0]['columns'][1]['normalization'], 5)
+        self.assertEqual(rows[2]['columns'][0]['normalization'], 3)
+        repeated = event((1, 2, 2), {25: 1})
+        self.assertNotIn('joined_aggregations', repeated)
+        self.assertEqual(repeated['value'], 1)
+        add(3, 2, 9, 10, 2)
+        add(3, 2, 1, 2, 4)
+        self.assertNotIn('joined_aggregations', event((1, 2, 3), {25: 1}))
+
+    def test_json_joined_skips_irrelevant_histogram_comparisons_and_keeps_precision_fallback(self):
+        linear = (1 << 48) | (3 << 32) | 1
+        counts = {64: 1, 124: 1}
+        tied_counts = {63: 1, 124: 1}
+        power_a = tuple(counts.get(index, 0) for index in range(127))
+        power_b = tuple(tied_counts.get(index, 0) for index in range(127))
+        linear_a = (linear, 0, (1 << 54) + 2, 0, 0, 0)
+        linear_b = (linear, 1, 1 << 54, 0, 0, 0)
+        layout = [RecordDescriptor(4, 8, 8, 8, 0, 0, 1), RecordDescriptor(4, 8, 16, 8, 0, 0, 1)]
+        fields = [(4, struct.pack('<Q', 1)), (4, struct.pack('<Q', 2))]
+
+        def add(reducer, variable, key, action, words):
+            data = struct.pack(f'<{len(words)}q', *words)
+            reducer.update(variable, [(1, struct.pack('<Q', variable)), (1, struct.pack('<Q', key)), (action, data)])
+
+        def event(reducer, options):
+            action, *_ = event_fields(1, 24, layout, fields, None, None, runtime_options=options,
+                                      aggregations=reducer)
+            return action
+
+        def keys(action):
+            return [row['keys'][0]['value'] for row in action['joined_aggregations']]
+
+        for opcode, first, second in ((0x707, power_a, power_b), (0x708, linear_a, linear_b)):
+            with self.subTest(action=opcode):
+                reducer = Aggregations()
+                for key, count, raw in ((11, 2, first), (22, 1, second)):
+                    add(reducer, 1, key, 0x701, (count,))
+                    add(reducer, 2, key, opcode, raw)
+                self.assertEqual(keys(event(reducer, {})), [22, 11])
+                self.assertEqual(keys(event(reducer, {23: 0})), [11, 22])
+                reverse = event(reducer, {23: 0, 24: 0, 25: 1})
+                self.assertEqual(keys(reverse), [22, 11])
+                self.assertEqual([row['columns'][1]['buckets'] for row in reverse['joined_aggregations']],
+                                 [second, first])
+                self.assertNotIn('joined_aggregations', event(reducer, {25: 1}))
+
+                add(reducer, 1, 22, 0x701, (1,))
+                self.assertNotIn('joined_aggregations', event(reducer, {}))
+                self.assertEqual(keys(event(reducer, {23: 0})), [11, 22])
+
+                reducer.truncate(2, 0)
+                for key in (11, 22):
+                    add(reducer, 2, key, opcode, first)
+                self.assertEqual(keys(event(reducer, {})), [11, 22])
+                self.assertEqual(keys(event(reducer, {25: 1})), [11, 22])
+
+        for action, invalid in ((0x707, power_a[:-1]), (0x708, linear_a[:-1]), (0x706, (0, 0, 0, 0))):
+            reducer = Aggregations()
+            add(reducer, 1, 11, 0x701, (1,))
+            add(reducer, 2, 11, action, invalid)
+            self.assertNotIn('joined_aggregations', event(reducer, {23: 0}))
+
+    def test_json_singleton_and_trunc_skip_unneeded_wide_histogram_ranks(self):
+        power_a = tuple(int(index in (64, 124)) for index in range(127))
+        power_b = tuple(int(index in (63, 124)) for index in range(127))
+        linear = ((1 << 48) | (3 << 32) | 1, 0, (1 << 54) + 2, 0, 0, 0)
+
+        def add(reducer, opcode, action, arg, key, words):
+            data = struct.pack(f'<{len(words)}q', *words)
+            desc = [RecordDescriptor(1, 8, 8, 8, 0, 0, 0), RecordDescriptor(action, len(key), 16, 8, 0, arg, 0),
+                    RecordDescriptor(opcode, len(data), 16 + len(key), 8, 0, 0, 0)]
+            reducer.update(1, [(1, struct.pack('<Q', 1)), (action, key), (opcode, data)], descriptors=desc)
+
+        for opcode, words in ((0x707, power_a), (0x708, linear)):
+            for limit, retained in ((-1, 11), (1, 22)):
+                with self.subTest(action=opcode, limit=limit):
+                    reducer = Aggregations()
+                    for key in (22, 11):
+                        add(reducer, opcode, 1, 0, struct.pack('<Q', key), words)
+                    self.assertEqual([row['keys'][0]['value'] for row in reducer.printa_rows(1)], [11, 22])
+                    reducer.truncate(1, limit)
+                    row, = reducer.results()
+                    self.assertEqual(row['keys'][0]['value'], retained)
+                    self.assertEqual(row['buckets'], words)
+
+        reducer = Aggregations()
+        stack = struct.pack('<QQ', 20, 0x81000200) + bytes(24)
+        add(reducer, 0x707, 0x101, 4, stack, power_a)
+        add(reducer, 0x707, 0x101, 2, stack[:24], power_b)
+        self.assertEqual([row['keys'][0]['stack']['depth'] for row in reducer.printa_rows(1)], [2, 4])
+        reducer.truncate(1, 1)
+        row, = reducer.results()
+        self.assertEqual(row['keys'][0]['stack']['depth'], 4)
+        self.assertEqual(row['buckets'], power_a)
+
+        reducer = Aggregations()
+        add(reducer, 0x707, 1, 0, struct.pack('<Q', 11), power_a)
+        add(reducer, 0x707, 1, 0, struct.pack('<Q', 22), power_b)
+        self.assertIsNone(reducer.printa_rows(1))
+        with self.assertRaisesRegex(DtraceError, 'comparison requires --formatter'):
+            reducer.truncate(1, 1)
+        self.assertEqual(len(list(reducer.results())), 2)
+
+    def test_json_scalar_count_merging_uses_native_wire_prefixes_and_latest_alias(self):
+        reducer = Aggregations()
+
+        def record(width, slot, count, *, normal=1):
+            fields = [(1, struct.pack('<Q', 1)), (1, slot[:width]), (0x701, struct.pack('<q', count))]
+            descriptors = [RecordDescriptor(action, size, offset, size, 0, 0, 0)
+                           for action, size, offset in ((1, 8, 8), (1, width, 16), (0x701, 8, 24))]
+            wire = struct.pack('<I4xQ', width, 1) + slot + fields[-1][1]
+            reducer.update(width, fields, descriptors=descriptors, normal=normal, wire_record=wire)
+
+        def counts():
+            return {row['keys'][0]['value']: row['value'] for row in reducer.results()}
+
+        small = struct.pack('<Q', 2)
+        padded = bytes.fromhex('0200ff0100000000')
+        wide_value, = struct.unpack('<I', padded[:4])
+        record(2, padded, 5, normal=7)
+        record(4, padded, 3)
+        self.assertEqual(counts(), {2: 8})
+        result, = reducer.results()
+        self.assertEqual(result['normalization'], 7)
+        reducer.truncate(1, 0)
+
+        record(4, small, 5)
+        record(4, padded, 8)
+        record(2, small, 3)
+        self.assertEqual(counts(), {2: 5, wide_value: 11})
+        reducer.truncate(1, -1)
+        record(2, small, 1)
+        self.assertEqual(counts(), {2: 6})
+        reducer.truncate(1, 0)
+
+        different_hash = bytes.fromhex('0200010000000000')
+        different_value, = struct.unpack('<I', different_hash[:4])
+        record(2, different_hash, 9)
+        record(4, different_hash, 1)
+        self.assertEqual(counts(), {2: 9, different_value: 1})
+        self.assertEqual([row['keys'][0]['value'] for row in reducer.printa_rows(1)], [different_value, 2])
+        key_first = reducer.printa_rows(1, order=AggregationOrder({23: 0}))
+        self.assertEqual([row['keys'][0]['value'] for row in key_first], [2, different_value])
+        reducer.truncate(1, 1)
+        self.assertEqual(counts(), {2: 9})
+        reducer.truncate(1, 0)
+        record(1, small, (1 << 63) - 1)
+        record(8, small, 1)
+        self.assertEqual(counts(), {2: -(1 << 63)})
+
+    def test_json_scalar_key_aliases_use_operation_specific_native_merges(self):
+        def add(reducer, opcode, width, key, words, *, value_offset=24):
+            data = struct.pack(f'<{len(words)}q', *words)
+            slot = key.to_bytes(8, 'little')
+            fields = [(1, struct.pack('<Q', 1)), (1, slot[:width]), (opcode, data)]
+            desc = [RecordDescriptor(action, size, offset, min(size, 8), 0, 0, 0)
+                    for action, size, offset in ((1, 8, 8), (1, width, 16), (opcode, len(data), value_offset))]
+            wire = struct.pack('<I4xQ', width, 1) + slot + bytes(value_offset - 24) + data
+            reducer.update(width, fields, descriptors=desc, wire_record=wire)
+
+        for opcode, first, second, equal, expected in (
+                (0x705, (5,), (-2,), (3,), {'value': 3}),
+                (0x702, (8,), (-5,), (-5,), {'value': -5}),
+                (0x703, (-9,), (4,), (4,), {'value': 4}),
+                (0x704, (2, 10), (1, -1), (1, 3), {'count': 3, 'sum': 9})):
+            for widths, order in (((2, 4), [1, 0]), ((4, 2), [0, 1])):
+                with self.subTest(action=opcode, widths=widths):
+                    reducer = Aggregations()
+                    add(reducer, opcode, widths[0], 1, first)
+                    add(reducer, opcode, widths[1], 1, second)
+                    merged, = reducer.results()
+                    self.assertEqual({field: merged[field] for field in expected}, expected)
+                    add(reducer, opcode, 4, 0, equal)
+                    self.assertEqual([row['keys'][0]['value'] for row in reducer.printa_rows(1)], order)
+                    reducer.truncate(1, 1)
+                    kept, = reducer.results()
+                    self.assertEqual(kept['keys'][0]['value'], order[-1])
+
+        minimum, maximum = -(1 << 63), (1 << 63) - 1
+        for opcode, first, second, expected in (
+                (0x705, (maximum,), (1,), {'value': minimum}),
+                (0x704, (maximum, minimum), (1, -1), {'count': minimum, 'sum': maximum})):
+            reducer = Aggregations()
+            add(reducer, opcode, 2, 1, first)
+            add(reducer, opcode, 4, 1, second)
+            merged, = reducer.results()
+            self.assertEqual({field: merged[field] for field in expected}, expected)
+
+        reducer = Aggregations()
+        add(reducer, 0x705, 2, 1, (5,))
+        add(reducer, 0x702, 4, 1, (-4,))
+        add(reducer, 0x705, 4, 1, (9,), value_offset=32)
+        self.assertEqual({(row['operation'], row['value']) for row in reducer.results()},
+                         {('sum', 5), ('min', -4), ('sum', 9)})
+
+    def test_json_native_structured_values_merge_across_scalar_key_widths(self):
+        linear = 0x1000a0000f7bc
+
+        def buckets(count, index, frequency):
+            return tuple(frequency if bucket == index else 0 for bucket in range(count))
+
+        def add(reducer, opcode, width, words, *, descriptor_arg=None):
+            data = struct.pack(f'<{len(words)}q', *words)
+            key = (1).to_bytes(8, 'little')
+            fields = [(1, struct.pack('<Q', 1)), (1, key[:width]), (opcode, data)]
+            arg = (words[0] if opcode == 0x708 else 0) if descriptor_arg is None else descriptor_arg
+            desc = [RecordDescriptor(1, 8, 8, 8, 0, 0, 0), RecordDescriptor(1, width, 16, width, 0, 0, 0),
+                    RecordDescriptor(opcode, len(data), 24, 8, 0, arg, 0)]
+            wire = struct.pack('<I4xQ', width, 1) + key + data
+            reducer.update(width, fields, descriptors=desc, wire_record=wire)
+
+        for widths in ((2, 4), (4, 2)):
+            for opcode, first, second, expected in (
+                    (0x707, buckets(127, 66, 1), buckets(127, 66, 3), {'buckets': buckets(127, 66, 4)}),
+                    (0x708, (linear, *buckets(12, 9, 4)), (linear, *buckets(12, 9, 3)),
+                     {'buckets': (linear, *buckets(12, 9, 7))}),
+                    (0x706, (2, 0, -1, 1), (1, 0, 1, 1), {'count': 3, 'sum': 0, 'sum_squares': 2 << 64})):
+                with self.subTest(action=opcode, widths=widths):
+                    reducer = Aggregations()
+                    add(reducer, opcode, widths[0], first)
+                    add(reducer, opcode, widths[1], second)
+                    merged, = reducer.results()
+                    self.assertEqual({field: merged[field] for field in expected}, expected)
+
+        for different, arg in ((linear + 1, linear + 1), (linear, linear + 1)):
+            reducer = Aggregations()
+            add(reducer, 0x708, 2, (linear, *buckets(12, 9, 4)))
+            add(reducer, 0x708, 4, (different, *buckets(12, 9, 3)), descriptor_arg=arg)
+            self.assertEqual(len(list(reducer.results())), 2)
+            self.assertIsNone(reducer.printa_rows(1))
+
+    def test_json_compound_numeric_keys_use_native_offsets_and_retained_padding(self):
+        aligned_short = ((16, 2), (20, 4))
+        aligned_wide = ((16, 4), (20, 4))
+        shifted_short = ((16, 2), (18, 2))
+        shifted_wide = ((16, 4), (20, 2))
+
+        def add(reducer, layout, slot, count, opcode=0x701):
+            data = struct.pack('<q', count)
+            value_offset = 16 + len(slot)
+            desc = [RecordDescriptor(1, 8, 8, 8, 0, 0, 0),
+                    *(RecordDescriptor(1, width, offset, width, 0, 0, 0) for offset, width in layout),
+                    RecordDescriptor(opcode, 8, value_offset, 8, 0, 0, 0)]
+            wire = struct.pack('<I4xQ', 1, 1) + slot + data
+            fields = [(field.action, wire[field.offset:field.offset + field.size]) for field in desc]
+            reducer.update(1, fields, descriptors=desc, wire_record=wire)
+
+        clear = bytes.fromhex('0100000002000000')
+        shifted = bytes.fromhex('0100020000000000')
+        signed_padding = bytes.fromhex('0100ff0102000000')
+        reducer = Aggregations()
+        add(reducer, aligned_wide, clear, 5)
+        add(reducer, aligned_wide, signed_padding, 8)
+        add(reducer, aligned_short, clear, 3)
+        self.assertEqual([row['value'] for row in reducer.results(native_order=True)], [5, 11])
+        reducer.truncate(1, -1)
+        add(reducer, aligned_short, clear, 1)
+        self.assertEqual([row['value'] for row in reducer.results()], [6])
+        reducer.truncate(1, 0)
+        add(reducer, aligned_short, clear, 5)
+        add(reducer, aligned_wide, clear, 3)
+        self.assertEqual([row['value'] for row in reducer.results()], [8])
+
+        reducer = Aggregations()
+        add(reducer, shifted_short, shifted, 5, 0x705)
+        add(reducer, shifted_wide, clear, 3, 0x705)
+        rows = reducer.printa_rows(1)
+        self.assertEqual([row['value'] for row in rows], [5, 3])
+        self.assertEqual([[key['value'] for key in row['keys']] for row in rows], [[1, 2], [1, 2]])
+
+        reducer = Aggregations()
+        zero_second = struct.pack('<Q', 1)
+        add(reducer, shifted_short, zero_second, 5)
+        add(reducer, shifted_wide, zero_second, 3)
+        add(reducer, shifted_wide, bytes(8), 1)
+        self.assertEqual([row['value'] for row in reducer.printa_rows(1)], [8, 1])
+        reducer.truncate(1, 1)
+        self.assertEqual([row['value'] for row in reducer.results()], [1])
 
     def test_switch_drains_begin_cpu_first_and_end_cpu_last(self):
         dt = Mock(spec=Dtracep)
@@ -1911,7 +3593,7 @@ class DtraceRuntimeTests(unittest.TestCase):
         snapshots[0] += struct.pack('<I4xQ4q', 4, 4, 1, 0, -1, 0)
         snapshots[1] += struct.pack('<I4xQ4q', 4, 4, 1, 0, 1, 0)
 
-        def run(aggpercpu):
+        def run(aggpercpu, *, use_native_merge=False):
             dt = Mock()
             dt.handle = 1
             dt.enable.return_value = 1
@@ -1925,7 +3607,8 @@ class DtraceRuntimeTests(unittest.TestCase):
             output = StringIO()
             with Formatter(Path(os.environ['DTRACE_FORMATTER']), aggpercpu=aggpercpu) as formatter, \
                     patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
-                trace(dt, Dof().image(), 1, output, formatter, aggpercpu=aggpercpu)
+                trace(dt, Dof().image(), 1, output, formatter, aggpercpu=aggpercpu,
+                      overrides={23: 0} if use_native_merge else None)
             return [row for row in map(json.loads, output.getvalue().splitlines()) if row['kind'] == 'aggregation']
 
         rows = run(True)
@@ -1933,10 +3616,11 @@ class DtraceRuntimeTests(unittest.TestCase):
         self.assertEqual([row['value'] for row in rows[:3]], [9, 2, -1])
         self.assertEqual(values, [[2, 3, 0, 4], [7, 0, 0, 0], [-5, 0, 0, 0]])
         self.assertEqual([slot['cpu'] for slot in rows[0]['per_cpu']], [0, 1, 2, 3])
-        self.assertEqual(rows[3]['sum_squares'], 1 << 64)
+        self.assertEqual(rows[3]['sum_squares'], 0)
         self.assertEqual([slot['sum_squares'] for slot in rows[3]['per_cpu']], [(1 << 64) - 1, 1, 0, 0])
-        self.assertEqual([{key: value for key, value in row.items() if key != 'per_cpu'} for row in rows],
-                         run(False))
+        combined = [{key: value for key, value in row.items() if key != 'per_cpu'} for row in rows]
+        self.assertEqual(combined, run(False))
+        self.assertEqual(combined, run(False, use_native_merge=True))
 
     def test_wrapped_ring_uses_first_probe_for_final_return_lookahead(self):
         dt = Mock()
@@ -2150,6 +3834,367 @@ class DtraceRuntimeTests(unittest.TestCase):
             dict(name='quiet', previous=0, value=1, native_previous=-2, native_value=1),
         ])
 
+    def test_setopt_pairs_operands_by_the_native_action_and_argument(self):
+        raw_name = b'aggrate'.ljust(16, b'\0')
+        raw_value = b'20hz'.ljust(16, b'\0')
+        scalar = RecordDescriptor(1, 4, 36, 4, 0, 0, 0)
+        for action in (74, 75):
+            with self.subTest(action=action):
+                name = RecordDescriptor(5, 16, 4, 4, 0, action, 10)
+                operand = RecordDescriptor(5, 16, 20, 4, 0, action, 11)
+                fields = [(5, raw_name), (5, raw_value), (1, struct.pack('<I', 41))]
+                settings, changes = {}, []
+                rows = event_fields(9, 40, [name, operand, scalar], fields, None, None,
+                                    runtime_options=settings, on_option=changes.append)
+                self.assertEqual(changes, [dict(name='aggrate', previous=100_000_000, value=50_000_000)])
+                self.assertEqual(rows[-1]['value'], 41)
+                for invalid in (operand._replace(action=1),
+                                operand._replace(arg=73),
+                                operand._replace(arg=action | (1 << 32))):
+                    settings = {}
+                    with self.assertRaisesRegex(DtraceError, 'Invalid DTrace setopt'):
+                        event_fields(9, 40, [name, invalid, scalar], fields, None, None, runtime_options=settings)
+                    self.assertEqual(settings, {})
+                with self.assertRaisesRegex(DtraceError, 'missing its value record'):
+                    event_fields(9, 20, [name], fields[:1], None, None, runtime_options={})
+
+    def test_setopt_runtime_integer_spellings_match_native_values(self):
+        layout = [RecordDescriptor(5, 32, 4, 4, 0, 75, 91), RecordDescriptor(5, 32, 36, 4, 0, 75, 91)]
+        for name, option, text, value, raw_value in (
+                ('quiet', 12, b' \t+017', 1, 15),
+                ('rawbytes', 20, b'-0', 1, 0),
+                ('flowindent', 11, b'Disabled', 0, -2),
+                ('stackindent', 19, b' +010', 8, None),
+                ('aggsortkeypos', 26, b' +0x2', 2, None),
+                ('quiet', 12, b'-18446744073709551615', 1, 1)):
+            with self.subTest(name=name, text=text):
+                fields = [(5, name.encode().ljust(32, b'\0')), (5, text.ljust(32, b'\0'))]
+                formatter, settings, callbacks = Mock(), {}, []
+                rows = event_fields(9, 68, layout, fields, None, formatter, runtime_options=settings,
+                                    on_option=callbacks.append)
+                self.assertEqual(settings, {option: value})
+                self.assertEqual(callbacks, [rows[0]['setopt']])
+                self.assertEqual(callbacks[0]['value'], value)
+                if raw_value is not None:
+                    self.assertEqual(callbacks[0]['native_value'], raw_value)
+                if name != 'flowindent':
+                    formatter.option.assert_called_once_with(option, value)
+
+    def test_invalid_dynamic_integer_reports_native_fault_without_changing_option(self):
+        layout = [RecordDescriptor(5, 32, 4, 4, 0, 74, 91), RecordDescriptor(5, 32, 36, 4, 0, 74, 91),
+                  RecordDescriptor(1, 4, 68, 4, 0, 0, 92)]
+        for text in (b'1_2', b'42 ', b'0b101', b'08', b'-1', b'9223372036854775808', b'18446744073709551616'):
+            with self.subTest(text=text):
+                fields = [(5, b'quiet'.ljust(32, b'\0')), (5, text.ljust(32, b'\0')), (1, struct.pack('<I', 23))]
+                settings, native, callbacks, faults = {12: 1}, {12: 7}, [], []
+                rows = event_fields(9, 72, layout, fields, None, None, runtime_options=settings,
+                                    on_option=callbacks.append, display_values=native, on_library_fault=faults.append)
+                self.assertEqual(settings, {12: 1})
+                self.assertEqual(native, {12: 7})
+                self.assertEqual(callbacks, [])
+                self.assertEqual(faults, [f'couldn\'t set option "quiet" to "{text.decode()}": '
+                                          'Invalid value for specified option'])
+                self.assertNotIn('setopt', rows[0])
+                self.assertEqual(rows[2]['value'], 23)
+
+    def test_active_compiler_setopt_matches_stock_callbacks_and_refusals(self):
+        cases = (
+            ('amin', 'Stable/Unstable/ISA/', True), ('amin', '', True),
+            ('amin', 'Stable//ISA', False), ('amin', 'Stable/Stable/ISA//', False),
+            ('late', 'dynamic', True), ('late', 'Dynamic', False),
+            ('linkmode', 'primary', True), ('linkmode', 'elf', False),
+            ('linktype', 'DoF', True), ('linktype', 'DoF ', False),
+            ('stdc', 't', True), ('stdc', 'T', False),
+            ('evaltime', 'postinit', True), ('evaltime', 'start', False),
+            ('iregs', ' +010tail', True), ('iregs', '0x8', False),
+            ('pgmax', '-0', True), ('pgmax', 'invalid', True), ('pgmax', '-3', False),
+            ('tregs', '9 ', True), ('tregs', '-1', False),
+            ('tree', '2147483647', True), ('tree', '', False),
+            ('lazyload', 'ignored', True), ('debug', '1', False),
+            ('cpppath', 'dir with spaces/cpp', True), ('ldpath', '', True),
+            ('define', 'COUNT=17', True), ('undef', 'COUNT', True),
+            ('incdir', 'include fixtures', True), ('libdir', 'library fixtures', True),
+            ('syslibdir', '', True),
+        )
+        for action in (74, 75):
+            layout = [RecordDescriptor(5, 32, 4, 4, 0, action, 91), RecordDescriptor(5, 32, 36, 4, 0, action, 91),
+                      RecordDescriptor(1, 4, 68, 4, 0, 0, 92)]
+            for name, text, accepted in cases:
+                with self.subTest(action=action, name=name, text=text):
+                    fields = [(5, name.encode().ljust(32, b'\0')), (5, text.encode().ljust(32, b'\0')),
+                              (1, struct.pack('<I', 23))]
+                    settings, callbacks, faults = {15: 50_000_000}, [], []
+                    formatter = Mock()
+                    rows = event_fields(9, 72, layout, fields, None, formatter, runtime_options=settings,
+                                        on_option=callbacks.append, on_library_fault=faults.append)
+                    self.assertEqual(settings, {15: 50_000_000})
+                    formatter.option.assert_not_called()
+                    self.assertEqual(rows[2]['value'], 23)
+                    if accepted:
+                        self.assertEqual(callbacks, [dict(name=name, previous=0, value=0)])
+                        self.assertEqual(rows[0]['setopt'], callbacks[0])
+                        self.assertEqual(faults, [])
+                    else:
+                        self.assertEqual(callbacks, [])
+                        self.assertNotIn('setopt', rows[0])
+                        self.assertEqual(faults, [f'couldn\'t set option "{name}" to "{text}": '
+                                                  'Invalid value for specified option'])
+
+    def test_active_version_setopt_preserves_known_and_legacy_starting_state(self):
+        conflict = 'Requested version conflicts with earlier setting'
+        unknown = 'Initial D language version is unknown for this capture'
+        sequences = (
+            ((1, 6, 2), (('1.4.1', None), ('1.6.1', conflict), ('01.003.', None),
+                        ('1.2.3', 'Requested version is not supported by compiler'),
+                        ('1.0x0', 'Version is not properly formatted or is too large'),
+                        ('1.3', None), ('1.2147483648.2147483648', None), ('1.1', conflict))),
+            (None, (('1.4.1', unknown), ('1.5', conflict), ('1.4', unknown),
+                    ('4294967297.0.0', None), ('1.1', conflict), ('1', None))),
+        )
+        for action in (74, 75):
+            layout = [RecordDescriptor(5, 32, 4, 4, 0, action, 91), RecordDescriptor(5, 32, 36, 4, 0, action, 91),
+                      RecordDescriptor(1, 4, 68, 4, 0, 0, 92)]
+            for initial, sequence in sequences:
+                version = ActiveCompilerVersion(initial)
+                settings = {15: 50_000_000}
+                for text, reason in sequence:
+                    with self.subTest(action=action, initial=initial, text=text):
+                        fields = [(5, b'version'.ljust(32, b'\0')), (5, text.encode().ljust(32, b'\0')),
+                                  (1, struct.pack('<I', 23))]
+                        callbacks, faults = [], []
+                        rows = event_fields(9, 72, layout, fields, None, None, runtime_options=settings,
+                                            compiler_version=version, on_option=callbacks.append,
+                                            on_library_fault=faults.append)
+                        self.assertEqual(settings, {15: 50_000_000})
+                        self.assertEqual(rows[2]['value'], 23)
+                        if reason == unknown:
+                            self.assertFalse(faults)
+                            self.assertFalse(callbacks)
+                            self.assertNotIn('setopt', rows[0])
+                            self.assertEqual(rows[0]['setopt_compatibility'],
+                                             dict(name='version', operand=text, message=unknown))
+                        elif reason:
+                            self.assertEqual(faults, [f'couldn\'t set option "version" to "{text}": {reason}'])
+                            self.assertFalse(callbacks)
+                            self.assertNotIn('setopt', rows[0])
+                        else:
+                            self.assertEqual(callbacks, [dict(name='version', previous=0, value=0)])
+                            self.assertEqual(rows[0]['setopt'], callbacks[0])
+                            self.assertFalse(faults)
+
+    def test_active_version_requires_a_complete_explicit_string_before_inferring_state(self):
+        for action in (74, 75):
+            state = ActiveCompilerVersion((1, 6, 2))
+
+            def replay(raw):
+                last = (36 + len(raw) + 3) & ~3
+                descriptors = [RecordDescriptor(5, 32, 4, 4, 0, action, 91),
+                               RecordDescriptor(5, len(raw), 36, 4, 0, action, 91),
+                               RecordDescriptor(1, 4, last, 4, 0, 0, 92)]
+                fields = [(5, b'version'.ljust(32, b'\0')), (5, raw), (1, struct.pack('<I', 41))]
+                faults = []
+                rows = event_fields(9, last + 4, descriptors, fields, None, None, runtime_options={},
+                                    on_library_fault=faults.append, compiler_version=state)
+                self.assertEqual(rows[2]['value'], 41)
+                return rows[0], faults
+
+            with self.subTest(action=action):
+                row, faults = replay(b'1.badprefix')
+                self.assertFalse(faults)
+                self.assertNotIn('setopt', row)
+                self.assertEqual((state.lowest, state.highest), ((1, 6, 2), (1, 6, 2)))
+                row, faults = replay(b'001.002.001')
+                self.assertFalse(faults)
+                self.assertNotIn('setopt', row)
+                self.assertIn('terminator', row['setopt_compatibility']['message'])
+                self.assertEqual((state.lowest, state.highest), ((1, 2, 0), (1, 6, 2)))
+                row, faults = replay(b'1.4.1'.ljust(16, b'\0'))
+                self.assertFalse(faults)
+                self.assertIn('unknown', row['setopt_compatibility']['message'])
+                row, faults = replay(b'1.1'.ljust(16, b'\0'))
+                self.assertFalse(faults)
+                self.assertEqual(row['setopt'], dict(name='version', previous=0, value=0))
+                self.assertEqual((state.lowest, state.highest), ((1, 1, 0), (1, 1, 0)))
+                row, faults = replay(bytes(8))
+                self.assertFalse(faults)
+                self.assertEqual(row['setopt'], dict(name='version', previous=0, value=0))
+                self.assertEqual((state.lowest, state.highest), ((1, 0, 0), (1, 0, 0)))
+                _, faults = replay(b'1.2.2'.ljust(16, b'\0'))
+                self.assertEqual(faults, ['couldn\'t set option "version" to "1.2.2": '
+                                          'Requested version conflicts with earlier setting'])
+
+    def test_active_preallocate_uses_a_bounded_local_allocation_and_halves_on_failure(self):
+        self.assertEqual(runtime_setting('preallocate', '4k'), (None, 0, None))
+        self.assertEqual(runtime_setting('preallocate', '1M'), (None, 0, None))
+        with patch('dtrace_script.bytearray', create=True, side_effect=(MemoryError(), bytearray(2048))) as allocate:
+            self.assertEqual(runtime_setting('preallocate', ' 0x4K'), (None, 0, None))
+            self.assertEqual(allocate.call_args_list, [call(4096), call(2048)])
+        with patch('dtrace_script.bytearray', create=True, side_effect=MemoryError) as allocate:
+            with self.assertRaisesRegex(CaptureOptionUnresolved, 'zero-size allocation'):
+                runtime_setting('preallocate', '512K')
+            self.assertEqual(allocate.call_args_list, [call(1 << bits) for bits in range(19, -1, -1)] + [call(0)])
+        with patch('dtrace_script.bytearray', create=True) as allocate:
+            for value in ('08', '4k ', '4 kb', '4K', ' K', '-1', '9007199254740992K', '18446744073709551616K'):
+                with self.subTest(value=value), self.assertRaisesRegex(DtraceError, 'Invalid value for specified option'):
+                    runtime_setting('preallocate', value)
+            allocate.assert_not_called()
+
+    def test_active_preallocate_retains_the_native_halving_sequence_above_the_host_bound(self):
+        cases = (('524289', (262144,)), ('513K', (262656, 131328)), ('1048577', (524288,)),
+                 ('4294967295', (524287,)), ('4G', (524287, 262143)),
+                 ('9223372036854775807', (524287,)), ('18014398509481984K', (0,)),
+                 ('18014398509481985K', (1024,)))
+        for text, sizes in cases:
+            attempts = [MemoryError()] * (len(sizes) - 1) + [bytearray(sizes[-1])]
+            with self.subTest(text=text), patch('dtrace_script.bytearray', create=True, side_effect=attempts) as allocate:
+                self.assertEqual(runtime_setting('preallocate', text), (None, 0, None))
+                self.assertEqual(allocate.call_args_list, [call(size) for size in sizes])
+
+    def test_active_setopt_does_not_report_an_unobserved_host_outcome(self):
+        for name, text, reason in (
+                ('ctypes', 'types.ctf', 'CTF file open result is unavailable'),
+                ('dtypes', 'types.ctf', 'CTF file open result is unavailable'),
+                ('ctypes', '', 'CTF file open result is unavailable'),
+                ('dtypes', '', 'CTF file open result is unavailable'),
+                ('preallocate', '', 'depends on CRT conversion'),
+                ('preallocate', 'K', 'depends on CRT conversion')):
+            descriptors = [RecordDescriptor(5, 32, 4, 4, 0, 74, 91), RecordDescriptor(5, 32, 36, 4, 0, 74, 91)]
+            fields = [(5, name.encode().ljust(32, b'\0')), (5, text.encode().ljust(32, b'\0'))]
+            callbacks = Mock()
+            with self.subTest(option=name, text=text), \
+                    patch('dtrace_script.bytearray', create=True) as allocate, patch('builtins.open') as open_file:
+                rows = event_fields(9, 68, descriptors, fields, None, None, runtime_options={}, on_option=callbacks)
+                result = rows[0]['setopt_compatibility']
+                self.assertEqual((result['name'], result['operand']), (name, text))
+                self.assertIn(reason, result['message'])
+                self.assertNotIn('setopt', rows[0])
+                callbacks.assert_not_called()
+                allocate.assert_not_called()
+                open_file.assert_not_called()
+
+    def test_active_preallocate_uses_only_recorded_operand_context(self):
+        cases = ((bytes(16), b'K', 0, 'fault'), (bytes(16), b'K', 4, 'adjacent bytes'),
+                 (bytes(16), b'\0', 0, 'CRT conversion'), (b'0000004096', b'\0', 0, 'terminator'),
+                 (bytes(8), b'\0', 0, 'accepted'))
+        for action in (74, 75):
+            for raw, preceding, gap, expected in cases:
+                name = b'preallocate'.ljust(31, b'\0') + preceding
+                offset = 36 + gap
+                end = (offset + len(raw) + 3) & ~3
+                descriptors = [RecordDescriptor(5, 32, 4, 4, 0, action, 91),
+                               RecordDescriptor(5, len(raw), offset, 4, 0, action, 91),
+                               RecordDescriptor(1, 4, end, 4, 0, 0, 92)]
+                fields = [(5, name), (5, raw), (1, struct.pack('<I', 41))]
+                faults, settings = [], {15: 50_000_000}
+                with self.subTest(action=action, outcome=expected), patch('dtrace_script.bytearray', create=True) as alloc:
+                    rows = event_fields(9, end + 4, descriptors, fields, None, None,
+                                        runtime_options=settings, on_library_fault=faults.append)
+                    if expected == 'accepted':
+                        alloc.assert_called_once_with(1)
+                        self.assertEqual(rows[0]['setopt'], dict(name='preallocate', previous=0, value=0))
+                        self.assertFalse(faults)
+                    else:
+                        alloc.assert_not_called()
+                        self.assertNotIn('setopt', rows[0])
+                        if expected == 'fault':
+                            self.assertEqual(faults, ['couldn\'t set option "preallocate" to "": '
+                                                      'Invalid value for specified option'])
+                        else:
+                            self.assertFalse(faults)
+                            self.assertIn(expected, rows[0]['setopt_compatibility']['message'])
+                self.assertEqual(settings, {15: 50_000_000})
+                self.assertEqual(rows[2]['value'], 41)
+
+    def test_active_ctf_setopt_with_omitted_operand_uses_native_filename_one(self):
+        for action in (74, 75):
+            descriptors = [RecordDescriptor(5, 32, 8, 8, 0, action, 91),
+                           RecordDescriptor(5, 8, 40, 8, 0, action, 91),
+                           RecordDescriptor(1, 4, 48, 4, 0, 0, 92)]
+            for name in ('ctypes', 'dtypes'):
+                fields = [(5, name.encode().ljust(32, b'\0')), (5, bytes(8)), (1, struct.pack('<I', 41))]
+                settings, callbacks, faults = {15: 50_000_000}, [], []
+                with self.subTest(action=action, name=name), patch('builtins.open') as open_file:
+                    rows = event_fields(9, 52, descriptors, fields, None, None, runtime_options=settings,
+                                        on_option=callbacks.append, on_library_fault=faults.append)
+                    open_file.assert_not_called()
+                self.assertEqual(rows[0]['setopt_compatibility'], dict(
+                    name=name, operand='1', message='Original host CTF file open result is unavailable in this capture'))
+                self.assertEqual(settings, {15: 50_000_000})
+                self.assertEqual(rows[2]['value'], 41)
+                self.assertFalse(callbacks)
+                self.assertFalse(faults)
+
+    def test_initial_language_version_applies_to_cli_capture(self):
+        with TemporaryDirectory() as directory:
+            dof = Path(directory) / 'program.dof'
+            dof.write_bytes(Dof().image())
+            args = ['dtrace_script.py', '--socket', '/unused', '--dof', str(dof),
+                    '--initial-language-version', '1.4.1']
+            dt = Mock(spec=Dtracep)
+            dt.handle, dt.sock = 1, Mock()
+            dt.enable.return_value = 1
+            dt.check.side_effect = Dtracep.check.__get__(dt)
+            dt.ioctl.side_effect = lambda command, _: (
+                0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+            dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+            layout = [RecordDescriptor(5, 16, 4, 4, 0, 74, 91), RecordDescriptor(5, 16, 20, 4, 0, 74, 91)]
+            event = struct.pack('<I', 1) + b'version'.ljust(16, b'\0') + b'1.4.1'.ljust(16, b'\0')
+            dt.eprobe.return_value = (10, len(event), layout)
+            dt.probe.return_value = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+            first = iter((event,))
+            dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                0, next(first, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+            output, ticks = StringIO(), iter((0, 0, 0, 0, 0, 1_000_000_000))
+            with patch.object(sys, 'argv', args), patch.object(sys, 'stdout', output), \
+                    patch('dtrace_script.Dtracep', return_value=dt), \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=lambda: next(ticks, 1_000_000_000)):
+                self.assertEqual(main(), 0)
+            row, = (row for row in map(json.loads, output.getvalue().splitlines()) if row['kind'] == 'event')
+            self.assertEqual(row['fields'][0]['setopt'], dict(name='version', previous=0, value=0))
+            args[-1] = '1.9'
+            errors = StringIO()
+            with patch.object(sys, 'argv', args), patch.object(sys, 'stderr', errors), \
+                    patch('dtrace_script.Dtracep') as target, self.assertRaises(SystemExit) as rejected:
+                main()
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn('--initial-language-version', errors.getvalue())
+            target.assert_not_called()
+
+    def test_host_companion_language_version_preserves_legacy_and_newer_compiler_metadata(self):
+        with TemporaryDirectory() as directory:
+            options = Path(directory) / 'host-options'
+            for metadata, expected in ((b'', None), (b'version=1.6.4\n', None), (b'version=1.6.2\n', (1, 6, 2))):
+                options.write_bytes(b'droptags\n' + metadata)
+                self.assertEqual(read_host_options(options), {'droptags'})
+                self.assertEqual(read_host_options(options, include_version=True), ({'droptags'}, expected))
+
+    def test_dynamic_rate_boundaries_preserve_signed_results_and_keep_faults_local(self):
+        layout = [RecordDescriptor(5, 32, 4, 4, 0, 75, 91), RecordDescriptor(5, 32, 36, 4, 0, 75, 91),
+                  RecordDescriptor(1, 4, 68, 4, 0, 0, 92)]
+        cases = [('0x1d', 29, None), ('-18446744073709551615ns', 1, None),
+                 ('9223372036854775807ns', (1 << 63) - 1, None), ('18446744073739552us', 30_000_384, None),
+                 ('9223372036854776us', -(1 << 63) + 192, None), ('18446744073709551us', -616, None)]
+        for text in ('08ms', '20 ms', '20ms ', '20fsec', '1.5ms', '-1ns', '9223372036854775808hz',
+                     '18446744073709551616ns'):
+            cases.append((text, None, f'couldn\'t set option "aggrate" to "{text}": '
+                                       'Invalid value for specified option'))
+        for text, expected, message in cases:
+            with self.subTest(text=text):
+                fields = [(5, b'aggrate'.ljust(32, b'\0')), (5, text.encode().ljust(32, b'\0')),
+                          (1, struct.pack('<I', 23))]
+                settings, callbacks, faults = {15: 80_000_000}, [], []
+                rows = event_fields(9, 72, layout, fields, None, None, runtime_options=settings,
+                                    on_option=callbacks.append, on_library_fault=faults.append)
+                self.assertEqual(rows[2]['value'], 23)
+                if message is not None:
+                    self.assertEqual(settings, {15: 80_000_000})
+                    self.assertEqual(callbacks, [])
+                    self.assertEqual(faults, [message])
+                else:
+                    self.assertEqual(settings, {15: expected})
+                    self.assertEqual(faults, [])
+                    self.assertEqual(callbacks, [dict(name='aggrate', value=expected, previous=80_000_000)])
+
     def test_option_callback_abort_honors_sdk_and_legacy_values(self):
         for callback_result in (-1, 1):
             with self.subTest(callback_result=callback_result):
@@ -2230,7 +4275,7 @@ class DtraceRuntimeTests(unittest.TestCase):
         dt.close.assert_called_once_with()
         dt.sock.close.assert_called_once_with()
 
-    def test_rawbytes_requires_a_formatter_to_change_display(self):
+    def test_initial_rawbytes_requires_a_formatter_to_change_display(self):
         self.assertEqual(trace_option('rawbytes=0'), (20, 1))
         self.assertEqual(trace_option('rawbytes=off'), (20, 0))
         self.assertEqual(verify_program(options_dof({20: (1 << 64) - 2}))[1], {20: 0})
@@ -2240,6 +4285,36 @@ class DtraceRuntimeTests(unittest.TestCase):
             trace(dt, Dof().image(), 1, StringIO(), overrides={20: 1})
         dt.hello.assert_not_called()
         dt.open.assert_not_called()
+
+    def test_json_only_capture_retains_active_display_option_outcomes(self):
+        option, _ = trace_option('stackindent=3')
+        for action in (74, 75):
+            with self.subTest(action=action):
+                layout, fields = [], []
+                offset = 4
+                changes = ((b'rawbytes', b'0'), (b'stackindent', b'3'), (b'stackindent', b'0b1'),
+                           (b'rawbytes', b'off'), (b'stackindent', b'unset'))
+                for cookie, operands in enumerate(changes, 81):
+                    for raw in operands:
+                        layout.append(RecordDescriptor(5, 16, offset, 4, 0, action, cookie))
+                        fields.append((5, raw.ljust(16, b'\0')))
+                        offset += 16
+                layout.append(RecordDescriptor(1, 4, offset, 4, 0, 0, 90))
+                fields.append((1, struct.pack('<I', 41)))
+                settings, display, callbacks, faults = {option: -2}, {}, [], []
+                rows = event_fields(9, offset + 4, layout, fields, None, None, runtime_options=settings,
+                                    display_values=display, on_option=callbacks.append, on_library_fault=faults.append)
+                self.assertEqual(callbacks, [
+                    dict(name='rawbytes', previous=None, value=1, native_previous=-2, native_value=0),
+                    dict(name='stackindent', previous=-2, value=3),
+                    dict(name='rawbytes', previous=1, value=0, native_previous=0, native_value=-2),
+                    dict(name='stackindent', previous=3, value=-2),
+                ])
+                self.assertEqual([row['setopt'] for row in rows if 'setopt' in row], callbacks)
+                self.assertEqual(faults, ['couldn\'t set option "stackindent" to "0b1": '
+                                          'Invalid value for specified option'])
+                self.assertEqual(rows[-1], dict(action=1, value=41))
+                self.assertEqual(settings, {option: -2, 20: 0})
 
     def test_destructive_option_preserves_the_stock_zero_valued_opt_in(self):
         self.assertEqual(trace_option('destructive'), (18, 0))
@@ -2274,15 +4349,59 @@ class DtraceRuntimeTests(unittest.TestCase):
                   RecordDescriptor(1, 4, 36, 4, 0, 0, 92)]
         fields = [(5, b'bufsize\0'.ljust(16, b'\0')), (5, b'4k\0'.ljust(16, b'\0')),
                   (1, struct.pack('<I', 23))]
-        with self.assertRaisesRegex(DtraceError, 'cannot change'):
+        with self.assertRaisesRegex(DtraceError, 'Operation illegal when tracing is active'):
             event_fields(9, 40, layout, fields, None, None, runtime_options={})
         report = Mock()
         settings = {}
         rows = event_fields(9, 40, layout, fields, None, None, runtime_options=settings,
                             on_library_fault=report)
-        report.assert_called_once_with("DTrace setopt() cannot change 'bufsize' during capture")
+        report.assert_called_once_with('couldn\'t set option "bufsize" to "4k": '
+                                       'Operation illegal when tracing is active')
         self.assertEqual(settings, {})
         self.assertEqual(rows[2]['value'], 23)
+
+    def test_default_cli_drains_records_after_a_library_setopt_fault(self):
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        fields = [RecordDescriptor(5, 16, 4, 4, 0, 74, 81),
+                  RecordDescriptor(5, 16, 20, 4, 0, 74, 81),
+                  RecordDescriptor(1, 4, 36, 4, 0, 0, 82)]
+        data = struct.pack('<I', 1) + b'bufsize'.ljust(16, b'\0') + b'4k'.ljust(16, b'\0') + struct.pack('<I', 41)
+        dt.eprobe.return_value = (10, len(data), fields)
+        dt.probe.return_value = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        packets = iter((data, b''))
+        dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+            0, next(packets, b'') if not cpu and not aggregation else b'', 0, 0)
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += round(seconds * 10**9)
+
+        with TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'capture.dof'
+            image.write_bytes(Dof().image())
+            argv = ['dtrace_script.py', '--socket', str(Path(temporary) / 'fixture.sock'),
+                    '--dof', str(image), '--seconds', '0.05']
+            out, err = StringIO(), StringIO()
+            with (patch.object(sys, 'argv', argv), patch.object(sys, 'stdout', out), patch.object(sys, 'stderr', err),
+                  patch('dtrace_script.Dtracep', return_value=dt),
+                  patch('dtrace_script.time.monotonic_ns', side_effect=lambda: now),
+                  patch('dtrace_script.time.sleep', side_effect=sleep)):
+                self.assertEqual(main(), 0)
+
+        event, summary = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual((event['kind'], event['fields'][-1]['value']), ('event', 41))
+        self.assertEqual((summary['kind'], summary['stop_reason'], summary['library_faults']), ('summary', 'timeout', 1))
+        self.assertEqual(err.getvalue(), 'dtrace: error on enabled probe ID 1 (ID 10: dtrace:::BEGIN): '
+                         'couldn\'t set option "bufsize" to "4k": Operation illegal when tracing is active\n')
+        self.assertNotIn(call(error_dof()), dt.enable.call_args_list)
+        dt.close.assert_called_once()
 
     def test_aggregate_sort_flags_and_positions_accept_stock_runtime_values(self):
         for name, option in (('aggsortkey', 23), ('aggsortrev', 24), ('aggsortpos', 25), ('aggsortkeypos', 26)):
@@ -2298,6 +4417,84 @@ class DtraceRuntimeTests(unittest.TestCase):
                         trace_option(f'{name}={invalid}')
         native = options_dof({23: 0, 24: 2**64 - 2, 25: 1, 26: 2**63 - 1})
         self.assertEqual(verify_program(native, options_only=True)[1], {23: 0, 24: -2, 25: 1, 26: 2**63 - 1})
+
+    def test_json_trace_applies_native_join_sort_options_at_each_action(self):
+        aggregation = [RecordDescriptor(action, width, offset, width, 0, 0, 0)
+                       for action, width, offset in ((1, 8, 8), (1, 4, 16), (1, 4, 20), (0x705, 8, 24))]
+        samples = ((3, 2, 4, 60, 1), (2, 3, 5, 40, 4), (1, 1, 1, 50, 2),
+                   (3, 1, 4, 60, 3), (1, 3, 4, 20, 3))
+        snapshot = b''.join(struct.pack('<I4xQIIq', variable, variable, first, second, value)
+                            for first, second, *values in samples for variable, value in enumerate(values, 1))
+        principal = bytearray(struct.pack('<I4x', 1))
+        layout = []
+
+        def statement(action, argument, fields):
+            group = len(layout) + 1
+            for raw in fields:
+                layout.append(RecordDescriptor(action, len(raw), len(principal), 8, 0, argument, group))
+                principal.extend(raw)
+
+        def printa(*variables):
+            statement(4, 0, [struct.pack('<Q', variable) for variable in variables])
+
+        def setopt(name, raw):
+            statement(5, 74, [value.encode().ljust(16, b'\0') for value in (name, raw)])
+
+        printa(1, 2, 3)
+        setopt('aggsortkeypos', '1')
+        setopt('aggsortkey', '0')
+        setopt('aggsortrev', '0')
+        printa(1, 2, 3)
+        printa(1)
+        setopt('aggsortkey', 'off')
+        printa(1, 2, 3)
+        setopt('aggsortrev', 'off')
+        printa(1, 2, 3)
+        setopt('aggsortpos', '2')
+        printa(1, 2, 3)
+
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.aggdesc.return_value = 32, aggregation
+        dt.eprobe.return_value = 40, len(principal), layout
+        dt.probe.return_value = dict(id=40, provider='dtrace', module='', function='', name='BEGIN')
+        dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+            0, (snapshot if aggregation else bytes(principal)) if cpu == 0 else b'', 0, 0)
+        output = StringIO()
+        with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+            result = trace(dt, Dof().image(), 1, output, overrides=dict([trace_option('aggsortpos=1')]))
+        self.assertEqual(result, 0)
+        sent = verify_program(dt.enable.call_args.args[0], options_only=True)[1]
+        self.assertTrue({23, 24, 25, 26}.isdisjoint(sent))
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        action, = [row for row in rows if row['kind'] == 'event']
+
+        def keys(group):
+            return [tuple(key['value'] for key in entry['keys']) for entry in group]
+
+        joins = [row['joined_aggregations'] for row in action['fields'] if 'joined_aggregations' in row]
+        value_first = [(1, 3), (2, 3), (1, 1), (3, 2), (3, 1)]
+        key_reverse = [(2, 3), (1, 3), (3, 2), (3, 1), (1, 1)]
+        tail_first = [(3, 2), (1, 1), (1, 3), (3, 1), (2, 3)]
+        self.assertEqual([keys(group) for group in joins],
+                         [value_first, key_reverse, list(reversed(value_first)), value_first, tail_first])
+        for group in joins:
+            self.assertTrue(all([cell['variable'] for cell in row['columns']] == [1, 2, 3] for row in group))
+        singleton, = [row['aggregations'] for row in action['fields'] if 'aggregations' in row]
+        self.assertEqual(keys(singleton), key_reverse)
+        final = [row for row in rows if row['kind'] == 'aggregation']
+        self.assertEqual([row['variable'] for row in final], [1] * 5 + [2] * 5 + [3] * 5)
+        self.assertEqual(keys(final[:5]), [(1, 1), (3, 1), (3, 2), (1, 3), (2, 3)])
+        self.assertEqual([row['setopt'] for row in action['fields'] if 'setopt' in row], [
+            dict(name='aggsortkeypos', previous=-2, value=1), dict(name='aggsortkey', previous=-2, value=0),
+            dict(name='aggsortrev', previous=-2, value=0), dict(name='aggsortkey', previous=0, value=-2),
+            dict(name='aggsortrev', previous=0, value=-2), dict(name='aggsortpos', previous=1, value=2),
+        ])
 
     @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
     def test_trace_emits_aggregation_snapshots_in_requested_native_order(self):
@@ -2459,6 +4656,753 @@ class DtraceRuntimeTests(unittest.TestCase):
         buffers, details = decode_hardware(raw, 4096)
         self.assertEqual(tuple(map(bytes, buffers)), (b'', b'', b'ABC', b''))
         self.assertEqual(details, dict(gaps=0, incomplete_cpus=[], cpu_bytes=[0, 0, 3, 0]))
+
+    def test_stackindent_accepts_64bit_range_unset_and_default_previous(self):
+        for spec, expected in (
+            ('stackindent=4294967296', (19, 4294967296)),
+            ('stackindent=4294967299', (19, 4294967299)),
+            ('stackindent=0x7fffffffffffffff', (19, (1 << 63) - 1)),
+            ('stackindent=unset', (19, -2)),
+            ('stackindent=off', (19, -2)),
+            ('stackindent=', (19, -2)),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(trace_option(spec), expected)
+        for invalid in ('stackindent=-1', 'stackindent=-2', 'stackindent=0x8000000000000000'):
+            with self.subTest(invalid=invalid), self.assertRaises(ArgumentTypeError):
+                trace_option(invalid)
+        self.assertEqual(verify_program(options_dof({19: (1 << 64) - 2}), options_only=True)[1], {19: -2})
+        self.assertEqual(verify_program(options_dof({19: (1 << 63) - 1}), options_only=True)[1],
+                         {19: (1 << 63) - 1})
+        with self.assertRaisesRegex(ValueError, 'stackindent exceeds the DTrace integer range'):
+            verify_program(options_dof({19: 1 << 63}), options_only=True)
+
+        for action in (74, 75):
+            with self.subTest(action=action):
+                layout = [RecordDescriptor(5, 32, 4, 4, 0, action, 1),
+                          RecordDescriptor(5, 32, 36, 4, 0, action, 1)]
+                settings, callbacks, faults = {}, [], []
+                formatter = Mock()
+                for operand in ('3', '4294967299', '9223372036854775807', '9223372036854775808', 'unset'):
+                    fields = [(5, b'stackindent'.ljust(32, b'\0')),
+                              (5, operand.encode().ljust(32, b'\0'))]
+                    event_fields(9, 68, layout, fields, None, formatter, runtime_options=settings,
+                                 on_option=callbacks.append, on_library_fault=faults.append)
+                self.assertEqual(callbacks, [
+                    dict(name='stackindent', previous=-2, value=3),
+                    dict(name='stackindent', previous=3, value=4294967299),
+                    dict(name='stackindent', previous=4294967299, value=(1 << 63) - 1),
+                    dict(name='stackindent', previous=(1 << 63) - 1, value=-2),
+                ])
+                self.assertEqual(faults, [
+                    'couldn\'t set option "stackindent" to "9223372036854775808": '
+                    'Invalid value for specified option',
+                ])
+                self.assertEqual(formatter.option.call_args_list, [
+                    call(19, 3), call(19, 4294967299), call(19, (1 << 63) - 1), call(19, -2),
+                ])
+
+    def test_active_compiler_atoi_overflow_reports_compatibility_without_fault(self):
+        overflows = ('2147483648', '+2147483648', '-2147483649', '99999999999999999999', '  0002147483648tail')
+        for action in (74, 75):
+            layout = [RecordDescriptor(5, 32, 4, 4, 0, action, 1),
+                      RecordDescriptor(5, 32, 36, 4, 0, action, 1),
+                      RecordDescriptor(1, 4, 68, 4, 0, 0, 2)]
+            for name in ('iregs', 'pgmax', 'tregs', 'tree'):
+                for operand in overflows:
+                    with self.subTest(action=action, name=name, operand=operand):
+                        fields = [(5, name.encode().ljust(32, b'\0')),
+                                  (5, operand.encode().ljust(32, b'\0')),
+                                  (1, struct.pack('<I', 41))]
+                        callbacks, faults = [], []
+                        rows = event_fields(9, 72, layout, fields, None, None, runtime_options={},
+                                            on_option=callbacks.append, on_library_fault=faults.append)
+                        self.assertEqual(callbacks, [])
+                        self.assertEqual(faults, [])
+                        self.assertNotIn('setopt', rows[0])
+                        self.assertEqual(rows[0]['setopt_compatibility']['name'], name)
+                        self.assertEqual(rows[0]['setopt_compatibility']['operand'], operand)
+                        self.assertIn('atoi range', rows[0]['setopt_compatibility']['message'])
+                        self.assertEqual(rows[2]['value'], 41)
+                for malformed in ('spam', '', ' +', '0x8'):
+                    with self.subTest(action=action, name=name, malformed=malformed):
+                        fields = [(5, name.encode().ljust(32, b'\0')),
+                                  (5, malformed.encode().ljust(32, b'\0')),
+                                  (1, struct.pack('<I', 41))]
+                        callbacks, faults = [], []
+                        rows = event_fields(9, 72, layout, fields, None, None, runtime_options={},
+                                            on_option=callbacks.append, on_library_fault=faults.append)
+                        self.assertNotIn('setopt_compatibility', rows[0])
+                        if name == 'pgmax':
+                            self.assertEqual(callbacks, [dict(name=name, previous=0, value=0)])
+                            self.assertEqual(faults, [])
+                        else:
+                            self.assertEqual(callbacks, [])
+                            self.assertEqual(faults, [
+                                f'couldn\'t set option "{name}" to "{malformed}": '
+                                'Invalid value for specified option',
+                            ])
+
+    def test_unterminated_setopt_strings_report_compatibility_for_all_options(self):
+        cases = (
+            (b'quiet'.ljust(16, b'\0'), b'0000000000'),
+            (b'stackindent'.ljust(16, b'\0'), b'0000000003'),
+            (b'aggrate'.ljust(16, b'\0'), b'000000010'),
+            (b'bufsize'.ljust(16, b'\0'), b'0000004096'),
+            (b'iregs'.ljust(16, b'\0'), b'0000000008'),
+            (b'quiet12345678901', b'1'.ljust(16, b'\0')),
+            (b'vers', b'1.4.1'.ljust(16, b'\0')),
+        )
+        for action in (74, 75):
+            for name_raw, val_raw in cases:
+                with self.subTest(action=action, name=name_raw, value=val_raw):
+                    last = (4 + len(name_raw) + len(val_raw) + 3) & ~3
+                    layout = [RecordDescriptor(5, len(name_raw), 4, 4, 0, action, 1),
+                              RecordDescriptor(5, len(val_raw), 4 + len(name_raw), 4, 0, action, 1),
+                              RecordDescriptor(1, 4, last, 4, 0, 0, 2)]
+                    fields = [(5, name_raw), (5, val_raw), (1, struct.pack('<I', 41))]
+                    settings, callbacks, faults = {}, [], []
+                    version = ActiveCompilerVersion((1, 6, 2))
+                    rows = event_fields(9, last + 4, layout, fields, None, None, runtime_options=settings,
+                                        on_option=callbacks.append, on_library_fault=faults.append,
+                                        compiler_version=version)
+                    self.assertEqual(settings, {})
+                    self.assertEqual(callbacks, [])
+                    self.assertEqual(faults, [])
+                    self.assertNotIn('setopt', rows[0])
+                    self.assertIn('terminator', rows[0]['setopt_compatibility']['message'])
+                    self.assertEqual(rows[2]['value'], 41)
+                    if name_raw == b'vers':
+                        self.assertEqual((version.lowest, version.highest), ((1, 4, 1), (1, 6, 2)))
+
+        # Omitted operands (<= 8 bytes) never inspect record bytes and stay accepted.
+        layout = [RecordDescriptor(5, 16, 4, 4, 0, 74, 1), RecordDescriptor(5, 8, 20, 8, 0, 74, 1)]
+        fields = [(5, b'stackindent'.ljust(16, b'\0')), (5, b'ABCDEFGH')]
+        settings, callbacks = {}, []
+        rows = event_fields(9, 28, layout, fields, None, None, runtime_options=settings,
+                            on_option=callbacks.append)
+        self.assertEqual(settings, {19: 1})
+        self.assertEqual(callbacks, [dict(name='stackindent', previous=-2, value=1)])
+        self.assertNotIn('setopt_compatibility', rows[0])
+
+    def test_trace_option_ascii_unit_guard_destructive_range_and_rate_units(self):
+        for invalid in ('aggsize=4\u212a', 'bufsize=4\u212a', 'strsize=4\u212a',
+                        'aggsize=k', 'bufsize=k', 'specsize=m', 'strsize=g'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                    ArgumentTypeError, 'Invalid value for specified option'):
+                trace_option(invalid)
+        for bad_rate in ('aggrate=20fsec', 'cleanrate=4\u212a'):
+            with self.subTest(bad_rate=bad_rate), self.assertRaisesRegex(
+                    ArgumentTypeError, 'Invalid DTrace interval'):
+                trace_option(bad_rate)
+        self.assertEqual(trace_option('aggsize=0k'), (3, 0))
+        self.assertEqual(trace_option('destructive=yes'), (18, 1))
+        self.assertEqual(trace_option('destructive=2'), (18, 2))
+        self.assertEqual(trace_option('destructive=0x7fffffffffffffff'), (18, (1 << 63) - 1))
+        self.assertEqual(verify_program(options_dof({18: 2}), options_only=True)[1], {18: 2})
+        self.assertEqual(verify_program(options_dof({18: (1 << 63) - 1}), options_only=True)[1],
+                         {18: (1 << 63) - 1})
+        with self.assertRaisesRegex(ValueError, 'Invalid DTrace destructive setting'):
+            verify_program(options_dof({18: 1 << 63}), options_only=True)
+
+    def test_system_handler_and_text_flush_ordering_stay_inert_by_default(self):
+        class RecordingStream:
+            def __init__(self, log):
+                self.log = log
+                self.parts = []
+
+            def write(self, chunk):
+                if chunk:
+                    self.parts.append(chunk)
+                    self.log.append(('write', chunk))
+                return len(chunk)
+
+            def flush(self):
+                self.log.append(('flush', ''.join(self.parts)))
+
+            def getvalue(self):
+                return ''.join(self.parts)
+
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        layout = [
+            RecordDescriptor(3, 4, 4, 4, 1, 0, 81),
+            RecordDescriptor(DTRACEACT_SYSTEM, 4, 8, 4, 2, 0, 82),
+            RecordDescriptor(3, 8, 16, 8, 3, 0, 83),
+        ]
+        event_data = struct.pack('<Iii4xQ', 1, 17, 41, 0)
+        formats = {1: b'before %d|', 2: b'echo %d', 3: b'|after'}
+
+        def make_dt():
+            dt = Mock(spec=Dtracep)
+            dt.handle, dt.sock = 1, Mock()
+            dt.enable.return_value = 1
+            dt.check.side_effect = Dtracep.check.__get__(dt)
+            dt.ioctl.side_effect = lambda command, _: (
+                0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+            dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+            dt.eprobe.return_value = (10, len(event_data), layout)
+            dt.probe.return_value = probe
+            dt.format_string.side_effect = formats.__getitem__
+            packets = iter((event_data, b''))
+            dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+            return dt
+
+        # Default (no system_handler): flushes text_output at system() boundary, never executes host shell.
+        log = []
+        stream = RecordingStream(log)
+        formatter = Mock()
+        formatter.render.side_effect = [(1, 'before 17|'), (1, '|after')]
+        formatter.render_system.return_value = (1, 'echo 41')
+        out = StringIO()
+        with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                patch('os.system', side_effect=AssertionError('os.system must never be called')), \
+                patch('subprocess.run', side_effect=AssertionError('subprocess.run must never be called')):
+            self.assertEqual(trace(make_dt(), Dof().image(), 1, out, formatter, text_output=stream), 0)
+        heading = f'{"CPU":>3} {"ID":>6} {"FUNCTION:NAME":>32}\n'
+        label = f'{0:3d} {10:6d} {":BEGIN":>32} '
+        self.assertEqual(log, [
+            ('write', heading + label),
+            ('write', 'before 17|'),
+            ('flush', heading + label + 'before 17|'),
+            ('write', '|after'),
+            ('write', '\n'),
+            ('write', '\n'),
+        ])
+        event, _ = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(event['fields'][1]['system']['command'], 'echo 41')
+
+        # With system_handler: invoked strictly after flush and before later actions; supports abort.
+        for abort_code in (None, -1, 1):
+            with self.subTest(abort_code=abort_code):
+                log = []
+                stream = RecordingStream(log)
+                received = []
+
+                def handler(row):
+                    log.append(('system', row['command']))
+                    received.append(row)
+                    return abort_code
+
+                formatter = Mock()
+                formatter.render.side_effect = [(1, 'before 17|'), (1, '|after')]
+                formatter.render_system.return_value = (1, 'echo 41')
+                dt = make_dt()
+                out = StringIO()
+                with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                    if abort_code is None:
+                        self.assertEqual(trace(dt, Dof().image(), 1, out, formatter,
+                                               text_output=stream, system_handler=handler), 0)
+                    else:
+                        with self.assertRaisesRegex(DtraceError, 'system callback requested abort'):
+                            trace(dt, Dof().image(), 1, out, formatter,
+                                  text_output=stream, system_handler=handler)
+                self.assertEqual(received, [dict(
+                    kind='system', cpu=0, epid=1, probe_id=10, probe=probe,
+                    format_hex=formats[2].hex(),
+                    records=[dict(value=41, raw_hex=struct.pack('<i', 41).hex())],
+                    command='echo 41',
+                )])
+                if abort_code is None:
+                    self.assertEqual(log[2:5], [
+                        ('flush', heading + label + 'before 17|'),
+                        ('system', 'echo 41'),
+                        ('write', '|after'),
+                    ])
+                else:
+                    self.assertEqual(log, [
+                        ('write', heading + label),
+                        ('write', 'before 17|'),
+                        ('flush', heading + label + 'before 17|'),
+                        ('system', 'echo 41'),
+                    ])
+                    self.assertEqual(out.getvalue(), '')
+                    dt.ioctl.assert_called_with(IOC_STOP, bytes(4))
+                    dt.close.assert_called_once_with()
+
+        # JSON-only mode (no formatter) still delivers system_handler without 'command'.
+        received = []
+        out = StringIO()
+        with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+            self.assertEqual(trace(make_dt(), Dof().image(), 1, out, system_handler=received.append), 0)
+        self.assertEqual(received, [dict(
+            kind='system', cpu=0, epid=1, probe_id=10, probe=probe,
+            format_hex=formats[2].hex(),
+            records=[dict(value=41, raw_hex=struct.pack('<i', 41).hex())],
+        )])
+
+    @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
+    def test_native_formatter_handles_64bit_stackindent_and_aggsort_options(self):
+        with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter:
+            stack = RecordDescriptor(0x101, 24, 8, 8, 0, 2, 0)
+            raw = struct.pack('<3Q', 0x10006, 0x81000109, 0)
+            for idx, (opt_val, spaces) in enumerate((
+                (4294967296, 0),
+                (4294967299, 3),
+                (8589934590, 2),
+                (-2, 14),
+            )):
+                formatter.option(19, opt_val)
+                text = formatter.render_stack(stack, raw, event=(9, idx))
+                self.assertEqual(text, '\n' + ' ' * spaces + '0x81000109\n')
+            for option in (23, 24, 25, 26):
+                formatter.option(option, (1 << 63) - 1)
+                formatter.option(option, -2)
+
+    @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
+    def test_native_formatter_renders_system_commands_with_strsize_and_symbols(self):
+        base = 0x81000250
+        with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter:
+            formatter.symbols([(base, base + 0x20, 'kernel', 'entry')])
+            cases = (
+                (256, b'echo hello world', [RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 1, 0, 1)],
+                 struct.pack('<I4xQ', 1, 0), 'echo hello world'),
+                (256, b'literal %% check', [RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 1, 0, 2)],
+                 struct.pack('<I4xQ', 1, 0), 'literal % check'),
+                (256, b'%%', [RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 1, 0, 3)],
+                 struct.pack('<I4xQ', 1, 0), '%'),
+                (256, b'cmd %d %s %a [%*d] [%.*s] %%', [
+                    RecordDescriptor(DTRACEACT_SYSTEM, 4, 4, 4, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 16, 8, 1, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 8, 24, 8, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 4, 32, 4, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 4, 36, 4, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 4, 40, 4, 1, 0, 4),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 8, 44, 1, 1, 0, 4),
+                ], (struct.pack('<Ii', 1, -42) + b'val\0tail'.ljust(16, b'\0')
+                    + struct.pack('<Qiii', base + 4, 6, 7, 4) + b'abcdef\0\0'),
+                 'cmd -42 val kernel`entry+0x4 [     7] [abcd] %'),
+                (16, b'command=%s-%d', [
+                    RecordDescriptor(DTRACEACT_SYSTEM, 16, 4, 1, 1, 0, 5),
+                    RecordDescriptor(DTRACEACT_SYSTEM, 4, 20, 4, 1, 0, 5),
+                ], struct.pack('<I', 1) + b'abcdefghijklmno\0' + struct.pack('<i', 99),
+                 'command=abcdefg'),
+                (1, b'nonempty %d', [RecordDescriptor(DTRACEACT_SYSTEM, 4, 4, 4, 1, 0, 6)],
+                 struct.pack('<Ii', 1, 7), ''),
+                (256, b'ab%ccd', [RecordDescriptor(DTRACEACT_SYSTEM, 4, 4, 4, 1, 0, 7)],
+                 struct.pack('<II', 1, 0), 'abcd'),
+            )
+            for strsize, pattern, layout, raw_buf, expected in cases:
+                with self.subTest(pattern=pattern, strsize=strsize):
+                    formatter.option(6, strsize)
+                    fields = [(d.action, raw_buf[d.offset:d.offset + d.size]) for d in layout]
+                    rows = event_fields(1, len(raw_buf), layout, fields, lambda _, p=pattern: p, formatter)
+                    self.assertEqual(rows[0]['system']['command'], expected)
+                    self.assertNotIn('text', rows[0])
+
+        # Verify trace() forwards strsize to Formatter and flushes text_output before system_handler.
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        layout = [
+            RecordDescriptor(3, 4, 4, 4, 1, 0, 10),
+            RecordDescriptor(DTRACEACT_SYSTEM, 4, 8, 4, 2, 0, 11),
+            RecordDescriptor(3, 8, 16, 8, 3, 0, 12),
+        ]
+        event_data = struct.pack('<Iii4xQ', 1, 17, 41, 0)
+        formats = {1: b'before %d|', 2: b'command=%d', 3: b'|after'}
+        dt = Mock(spec=Dtracep)
+        dt.handle, dt.sock = 1, Mock()
+        dt.enable.return_value = 1
+        dt.check.side_effect = Dtracep.check.__get__(dt)
+        dt.ioctl.side_effect = lambda command, _: (
+            0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+        dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+        dt.eprobe.return_value = (10, len(event_data), layout)
+        dt.probe.return_value = probe
+        dt.format_string.side_effect = formats.__getitem__
+        packets = iter((event_data, b''))
+        dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+            0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+
+        events = []
+        buffered_log = []
+        text = StringIO()
+        orig_flush = text.flush
+
+        def tracked_flush():
+            events.append(('flush', text.getvalue()))
+            orig_flush()
+
+        text.flush = tracked_flush
+        out = StringIO()
+        with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter, \
+                patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+            rc = trace(dt, Dof().image(), 1, out, formatter,
+                       overrides={6: 9, 12: 1},
+                       text_output=text,
+                       system_handler=lambda row: events.append(('system', row['command'])))
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [('flush', 'before 17|'), ('system', 'command=')])
+        self.assertEqual(text.getvalue(), 'before 17||after\n')
+
+        # Buffered mode (-B) formats system() safely without emitting buffered frames for it.
+        dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+            0, event_data if cpu == 0 and not aggregation else b'', 0, 0)
+        out2 = StringIO()
+        with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter, \
+                patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+            rc = trace(dt, Dof().image(), 1, out2, formatter,
+                       buffered_handler=buffered_log.append)
+        self.assertEqual(rc, 0)
+        event_row = next(row for row in map(json.loads, out2.getvalue().splitlines()) if row['kind'] == 'event')
+        self.assertEqual(event_row['fields'][1]['system']['command'], 'command=41')
+        self.assertTrue(all(item['record']['action'] != DTRACEACT_SYSTEM for item in buffered_log if item['record']))
+
+        # Ordinary render() still strictly refuses DTRACEACT_SYSTEM records.
+        with self.assertRaises(DtraceError), Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter:
+            formatter.render(b'echo hi', [RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 1, 0, 1)],
+                             struct.pack('<I4xQ', 1, 0))
+
+    def test_destructive_system_executes_host_shell_after_flush_and_ignores_nonzero_exit(self):
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        layout = [
+            RecordDescriptor(3, 4, 4, 4, 1, 0, 81),
+            RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 2, 0, 82),
+            RecordDescriptor(DTRACEACT_SYSTEM, 8, 16, 8, 3, 0, 83),
+            RecordDescriptor(3, 8, 24, 8, 4, 0, 84),
+        ]
+        event_data = struct.pack('<IiQQQ', 1, 17, 0, 0, 0)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            display_path = root / 'display.txt'
+            snapshot_path = root / 'snapshot.txt'
+            untouched_path = root / 'untouched.txt'
+            capture_cmd = f'cat {shlex.quote(str(display_path))} > {shlex.quote(str(snapshot_path))}'
+            touch_cmd = f'echo ran > {shlex.quote(str(untouched_path))}'
+            formats = {1: b'before %d|', 2: capture_cmd.encode(), 3: b'exit 7', 4: b'|after'}
+
+            def make_dt(override_formats=None):
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.ioctl.side_effect = lambda command, _: (
+                    0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.eprobe.return_value = (10, len(event_data), layout)
+                dt.probe.return_value = probe
+                dt.format_string.side_effect = (override_formats or formats).__getitem__
+                packets = iter((event_data, b''))
+                dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                    0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+                return dt
+
+            # With destructive (-w / option 18) + formatter: flushes display.txt before executing,
+            # ignores nonzero exit status (exit 7), and completes following printf("|after").
+            formatter = Mock()
+            formatter.render.side_effect = [(1, 'before 17|'), (1, '|after')]
+            formatter.render_system.side_effect = [(1, capture_cmd), (1, 'exit 7')]
+            out = StringIO()
+            with display_path.open('w', encoding='utf-8') as display, \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                rc = trace(make_dt(), Dof().image(), 1, out, formatter,
+                           overrides={18: 0, 12: 1}, text_output=display)
+            self.assertEqual(rc, 0)
+            self.assertEqual(snapshot_path.read_text(encoding='utf-8'), 'before 17|')
+            self.assertEqual(display_path.read_text(encoding='utf-8'), 'before 17||after\n')
+            event_row = next(row for row in map(json.loads, out.getvalue().splitlines()) if row['kind'] == 'event')
+            self.assertEqual(event_row['fields'][1]['system']['command'], capture_cmd)
+            self.assertEqual(event_row['fields'][2]['system']['command'], 'exit 7')
+
+            # Shell spawn failure (OSError -> stock system() == -1) aborts consumption and stops target.
+            dt_err = make_dt()
+            formatter_err = Mock()
+            formatter_err.render.side_effect = [(1, 'before 17|'), (1, '|after')]
+            formatter_err.render_system.side_effect = [(1, capture_cmd), (1, 'exit 7')]
+            with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                    patch('dtrace_script.subprocess.run', side_effect=OSError(2, 'No such shell')):
+                with self.assertRaisesRegex(DtraceError, 'DTrace system\\(\\) failed'):
+                    trace(dt_err, Dof().image(), 1, StringIO(), formatter_err,
+                          overrides={18: 0, 12: 1}, text_output=StringIO())
+            dt_err.ioctl.assert_called_with(IOC_STOP, bytes(4))
+            dt_err.close.assert_called_once_with()
+
+            # Safety boundary: inert without -w, inert without --formatter even with -w,
+            # inert in offline event_fields() even with destructive option, and overridable by system_handler.
+            safe_formats = {1: b'before %d|', 2: touch_cmd.encode(), 3: b'exit 7', 4: b'|after'}
+            for label, kwargs in (
+                ('no_destructive', dict(formatter=Mock(), overrides={12: 1}, text_output=StringIO())),
+                ('destructive_no_formatter', dict(formatter=None, overrides={18: 0})),
+                ('destructive_custom_handler', dict(formatter=Mock(), overrides={18: 0},
+                                                    system_handler=lambda _: 0)),
+            ):
+                with self.subTest(label=label):
+                    if kwargs['formatter'] is not None:
+                        kwargs['formatter'].render.side_effect = [(1, 'before 17|'), (1, '|after')]
+                        kwargs['formatter'].render_system.side_effect = [(1, touch_cmd), (1, 'exit 7')]
+                    with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                            patch('dtrace_script.subprocess.run',
+                                  side_effect=AssertionError('host shell must stay inert')):
+                        self.assertEqual(trace(make_dt(safe_formats), Dof().image(), 1, StringIO(), **kwargs), 0)
+                    self.assertFalse(untouched_path.exists())
+
+            offline_fmt = Mock()
+            offline_fmt.render.side_effect = [(1, 'before 17|'), (1, '|after')]
+            offline_fmt.render_system.side_effect = [(1, touch_cmd), (1, 'exit 7')]
+            fields = [(d.action, event_data[d.offset:d.offset + d.size]) for d in layout]
+            with patch('dtrace_script.subprocess.run',
+                       side_effect=AssertionError('offline decode must stay inert')):
+                rows = event_fields(1, len(event_data), layout, fields, safe_formats.get,
+                                    offline_fmt, runtime_options={18: 0})
+            self.assertEqual(rows[1]['system']['command'], touch_cmd)
+            self.assertFalse(untouched_path.exists())
+
+            # Malformed system() format aborts before flush and executes 0 host commands.
+            bad_formats = {1: b'before %d|', 2: b'bad\0format', 3: b'exit 7', 4: b'|after'}
+            bad_fmt = Mock()
+            bad_fmt.render.side_effect = [(1, 'before 17|')]
+            flush_spy = Mock()
+            bad_stream = StringIO()
+            bad_stream.flush = flush_spy
+            with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                    patch('dtrace_script.subprocess.run',
+                          side_effect=AssertionError('malformed system() must not execute')):
+                with self.assertRaisesRegex(DtraceError, 'Invalid DTrace system'):
+                    trace(make_dt(bad_formats), Dof().image(), 1, StringIO(), bad_fmt,
+                          overrides={18: 0, 12: 1}, text_output=bad_stream)
+            flush_spy.assert_not_called()
+
+    @unittest.skipUnless(os.getenv('DTRACE_FORMATTER'), 'requires the built native libdtrace formatter')
+    def test_native_formatter_destructive_system_executes_clamped_command_and_flushes(self):
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            display_path = root / 'display.txt'
+            snapshot_path = root / 'snapshot.txt'
+            clamped_marker = root / 'clamped.txt'
+            ignored_marker = root / 'truncated_tail.txt'
+
+            # 1. Real dtrace-format renders %s/%d command; -w flushes display_path before shell runs,
+            #    continues past nonzero exit status (exit 9), and appends "|after".
+            src_arg = str(display_path).encode() + b'\0'
+            dst_arg = str(snapshot_path).encode() + b'\0'
+            src_len = (len(src_arg) + 7) & ~7
+            dst_len = (len(dst_arg) + 7) & ~7
+            off_dst = 8 + src_len
+            off_exit = off_dst + dst_len
+            off_after = off_exit + 8
+            total_size = off_after + 8
+            layout = [
+                RecordDescriptor(3, 4, 4, 4, 1, 0, 10),
+                RecordDescriptor(DTRACEACT_SYSTEM, src_len, 8, 1, 2, 0, 11),
+                RecordDescriptor(DTRACEACT_SYSTEM, dst_len, off_dst, 1, 2, 0, 11),
+                RecordDescriptor(DTRACEACT_SYSTEM, 4, off_exit, 4, 3, 0, 12),
+                RecordDescriptor(3, 8, off_after, 8, 4, 0, 13),
+            ]
+            event_data = bytearray(total_size)
+            struct.pack_into('<Ii', event_data, 0, 1, 17)
+            event_data[8:8 + len(src_arg)] = src_arg
+            event_data[off_dst:off_dst + len(dst_arg)] = dst_arg
+            struct.pack_into('<i', event_data, off_exit, 9)
+            formats = {1: b'before %d|', 2: b'cat %s > %s', 3: b'exit %d', 4: b'|after'}
+
+            def make_dt(ev_layout, ev_bytes, ev_formats):
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.ioctl.side_effect = lambda command, _: (
+                    0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.eprobe.return_value = (10, len(ev_bytes), ev_layout)
+                dt.probe.return_value = probe
+                dt.format_string.side_effect = ev_formats.__getitem__
+                packets = iter((bytes(ev_bytes), b''))
+                dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                    0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+                return dt
+
+            with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter, \
+                    display_path.open('w', encoding='utf-8') as display, \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                rc = trace(make_dt(layout, event_data, formats), Dof().image(), 1, StringIO(), formatter,
+                           overrides={18: 0, 12: 1}, text_output=display)
+            self.assertEqual(rc, 0)
+            self.assertEqual(snapshot_path.read_text(encoding='utf-8'), 'before 17|')
+            self.assertEqual(display_path.read_text(encoding='utf-8'), 'before 17||after\n')
+
+            # 2. strsize clamping truncates command before host shell execution (tail never runs);
+            #    strsize=1 clamps to empty string "" and still succeeds cleanly.
+            prefix_cmd = f'touch {clamped_marker}'
+            full_cmd = f'{prefix_cmd}; touch {ignored_marker}'
+            clamp_layout = [RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 1, 0, 20)]
+            clamp_bytes = struct.pack('<I4xQ', 1, 0)
+            clamp_formats = {1: full_cmd.encode()}
+            with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter, \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                rc = trace(make_dt(clamp_layout, clamp_bytes, clamp_formats), Dof().image(), 1, StringIO(),
+                           formatter, overrides={18: 0, 6: len(prefix_cmd) + 1})
+            self.assertEqual(rc, 0)
+            self.assertTrue(clamped_marker.exists())
+            self.assertFalse(ignored_marker.exists())
+
+            empty_out = StringIO()
+            with Formatter(Path(os.environ['DTRACE_FORMATTER'])) as formatter, \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                rc = trace(make_dt(clamp_layout, clamp_bytes, clamp_formats), Dof().image(), 1, empty_out,
+                           formatter, overrides={18: 0, 6: 1})
+            self.assertEqual(rc, 0)
+            self.assertFalse(ignored_marker.exists())
+            empty_event = next(row for row in map(json.loads, empty_out.getvalue().splitlines())
+                               if row['kind'] == 'event')
+            self.assertEqual(empty_event['fields'][0]['system']['command'], '')
+
+    def test_live_mid_trace_ctf_setopt_opens_files_reports_faults_and_stays_offline_safe(self):
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing_dir = root / 'existing_dir'
+            existing_dir.mkdir()
+            readonly_file = root / 'readonly.ctf'
+            readonly_file.write_bytes(b'readonly')
+            readonly_file.chmod(0o444)
+            try:
+                for action in (74, 75):
+                    for name in ('ctypes', 'dtypes'):
+                        with self.subTest(action=action, name=name):
+                            first_path = root / f'{name}-{action}-first.ctf'
+                            second_path = root / f'{name}-{action}-second.ctf'
+                            second_path.write_bytes(b'preserved-bytes')
+                            missing_path = root / 'missing_parent' / f'{name}.ctf'
+
+                            steps = [
+                                (str(first_path), None),
+                                (str(second_path), None),
+                                (str(missing_path), os.strerror(errno.ENOENT)),
+                                (str(existing_dir), os.strerror(errno.EISDIR)),
+                                ('', os.strerror(errno.ENOENT)),
+                            ]
+                            if os.geteuid() != 0:
+                                steps.append((str(readonly_file), os.strerror(errno.EACCES)))
+
+                            ctf = ActiveCtfFiles()
+                            opened_fds = []
+                            try:
+                                for path_text, expected_err in steps:
+                                    encoded = path_text.encode('utf-8')
+                                    extent = max(32, (len(encoded) + 8) & ~7)
+                                    layout = [
+                                        RecordDescriptor(5, 32, 4, 4, 0, action, 1),
+                                        RecordDescriptor(5, extent, 36, 4, 0, action, 1),
+                                        RecordDescriptor(1, 4, 36 + extent, 4, 0, 0, 2),
+                                    ]
+                                    fields = [
+                                        (5, name.encode().ljust(32, b'\0')),
+                                        (5, encoded.ljust(extent, b'\0')),
+                                        (1, struct.pack('<I', 41)),
+                                    ]
+                                    settings, callbacks, faults = {15: 50_000_000}, [], []
+                                    prior_fd = ctf.fds[name]
+                                    rows = event_fields(
+                                        9, 40 + extent, layout, fields, None, None,
+                                        runtime_options=settings, on_option=callbacks.append,
+                                        on_library_fault=faults.append, ctf_files=ctf,
+                                    )
+                                    self.assertEqual(settings, {15: 50_000_000})
+                                    self.assertEqual(rows[2]['value'], 41)
+                                    self.assertNotIn('setopt_compatibility', rows[0])
+                                    if expected_err is None:
+                                        self.assertEqual(callbacks, [dict(name=name, previous=0, value=0)])
+                                        self.assertEqual(rows[0]['setopt'], callbacks[0])
+                                        self.assertEqual(faults, [])
+                                        self.assertIsNotNone(ctf.fds[name])
+                                        self.assertNotEqual(ctf.fds[name], prior_fd)
+                                        opened_fds.append(ctf.fds[name])
+                                        if prior_fd is not None:
+                                            with self.assertRaises(OSError):
+                                                os.fstat(prior_fd)
+                                    else:
+                                        self.assertEqual(callbacks, [])
+                                        self.assertNotIn('setopt', rows[0])
+                                        self.assertEqual(faults, [
+                                            f'couldn\'t set option "{name}" to "{path_text}": {expected_err}',
+                                        ])
+                                        self.assertEqual(ctf.fds[name], prior_fd)
+                                self.assertTrue(first_path.exists())
+                                self.assertEqual(second_path.read_bytes(), b'preserved-bytes')
+                            finally:
+                                last_fd = ctf.fds[name]
+                                ctf.close()
+                                self.assertIsNone(ctf.fds[name])
+                                if last_fd is not None:
+                                    with self.assertRaises(OSError):
+                                        os.fstat(last_fd)
+
+                # Live trace() enables ActiveCtfFiles by default, delivers DTRACEFLT_LIBRARY on error,
+                # retains subsequent TRACE values, and closes fds on exit; ctf_outputs=False stays inert.
+                live_ok = root / 'trace-live.ctf'
+                live_bad = root / 'no-such-dir' / 'trace-bad.ctf'
+                offline_path = root / 'offline-untouched.ctf'
+
+                def build_event(pairs):
+                    buf = bytearray(struct.pack('<I', 1))
+                    layout = []
+                    for opt_name, val_text in pairs:
+                        encoded = val_text.encode('utf-8')
+                        extent = max(32, (len(encoded) + 8) & ~7)
+                        layout.append(RecordDescriptor(5, 32, len(buf), 4, 0, 74, len(layout) + 1))
+                        buf.extend(opt_name.encode().ljust(32, b'\0'))
+                        layout.append(RecordDescriptor(5, extent, len(buf), 4, 0, 74, len(layout)))
+                        buf.extend(encoded.ljust(extent, b'\0'))
+                    layout.append(RecordDescriptor(1, 4, len(buf), 4, 0, 0, 99))
+                    buf.extend(struct.pack('<I', 77))
+                    return bytes(buf), layout
+
+                def make_dt(ev_bytes, ev_layout):
+                    dt = Mock(spec=Dtracep)
+                    dt.handle, dt.sock = 1, Mock()
+                    dt.enable.return_value = 1
+                    dt.check.side_effect = Dtracep.check.__get__(dt)
+                    dt.ioctl.side_effect = lambda command, _: (
+                        0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                    dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                    dt.eprobe.return_value = (10, len(ev_bytes), ev_layout)
+                    dt.probe.return_value = probe
+                    packets = iter((ev_bytes, b''))
+                    dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                        0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+                    return dt
+
+                live_bytes, live_layout = build_event([('ctypes', str(live_ok)), ('dtypes', str(live_bad))])
+                out, faults_out, callbacks = StringIO(), StringIO(), []
+                with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                    rc = trace(make_dt(live_bytes, live_layout), Dof().image(), 1, out,
+                               option_handler=callbacks.append, library_fault_output=faults_out)
+                self.assertEqual(rc, 0)
+                self.assertTrue(live_ok.exists())
+                self.assertEqual(len(callbacks), 1)
+                self.assertEqual((callbacks[0]['name'], callbacks[0]['previous'], callbacks[0]['value']),
+                                 ('ctypes', 0, 0))
+                self.assertIn(f'couldn\'t set option "dtypes" to "{live_bad}": {os.strerror(errno.ENOENT)}',
+                              faults_out.getvalue())
+                event_row, summary = map(json.loads, out.getvalue().splitlines())
+                self.assertEqual(event_row['fields'][-1]['value'], 77)
+                self.assertEqual(summary['library_faults'], 1)
+
+                # Deterministic EACCES verification regardless of effective UID (e.g. root in Docker).
+                perm_bytes, perm_layout = build_event([('ctypes', str(readonly_file))])
+                perm_faults = StringIO()
+                with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                        patch('dtrace_script.os.open',
+                              side_effect=PermissionError(errno.EACCES, os.strerror(errno.EACCES))):
+                    rc = trace(make_dt(perm_bytes, perm_layout), Dof().image(), 1, StringIO(),
+                               library_fault_output=perm_faults)
+                self.assertEqual(rc, 0)
+                self.assertIn(f'couldn\'t set option "ctypes" to "{readonly_file}": {os.strerror(errno.EACCES)}',
+                              perm_faults.getvalue())
+
+                # Offline/saved-capture replay boundary: ctf_outputs=False & default event_fields() never touch disk.
+                off_bytes, off_layout = build_event([('ctypes', str(offline_path))])
+                off_out = StringIO()
+                with patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)):
+                    rc = trace(make_dt(off_bytes, off_layout), Dof().image(), 1, off_out, ctf_outputs=False)
+                self.assertEqual(rc, 0)
+                self.assertFalse(offline_path.exists())
+                off_event = next(row for row in map(json.loads, off_out.getvalue().splitlines())
+                                 if row['kind'] == 'event')
+                self.assertIn('CTF file open result', off_event['fields'][0]['setopt_compatibility']['message'])
+            finally:
+                readonly_file.chmod(0o644)
 
 
 if __name__ == '__main__':

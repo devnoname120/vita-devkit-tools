@@ -155,6 +155,23 @@ class RegisteredPackageTests(unittest.TestCase):
             self.assertEqual(list(outcome['results']), [SECOND, THIRD])
             self.assertEqual(outcome['unattempted'], [DEFAULT])
 
+    def test_cli_uninstall_defaults_to_180_second_timeout(self):
+        from package_targets import main as package_main
+
+        recorded = []
+
+        def fake_execute(plan, paths, timeout):
+            recorded.append((plan['operation'], timeout, len(paths)))
+            return dict(plan, success=True, results={}, unattempted=[])
+
+        with (patch('package_targets.execute_plan', side_effect=fake_execute),
+              patch('sys.stdout', StringIO())):
+            rc = package_main(['--registry', str(self.registry), '--execute',
+                               '--socket', str(self.sockets[DEFAULT]),
+                               'uninstall', 'GAMX00001'])
+        self.assertEqual(rc, 0)
+        self.assertEqual(recorded, [('uninstall', 180, 1)])
+
 
 if __name__ == '__main__':
     unittest.main()

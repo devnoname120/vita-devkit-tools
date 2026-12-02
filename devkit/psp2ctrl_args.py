@@ -1,4 +1,4 @@
-"""Tokenize psp2ctrl's trimmed interactive command line."""
+"""Tokenize Windows command lines used by the PSP2 SDK."""
 
 # String.Trim() applies the managed whitespace set before CommandLineToArgvW.
 MANAGED_SPACE = (
@@ -9,7 +9,17 @@ MANAGED_SPACE = (
 
 
 def split_sdk_args(line):
-    text = line.strip(MANAGED_SPACE).partition('\0')[0]
+    return _split_windows_args(line.strip(MANAGED_SPACE))
+
+
+def split_load_process_args(line):
+    # LoadProcessEx supplies a program name for CommandLineToArgvW, then
+    # forwards only the arguments. It passes the BSTR without trimming it.
+    return _split_windows_args('fake.exe ' + line)[1:]
+
+
+def _split_windows_args(line):
+    text = line.partition('\0')[0]
     if not text:
         return []
     # The first argument has the separate program-name grammar.

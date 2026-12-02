@@ -6,8 +6,9 @@ import stat
 import struct
 import tempfile
 import time
+from types import SimpleNamespace
 
-from arm_step import instruction_bytes
+from arm_step import NOP_ENCODINGS, instruction_bytes
 from dbgp import DbgpError
 
 
@@ -233,6 +234,8 @@ def load_memory(port, arguments):
 
 
 def nop_instructions(port, arguments, registers):
+    if arguments[:1] == ['--elf']:
+        return mapped_nop_instructions(port, arguments)
     mode = arguments[-1] if arguments and arguments[-1] in ('arm', 'thumb') else None
     if mode:
         arguments = arguments[:-1]
@@ -261,7 +264,6 @@ def nop_instructions(port, arguments, registers):
     if begin % (2 if thumb else 4) or begin + count * (2 if thumb else 4) > ADDRESS_SPACE:
         raise ValueError('Invalid aligned instruction range')
 
-    replacements = {(False, 4): b'\x00\xf0\x20\xe3', (True, 2): b'\x00\xbf', (True, 4): b'\xaf\xf3\x00\x80'}
     finished = written = 0
     while finished < count:
         start = begin + written
@@ -271,13 +273,13 @@ def nop_instructions(port, arguments, registers):
             if not thumb:
                 instructions = min(count - finished, PAGE_SIZE // 4)
                 port.read(start, 4 * instructions)
-                patch.extend(replacements[False, 4] * instructions)
+                patch.extend(NOP_ENCODINGS[False, 4] * instructions)
             else:
                 while finished + instructions < count and len(patch) <= PAGE_SIZE - 2:
                     raw = instruction_bytes(port.read, start + len(patch), thumb)
                     if len(patch) + len(raw) > PAGE_SIZE:
                         break
-                    patch.extend(replacements[True, len(raw)])
+                    patch.extend(NOP_ENCODINGS[True, len(raw)])
                     instructions += 1
             port.write(start, bytes(patch))
         except (DbgpError, EOFError, OSError, ValueError) as error:
@@ -286,3 +288,96 @@ def nop_instructions(port, arguments, registers):
         finished += instructions
         written += len(patch)
     return dict(pid=port.pid, address=begin, end=begin + written, mode=mode, instructions=finished, bytes=written)
+
+
+def nop_module_layout(port, elf, text_base, address, fingerprint):
+    """Find the application's stopped DBGP module and match its ELF load layout."""
+    from process_snapshot import snapshot
+
+    processes = [row for row in snapshot(port.pipe, events=port.events) if row['pid'] == port.pid]
+    if len(processes) != 1 or processes[0]['state'] != 'debug_suspended' or 'attached' not in processes[0]['attribute_names']:
+        raise ValueError('An ELF-mapped NOP requires an attached, debug-suspended process')
+    process, = processes
+    modules = list(port.module_records())
+    selected = [(module, segment) for module in modules for segment in module['segments']
+                if segment['attributes'] & 1 and segment['start'] == text_base
+                and text_base <= address < text_base + segment['size']]
+    if len(selected) != 1:
+        raise ValueError('The requested text base does not identify a unique executable DBGP module segment')
+    (module, text), = selected
+    segments = [segment for segment in module['segments'] if segment['size']]
+    loads = [load for load in elf.loads if load.memsz]
+    if len(segments) != len(loads):
+        raise ValueError('ELF load segments disagree with the native module layout')
+    for load, segment in zip(loads, segments):
+        # Vita packaging can append module and import records to the linked
+        # text. The verified code interval stays within the ELF's file bytes.
+        if segment['attributes'] & 7 != load.flags & 7 or segment['size'] < load.memsz:
+            raise ValueError('ELF load segments disagree with the native module layout')
+    text_load = loads[segments.index(text)]
+    linked_entry = elf.entry & ~1
+    native_entry = process['entry'] & ~1
+    if (not text_load.address <= linked_entry < text_load.address + text_load.filesz
+            or text_base + linked_entry - text_load.address != native_entry):
+        raise ValueError('The native process entry does not agree with the supplied ELF relocation')
+    native_fingerprint = module['fingerprint']
+    if ((fingerprint and fingerprint != native_fingerprint)
+            or (process['fingerprint'] and process['fingerprint'] != native_fingerprint)):
+        raise ValueError('The supplied ELF and native application module fingerprints disagree')
+    others = [(segment['start'], segment['start'] + segment['size'])
+              for item in modules for segment in item['segments'] if segment is not text and segment['size']]
+    observed_layout = tuple((segment['start'], segment['size'], segment['attributes']) for segment in segments)
+    return (module['uid'], text_base + text_load.filesz, text_load.address - text_base,
+            (native_fingerprint, observed_layout), others)
+
+
+def mapped_nop_instructions(port, arguments):
+    from core_disassembly import CodeMemory, DisassemblyStream, verified_nop_plan
+    from parse_core import Elf, sdk_elf_fingerprint
+
+    if len(arguments) not in (5, 6) or arguments[2] != '--text-base':
+        raise ValueError('Expected monitor nop-instructions --elf FILE --text-base BASE ADDRESS [COUNT]')
+    path = Path(arguments[1])
+    text_base, address = map(number, arguments[3:5])
+    count = number(arguments[5]) if len(arguments) == 6 else 1
+    DisassemblyStream.check_count(count)
+    if not 0 <= text_base < ADDRESS_SPACE or text_base & 3 or not 0 <= address < ADDRESS_SPACE:
+        raise ValueError('Expected a 32-bit text base and instruction address')
+    with path.open('rb') as stream:
+        header = stream.read(18)
+    if len(header) != 18:
+        raise ValueError(f'{path}: incomplete ELF header')
+    kind, = struct.unpack_from('<H', header, 16)
+    elf = Elf(path, kind)
+    fingerprint = sdk_elf_fingerprint(path, kind)
+    begin = address & ~1
+    layout = nop_module_layout(port, elf, text_base, begin, fingerprint)
+    module, end, bias, _, others = layout
+    symbols = SimpleNamespace(ranges=[(text_base, end, bias)])
+    memory = CodeMemory(port, (), mapping_only=True, loaded_symbols=[(elf, symbols)])
+
+    # Read at most one DBGP memory window at a time. A Thumb selection may
+    # require reading its mapped prefix to prove the instruction boundary.
+    limit = min(end, begin + count * 4)
+    cache_at, cache = 0, b''
+
+    def read_code(at, size):
+        nonlocal cache_at, cache
+        if not cache_at <= at < at + size <= cache_at + len(cache):
+            if at + size > limit:
+                raise ValueError(f'Instruction leaves the selected code extent at {at:#010x}')
+            cache_at, cache = at, port.read(at, min(READ_SIZE, limit - at))
+        return cache[at - cache_at:at - cache_at + size]
+
+    plan = verified_nop_plan(memory, address, count, read_code, source='live')
+    if any(start < plan['end'] and begin < stop for start, stop in others):
+        raise ValueError('The NOP selection overlaps another native module segment')
+    if plan['bytes']:
+        if nop_module_layout(port, elf, text_base, begin, fingerprint) != layout:
+            raise ValueError('The native module layout changed before the NOP write')
+        if port.read(begin, plan['bytes']) != bytes.fromhex(plan['original_hex']):
+            raise ValueError('The verified instructions changed before the NOP write')
+        port.write(begin, bytes.fromhex(plan['replacement_hex']))
+    return dict(pid=port.pid, address=begin, end=plan['end'], mode='elf', instructions=count, bytes=plan['bytes'],
+                module=module, text_base=text_base, original_hex=plan['original_hex'],
+                replacement_hex=plan['replacement_hex'])

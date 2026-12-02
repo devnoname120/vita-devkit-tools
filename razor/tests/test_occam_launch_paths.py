@@ -91,15 +91,15 @@ class OccamLaunchPathTests(unittest.TestCase):
                 return ((opened, 'ok loadp open queued 0') if opened_loader
                         else (closed, 'ok loadp closed queued 0'))
 
-            with patch('managed_target.TargetRegistry') as registry, \
+            with patch('managed_target.TargetRegistry.get', return_value=registered) as get_target, \
                     patch('managed_target.NetworkLink', return_value=link) as network, \
                     patch('managed_target.execute_power', side_effect=power), \
                     patch('managed_target.subprocess.Popen', side_effect=connect_host), \
                     patch('managed_target.connect', side_effect=loader_ready), patch('pathlib.Path.is_socket', return_value=True):
-                registry.return_value.get.return_value = registered
                 with capture_socket(args) as socket:
                     self.assertEqual(socket.name, 'control.sock')
                     operations.append('launch')
+            get_target.assert_called_once_with('Kit')
             self.assertEqual(operations, ['reboot', 'open host', 'LOADP closed', 'LOADP open', 'launch'])
             network.assert_called_once_with('fixture', 8541)
             link.registered_unit.assert_called_once_with('test-hardware', 7)
@@ -163,9 +163,11 @@ class OccamLaunchPathTests(unittest.TestCase):
         for listen, frames, present, hooks in cases:
             with self.subTest(listen=listen, frames=frames, present=present), TemporaryDirectory() as directory:
                 output = Path(directory, 'trace.raw')
+                maps = Path(directory, 'maps')
                 args = SimpleNamespace(output=output, socket=Path(directory, 'control'), listen=listen, frames=frames,
-                                       listen_timeout=3, runtime_maps=None, screenshots=None, event_buffer=None,
-                                       pid=0x10009, mib=1, mode='pc-sample', wrap=False, seconds=1)
+                                       listen_timeout=3, runtime_maps=maps, screenshots=None, event_buffer=None,
+                                       pid=0x10009, mib=1, mode='pc-sample', wrap=False, seconds=1,
+                                       arm_config=(0, 0, 1200))
                 calls = []
                 client = Mock()
                 client.words.side_effect = [(333,), (0, 128, 0)]
@@ -174,7 +176,9 @@ class OccamLaunchPathTests(unittest.TestCase):
                 client.wait.side_effect = lambda *_: calls.append('capture') or 'elapsed'
                 client.stop.side_effect = lambda: calls.append('stop') or True
                 client.download.side_effect = lambda out, size, **_: out.write(bytes(size))
-                control = Mock(hooks={'title-start': 4} if present else {})
+                control = Mock(pid=args.pid, hooks={'title-start': 4} if present else {})
+                control.modules.return_value = [(b'app', [(1, 0x81000000, 16)])]
+                control.read.return_value = bytes(16)
                 control.begin.side_effect = lambda *opts: calls.append(('arm', *opts))
                 control.run.side_effect = lambda: calls.append('resume')
 
@@ -200,9 +204,14 @@ class OccamLaunchPathTests(unittest.TestCase):
                 if listen == 'all' and not present:
                     self.assertEqual(calls, ['prepare', *hooks])
                     self.assertFalse(output.exists())
+                    self.assertFalse(maps.exists())
                 else:
                     self.assertEqual(calls, ['prepare', *hooks, pamp.START, 'resume', 'capture', 'stop'])
                     self.assertEqual(output.read_bytes(), bytes(128))
+                    manifest = json.loads((maps / 'run.json').read_text())
+                    self.assertEqual(manifest['ptm_config'],
+                                     dict(etmcr=0, mode=6, timestamp_period=0, counter_period=1200))
+                    self.assertEqual(client.configure.call_args.kwargs['arm_config'], args.arm_config)
                 self.assertEqual('ScePerf is absent' in diagnostics.getvalue(), not present)
 
     def test_staged_sampling_self_can_export_without_an_elf_or_decoder(self):

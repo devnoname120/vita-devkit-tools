@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'profile'))
-from dtrace_script import abort_for_host_core, main, trace_option, watch_target_exit
+from dtrace_script import DTRACEACT_SYSTEM, abort_for_host_core, main, trace_option, watch_target_exit
 from vita_prof import Dof, DtraceError, Dtracep, DtraceStatus, IOC_CONF, IOC_GO, IOC_STOP, RecordDescriptor
 
 
@@ -75,9 +75,12 @@ class DtraceHostExitTests(unittest.TestCase):
         cases = (
             (('-x', 'unsupported-safe-option=1'), 1, "argument -x: Invalid DTrace option"),
             (('-x', 'cleanrate=bad'), 1, 'argument -x: Invalid DTrace interval'),
-            (('-x', 'cpu=abc'), 1, 'argument -x: invalid literal'),
-            (('-b', 'invalid'), 1, 'argument -b/--bufsize: invalid literal'),
-            (('--bufsize=invalid',), 1, 'argument -b/--bufsize: invalid literal'),
+            (('-x', 'aggrate=20fsec'), 1, 'argument -x: Invalid DTrace interval'),
+            (('-x', 'aggsize=4\u212a'), 1, 'argument -x: Invalid value for specified option'),
+            (('-x', 'aggsize=k'), 1, 'argument -x: Invalid value for specified option'),
+            (('-x', 'cpu=abc'), 1, 'argument -x: Invalid value for specified option'),
+            (('-b', 'invalid'), 1, 'argument -b/--bufsize: Invalid value for specified option'),
+            (('--bufsize=invalid',), 1, 'argument -b/--bufsize: Invalid value for specified option'),
             (('-x',), 2, 'argument -x: expected one argument'),
             (('-b',), 2, 'argument -b/--bufsize: expected one argument'),
             (('--unknown-safe-option',), 2, 'unrecognized arguments: --unknown-safe-option'),
@@ -210,3 +213,77 @@ class DtraceHostExitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Invalid DTrace host options'):
                     main()
                 target.assert_not_called()
+
+    def test_cli_w_flag_executes_formatted_system_command_and_stays_inert_without_w_or_formatter(self):
+        probe = dict(id=10, provider='dtrace', module='', function='', name='BEGIN')
+        layout = [
+            RecordDescriptor(3, 4, 4, 4, 1, 0, 10),
+            RecordDescriptor(DTRACEACT_SYSTEM, 8, 8, 8, 2, 0, 11),
+            RecordDescriptor(3, 8, 16, 8, 3, 0, 12),
+        ]
+        event_data = struct.pack('<IiQQ', 1, 41, 0, 0)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / 'program.dof'
+            program.write_bytes(Dof().image())
+            text_out = root / 'display.txt'
+            marker = root / 'flushed.txt'
+            cmd = f'cat {shlex.quote(str(text_out))} > {shlex.quote(str(marker))}'
+            formats = {1: b'head=%d|', 2: cmd.encode(), 3: b'tail'}
+
+            def make_dt():
+                dt = Mock(spec=Dtracep)
+                dt.handle, dt.sock = 1, Mock()
+                dt.enable.return_value = 1
+                dt.check.side_effect = Dtracep.check.__get__(dt)
+                dt.ioctl.side_effect = lambda command, _: (
+                    0, struct.pack('<4I', 2, 8, 8, 1) if command == IOC_CONF else bytes(4))
+                dt.status.return_value = DtraceStatus(*([0] * 10), False, False)
+                dt.eprobe.return_value = (10, len(event_data), layout)
+                dt.probe.return_value = probe
+                dt.format_string.side_effect = formats.__getitem__
+                packets = iter((event_data, b''))
+                dt.snapshot.side_effect = lambda cpu, aggregation=False: (
+                    0, next(packets, b'') if cpu == 0 and not aggregation else b'', 0, 0)
+                return dt
+
+            def fake_formatter(*_args, **_kwargs):
+                fmt = Mock()
+                fmt.__enter__ = Mock(return_value=fmt)
+                fmt.__exit__ = Mock(return_value=False)
+                fmt.render.side_effect = [(1, 'head=41|'), (1, 'tail')]
+                fmt.render_system.return_value = (1, cmd)
+                return fmt
+
+            # 1. CLI with -w + --formatter + --text-out: flushes text_out before executing host shell command.
+            argv_w = [str(RUNNER), '--socket', '/unused', '--dof', str(program), '-w', '-q',
+                      '--formatter', '/unused/dtrace-format', '--text-out', str(text_out)]
+            with patch.object(sys, 'argv', argv_w), patch('dtrace_script.Dtracep', return_value=make_dt()), \
+                    patch('dtrace_script.Formatter', side_effect=fake_formatter), \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertEqual(marker.read_text(encoding='utf-8'), 'head=41|')
+            self.assertEqual(text_out.read_text(encoding='utf-8'), 'head=41|tail\n')
+
+            # 2. CLI without -w (with --formatter): stays inert (0 host shell commands).
+            marker.unlink()
+            text_out2 = root / 'display_no_w.txt'
+            argv_no_w = [str(RUNNER), '--socket', '/unused', '--dof', str(program), '-q',
+                         '--formatter', '/unused/dtrace-format', '--text-out', str(text_out2)]
+            with patch.object(sys, 'argv', argv_no_w), patch('dtrace_script.Dtracep', return_value=make_dt()), \
+                    patch('dtrace_script.Formatter', side_effect=fake_formatter), \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                    patch('dtrace_script.subprocess.run', side_effect=AssertionError('must not run without -w')), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertFalse(marker.exists())
+
+            # 3. CLI with -w but without --formatter: stays inert (no formatted command string).
+            argv_no_fmt = [str(RUNNER), '--socket', '/unused', '--dof', str(program), '-w']
+            with patch.object(sys, 'argv', argv_no_fmt), patch('dtrace_script.Dtracep', return_value=make_dt()), \
+                    patch('dtrace_script.time.monotonic_ns', side_effect=(0, 1_000_000_000)), \
+                    patch('dtrace_script.subprocess.run', side_effect=AssertionError('must not run without formatter')), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(main(), 0)
+            self.assertFalse(marker.exists())

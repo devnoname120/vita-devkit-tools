@@ -122,12 +122,15 @@ def publish_maps(directory, output):
         raise
 
 
-def load_maps(path, capture, pid):
+def load_capture_maps(path, capture, pid):
     manifest = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(manifest, dict) or manifest.get('pid') != pid:
         raise ValueError('Runtime map PID does not match the traced process')
     if manifest.get('capture_sha256') != sha256(capture).hexdigest():
         raise ValueError('Runtime maps belong to a different PA capture')
+    config = manifest.get('ptm_config', {})
+    if not isinstance(config, dict):
+        raise ValueError('Invalid PTM configuration in the runtime map manifest')
     regions = manifest.get('executable')
     if not isinstance(regions, list) or not regions:
         raise ValueError('Runtime map manifest contains no executable regions')
@@ -151,4 +154,8 @@ def load_maps(path, capture, pid):
     loaded.sort(key=lambda region: region[1])
     if any(base + len(data) > following for (_, base, data), (_, following, _) in zip(loaded, loaded[1:])):
         raise ValueError('Captured runtime maps overlap')
-    return loaded
+    return loaded, config
+
+
+def load_maps(path, capture, pid):
+    return load_capture_maps(path, capture, pid)[0]

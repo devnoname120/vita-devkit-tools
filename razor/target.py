@@ -19,7 +19,7 @@ from sgx_capture import sections
 
 
 # Discovered by the official PC client in each loaded module's text segment.
-# PSP2Razor.dll 3.60.0.5: 101B1200 (HUD), 101B0D70 (Capture).
+# the reference GPU analyzer 3.60.0.5: 101B1200 (HUD), 101B0D70 (Capture).
 ABI = {
     'hud': ('SceRazorHud', bytes.fromhex('b0 be ba be fe be 77 be'), 1, 32, 16, 516),
     'capture': ('SceRazorCapture', bytes.fromhex('7e 0d 20 e1 7d 0a 20 e1 7e 0b 20 e1 7f 0e 20 e1'),
@@ -457,16 +457,21 @@ def in_segment(segments, address, size, flag):
                for flags, base, extent in segments)
 
 
-def relative_output_path(name, suffix):
+def relative_output_path(name, suffix, *, allow_utf8=False):
     relative = PurePosixPath(name)
-    if (relative.is_absolute() or '..' in relative.parts or relative.suffix != suffix
-            or any(not (c.isascii() and (c.isalnum() or c in '-_./')) for c in name)):
-        raise ValueError(f'Expected a relative {suffix} path containing only letters, numbers, -_. and /')
+    if allow_utf8:
+        allowed = name.isprintable() and '\\' not in name and ':' not in name
+        description = 'containing printable filename characters and forward slashes'
+    else:
+        allowed = all(c.isascii() and (c.isalnum() or c in '-_./') for c in name)
+        description = 'containing only letters, numbers, -_. and /'
+    if relative.is_absolute() or '..' in relative.parts or relative.suffix != suffix or not allowed:
+        raise ValueError(f'Expected a relative {suffix} path {description}')
     return relative
 
 
-def output_path(root, name, suffix):
-    relative = relative_output_path(name, suffix)
+def output_path(root, name, suffix, *, allow_utf8=False):
+    relative = relative_output_path(name, suffix, allow_utf8=allow_utf8)
     output = (root / relative).resolve()
     if root not in output.parents:
         raise ValueError('Output path escapes host0')

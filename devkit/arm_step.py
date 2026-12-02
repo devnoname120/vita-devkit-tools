@@ -2,6 +2,10 @@
 import struct
 
 
+NOP_ENCODINGS = {(False, 4): b'\x00\xf0\x20\xe3',
+                 (True, 2): b'\x00\xbf', (True, 4): b'\xaf\xf3\x00\x80'}
+
+
 def instruction_bytes(read, address, thumb):
     if not thumb:
         return read(address, 4)
@@ -33,8 +37,22 @@ def next_instruction(registers, read):
     words = struct.unpack('<17I', registers)
     pc, cpsr = words[15:]
     thumb = bool(cpsr & 0x20)
-    pc &= ~1 if thumb else ~3
-    raw = instruction_bytes(read, pc, thumb)
+    if not thumb and pc & 3:
+        raise ValueError('Misaligned stopped ARM instruction address')
+    # CPSR.E selects the byte order of data loads in BE-8. The instruction
+    # and debugger register bytes keep their little-endian encoding.
+    data_order = 'big' if cpsr & 0x200 else 'little'
+    pc &= ~1
+
+    def read_exact(address, size):
+        if not 0 <= address <= (1 << 32) - size:
+            raise ValueError(f'Invalid single-step memory extent at {address:#010x}')
+        data = read(address, size)
+        if len(data) != size:
+            raise ValueError(f'Incomplete single-step memory at {address:#010x}')
+        return data
+
+    raw = instruction_bytes(read_exact, pc, thumb)
     decoder = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB if thumb else capstone.CS_MODE_ARM)
     decoder.detail = True
     instruction = next(decoder.disasm(raw, pc, count=1), None)
@@ -92,7 +110,7 @@ def next_instruction(registers, read):
         raise ValueError('Unsupported operand on an indirect single-step target')
 
     def load_pc(address):
-        target, = struct.unpack('<I', read(address & 0xffffffff, 4))
+        target = int.from_bytes(read_exact(address & 0xffffffff, 4), data_order)
         return exchange(target)
 
     sequential = align(pc + instruction.size, thumb)
@@ -103,6 +121,10 @@ def next_instruction(registers, read):
     if not condition_passed(condition, cpsr, arm):
         return sequential
     ident, operands = instruction.id, instruction.operands
+    if ident == arm.ARM_INS_SVC and cpsr & 0x1f == 0x10:
+        # A returning syscall resumes at the next user instruction. Native
+        # stops or process exits during the call still take precedence.
+        return sequential
     if ident in (arm.ARM_INS_B, arm.ARM_INS_BL):
         return align(operands[0].imm, thumb)
     if ident in (arm.ARM_INS_BX, arm.ARM_INS_BLX):
@@ -117,7 +139,7 @@ def next_instruction(registers, read):
         table = operands[0].mem
         width = 2 if ident == arm.ARM_INS_TBH else 1
         entry_address = (register_value(table.base) + width * register_value(table.index)) & 0xffffffff
-        entry = int.from_bytes(read(entry_address, width), 'little')
+        entry = int.from_bytes(read_exact(entry_address, width), data_order)
         return align(pc + 4 + 2 * entry, True)
     if ident == arm.ARM_INS_POP and operands[-1].reg == arm.ARM_REG_PC and not instruction.usermode:
         return load_pc(words[13] + 4 * (len(operands) - 1))
@@ -171,12 +193,14 @@ def next_instruction(registers, read):
                          arm.ARM_INS_AND: left & right, arm.ARM_INS_EOR: left ^ right,
                          arm.ARM_INS_ORR: left | right, arm.ARM_INS_BIC: left & ~right}[ident]
                 return exchange(value)
-    # Capstone omits the PC write for RFE, so reject these exception returns explicitly.
-    exception_returns = (arm.ARM_INS_RFEDA, arm.ARM_INS_RFEDB, arm.ARM_INS_RFEIA, arm.ARM_INS_RFEIB)
+    # Some Capstone versions leave system transfers out of the control-flow
+    # groups. Handle those explicitly to avoid choosing a fallthrough.
+    system_transfers = (arm.ARM_INS_RFEDA, arm.ARM_INS_RFEDB, arm.ARM_INS_RFEIA, arm.ARM_INS_RFEIB,
+                        arm.ARM_INS_ERET, arm.ARM_INS_HVC, arm.ARM_INS_SMC, arm.ARM_INS_SVC)
     _, written = instruction.regs_access()
     control_groups = (capstone.CS_GRP_JUMP, capstone.CS_GRP_CALL, capstone.CS_GRP_RET,
                       capstone.CS_GRP_IRET, capstone.CS_GRP_INT)
-    if (ident in exception_returns or arm.ARM_REG_PC in written
+    if (ident in system_transfers or arm.ARM_REG_PC in written
             or any(instruction.group(group) for group in control_groups)):
         raise ValueError(f'Unsupported single-step at {pc:#010x}: {instruction.mnemonic} {instruction.op_str}')
     return sequential

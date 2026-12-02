@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
 import re
 import secrets
+from socket import timeout as SocketTimeout
 import struct
 import sys
 import time
@@ -24,11 +26,10 @@ LIVE_AREA = {'open': 0x20, 'activate': 0x22, 'close': 0x24, 'reopen': 0x26}
 INSTALLED_APP_OPCODES = {'spawn-app': 0x06, 'kill-app': 0x08}
 SAVE_DATA = {'sd-install': 0x36, 'sd-format': 0x38}
 TOOLS = {'install': 0x30, 'uninstall': 0x32, 'pair': 0x34, **SAVE_DATA}
-PROGRESS = {0x30: 0x0a, 0x32: 0x0c, 0x36: 0x10, 0x38: 0x12}
+PROGRESS = {0x30: 0x0a, 0x32: 0x0c, 0x34: 0x0e, 0x36: 0x10, 0x38: 0x12}
 FINISHED = {0x30: 0x0b, 0x32: 0x0d, 0x34: 0x0f, 0x36: 0x11, 0x38: 0x13}
 CP_TITLE_STATUS_OPCODES = frozenset(
-    code for tool in ('install', 'uninstall', 'sd-install', 'sd-format')
-    for code in (PROGRESS[TOOLS[tool]], FINISHED[TOOLS[tool]])
+    code for opcode in TOOLS.values() for code in (PROGRESS[opcode], FINISHED[opcode])
 )
 HEADER = struct.Struct('<BBH')
 DCMP_PROGRESS = struct.Struct('<BBHIII')
@@ -55,6 +56,10 @@ LOADP_PROCESS_NOTICES = {
 }
 LOADP_PROCESS_LOADING = 0x83
 LOADP_PROGRESS_NOTICES = {LOADP_PROCESS_LOADING: 'process_loading', 0x92: 'module_loading'}
+
+
+def loadp_is_title(text):
+    return len(text) == 9 and text.isalnum() and text == text.upper()
 
 
 def module_segments(payload, offset, *, include_empty=False):
@@ -437,7 +442,8 @@ class TitleOperations:
                 self.finished(*active.early_completion)
 
     def finished(self, status, code, message):
-        self.complete(success=status == code == 0, dcmp_status=status, tool_result=code,
+        # The SDK uses the first completion word as the command result and preserves the second as raw detail.
+        self.complete(success=status == 0, dcmp_status=status, tool_result=code,
                       message=message)
 
     def receive_dcmp(self, payload):
@@ -480,17 +486,46 @@ def wait_operation(path, token, timeout):
         time.sleep(.2)
 
 
-def run_operation(path, request, client, timeout, submit_only, *, quiet=False, announce=True):
-    token = command(path, request)
-    if submit_only:
-        return dict(id=token, client=client or token)
-    if announce:
-        print(f'Target operation {token}', file=sys.stderr, flush=True)
-    try:
-        result = wait_operation(path, token, timeout)
-    except KeyboardInterrupt:
-        command(path, 'target-cancel-client ' + (client or token))
-        raise
+def wait_operation_events(events, token, timeout, on_progress):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with events.makefile(encoding='utf-8') as stream:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'Target operation {token} is still pending')
+                events.settimeout(remaining)
+            try:
+                line = stream.readline()
+            except SocketTimeout as error:
+                raise TimeoutError(f'Target operation {token} is still pending') from error
+            if not line:
+                raise ConnectionError(f'The debug host closed the event stream for target operation {token}')
+            report = json.loads(line)
+            if report.get('id') != token:
+                continue
+            if report['kind'] == 'target_operation_progress':
+                on_progress(report['progress'])
+            elif report['kind'] in ('target_operation_complete', 'target_operation_cancelled'):
+                del report['kind'], report['queue']
+                return report
+
+
+def run_operation(path, request, client, timeout, submit_only, *, quiet=False, announce=True, on_progress=None):
+    subscription = subscribe(path, 'operations', 5) if on_progress is not None and not submit_only else nullcontext()
+    with subscription as events:
+        token = command(path, request)
+        if submit_only:
+            return dict(id=token, client=client or token)
+        if announce:
+            print(f'Target operation {token}', file=sys.stderr, flush=True)
+        try:
+            result = (wait_operation_events(events, token, timeout, on_progress) if events is not None
+                      else wait_operation(path, token, timeout))
+        except KeyboardInterrupt:
+            with suppress(OSError, ValueError):
+                command(path, 'target-cancel-client ' + (client or token))
+            raise
     if quiet and result.get('dcmp_status') == TOOL_NO_FILE:
         return dict(result, success=True, ignored_missing=True)
     return result
@@ -624,8 +659,6 @@ def main():
 
     target = getattr(args, 'target', None)
     if (device := getattr(args, 'device', None)) is not None:
-        if device == 'raw' and args.operation in ('launch', 'spawn') and TITLE_ID.fullmatch(target):
-            parser.error('A raw SELF path shaped like a title ID needs a directory or device prefix')
         target = LOAD_DEVICE_PREFIX[device] + target
     if args.operation in ('pkill', 'psuspend', 'presume', 'app-suspend', 'app-resume', 'pdump', 'snapshot'):
         target = process_target(args.socket, target)
@@ -655,6 +688,8 @@ def main():
         parameters.extend(getattr(args, 'arguments', ()))
         options = {name: value for name in ('working_directory', 'mapping_file', 'priority', 'stack_size')
                    if (value := getattr(args, name, None)) is not None}
+        if args.operation in ('launch', 'spawn') and device == 'raw' and loadp_is_title(target):
+            options['raw_path'] = True
         if options:
             parameters.append(options)
         operation = args.operation + '-suspended' if getattr(args, 'suspended', False) else args.operation

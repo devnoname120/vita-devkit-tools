@@ -21,15 +21,48 @@ from title_lifecycle import TITLE_ID, command, wait_operation
 PROTOCOL = 0x2d000
 REQUEST = struct.Struct('<5I')
 RESPONSE = struct.Struct('<6I')
+MEMORY_RANGE = struct.Struct('<3I')
+MAX_MEMORY_RANGES = (0x10800 - REQUEST.size) // MEMORY_RANGE.size
 GET_STATUS, LOAD, DRAW, GET_SURFACE, GET_MEMORY, SWITCH_SLOT = 0, 1, 2, 3, 9, 10
 SET_POWER_MODE, PREPARE_TRACE, STOP_TRACE, SET_DRAWS, SET_CLEAR = 4, 5, 6, 7, 8
 TRIGGER_CAPTURE, SET_JOB_OVERLAP = 11, 12
 GET_SURFACE_ENABLE_DRAWS = 13
 MAX_SCENES = 128
 MAX_DRAWS = 0x32000 // 8 - 1
+MAX_LOAD_PATH_BYTES = 259
+MAX_CAPTURE_PATH_BYTES = 512
 REPLAY_LOADED = 0x80000000
 LOAD_PROGRESS = 0x80000001
 GET_DATA = 0x80000002
+BAD_RANGE, INVALID_HANDLE = 0x40006, 0x40007
+
+LOAD_ERROR_LABELS = {
+    1: 'could not open the replay file',
+    2: 'could not read a complete replay record',
+    4: 'could not allocate replay memory',
+    6: 'invalid replay image',
+    7: 'too many replay scenes (maximum 128)',
+    8: 'too many replay jobs (maximum 512)',
+    9: 'too many replay render targets (maximum 64)',
+    10: 'too many replay VDM commands (maximum 25,599)',
+    15: 'too many replay result buffers (maximum 128)',
+    0x1005: 'replay relocation table exceeds the native size limit',
+    0x1007: 'replay slot or required base image unavailable',
+}
+
+
+def load_error_reason(result):
+    label = LOAD_ERROR_LABELS.get(result)
+    return f' ({label})' if label else ''
+
+
+def replay_path(path, limit):
+    encoded = path.encode('utf-8')
+    if not encoded or b'\0' in encoded:
+        raise ValueError('Invalid Razor replay path')
+    if len(encoded) + 1 > limit:
+        raise ValueError(f'Razor replay path is too long (at most {limit} bytes including the terminator)')
+    return encoded + b'\0'
 
 
 def replay_draws(records):
@@ -97,6 +130,13 @@ def draw_selection(draw_count, scenes, scene, enabled, all_draws, base_mask):
     return (base - selected) | keep
 
 
+class ReplayResponseError(ValueError):
+    def __init__(self, opcode, result, payload, detail=''):
+        super().__init__(f'Replay response {opcode:#x} failed ({result:#x}){detail}')
+        self.result = result
+        self.payload = payload
+
+
 class Replay:
     """Sony replay messages inside the DECI4p user channel."""
 
@@ -124,7 +164,12 @@ class Replay:
                 detail = ''
                 if opcode == SET_POWER_MODE and size == 4:
                     detail = f' (ScePower {struct.unpack_from("<I", frame, RESPONSE.size)[0]:#010x})'
-                raise ValueError(f'Replay response {opcode:#x} failed ({result:#x}){detail}')
+                if opcode == REPLAY_LOADED and size == 8:
+                    load_result, active = struct.unpack_from('<IB3x', frame, RESPONSE.size)
+                    active_slot = 'none' if active == 0xff else str(active)
+                    detail = (f' (loader result {load_result:#x}, active slot {active_slot})'
+                              + load_error_reason(load_result))
+                raise ReplayResponseError(opcode, result, frame[RESPONSE.size:], detail)
             return dict(opcode=opcode, transaction=transaction), frame[RESPONSE.size:]
 
     def request(self, operation, data=b''):
@@ -139,9 +184,7 @@ class Replay:
         return dict(header, state=state, state_value=value, replay_loaded=bool(available))
 
     def load(self, path, slot, progress=None):
-        encoded = path.encode('ascii') + bytes(1)
-        if len(encoded) >= 260:
-            raise ValueError('Razor replay path is too long')
+        encoded = replay_path(path, MAX_LOAD_PATH_BYTES)
         if not 0 <= slot < 2:
             raise ValueError('Razor replay slot must be 0 or 1')
         self.request(LOAD, bytes([slot]) + encoded)
@@ -153,7 +196,7 @@ class Replay:
                     raise ValueError('Invalid replay load completion length')
                 load_result, active = struct.unpack('<IB3x', data)
                 if load_result:
-                    raise ValueError(f'Replay load failed ({load_result:#x})')
+                    raise ValueError(f'Replay load failed ({load_result:#x})' + load_error_reason(load_result))
                 return dict(packet, active_slot=active)
             if len(data) != 4:
                 raise ValueError('Invalid replay load progress length')
@@ -177,7 +220,7 @@ class Replay:
         return dict(response, payload_hex=data.hex())
 
     def set_draws(self, count, enabled, slot):
-        if not 0 <= slot < 2 or not 0 < count <= MAX_DRAWS:
+        if not 0 <= slot < 2 or not 0 <= count <= MAX_DRAWS:
             raise ValueError('Invalid draw count or replay slot')
         return self._set_mask(SET_DRAWS, count, enabled, slot, 'draw')
 
@@ -214,9 +257,7 @@ class Replay:
         return response
 
     def trigger_capture(self, path):
-        encoded = path.encode('ascii') + b'\0'
-        if b'\0' in encoded[:-1] or len(encoded) > 512:
-            raise ValueError('Invalid Razor replay capture path')
+        encoded = replay_path(path, MAX_CAPTURE_PATH_BYTES)
         self.send(TRIGGER_CAPTURE, encoded)
         # The SDK uses StopTraceRender's response opcode for wrong-state errors.
         reply, body = self.receive(time.monotonic() + self.pipe.timeout, (TRIGGER_CAPTURE, STOP_TRACE))
@@ -235,24 +276,64 @@ class Replay:
 
     def read_bytes(self, handle, offset, size, output, *, draw=None, scene=None,
                    clear_surfaces=False, force_store=False, enable_through_draw=False):
-        if not 0 < size <= 0xffffffff - offset or offset < 0:
-            raise ValueError('Invalid replay memory extent')
         if draw is None:
-            self.send(GET_MEMORY, struct.pack('<III', handle, offset, size))
-        else:
-            operation = GET_SURFACE_ENABLE_DRAWS if enable_through_draw else GET_SURFACE
-            self.send(operation, struct.pack('<IIIBB2xII', handle, offset, size, clear_surfaces,
-                                             force_store, draw, scene))
+            self.read_memory_ranges(((handle, offset, size),), output)
+            return
+        memory_range = self._memory_range(handle, offset, size)
+        operation = GET_SURFACE_ENABLE_DRAWS if enable_through_draw else GET_SURFACE
+        self.send(operation, memory_range + struct.pack('<BB2xII', clear_surfaces, force_store, draw, scene))
+        self._receive_readback(size, output)
+
+    @staticmethod
+    def _memory_range(handle, offset, size):
+        if not 0 <= handle <= 0xffffffff or not 0 <= offset < 0xffffffff or not 0 < size <= 0xffffffff - offset:
+            raise ValueError('Invalid replay memory extent')
+        return MEMORY_RANGE.pack(handle, offset, size)
+
+    def read_memory_ranges(self, ranges, output, *, keep_valid=False):
+        """Drain one native batch and optionally report every range result."""
+        if not 0 < len(ranges) <= MAX_MEMORY_RANGES:
+            raise ValueError('Invalid number of replay memory ranges')
+        self.send(GET_MEMORY, b''.join(self._memory_range(*extent) for extent in ranges))
+        failure = None
+        reports = []
+        output_offset = 0
+        for handle, offset, size in ranges:
+            destination = output if failure is None else None
+            error = self._receive_readback(size, destination, range_errors=True)
+            if keep_valid:
+                reports.append(dict(handle=handle, offset=offset, size=size,
+                                    result=error.result if error else 0,
+                                    output_offset=None if error else output_offset))
+                if error is None:
+                    output_offset += size
+            elif error is not None and failure is None:
+                failure = error
+        if keep_valid:
+            return reports
+        if failure is not None:
+            raise failure
+
+    def _receive_readback(self, size, output, *, range_errors=False):
         remain = size
         while remain:
-            _, data = self.receive(time.monotonic() + self.pipe.timeout, (GET_DATA,))
+            try:
+                _, data = self.receive(time.monotonic() + self.pipe.timeout, (GET_DATA,))
+            except ReplayResponseError as error:
+                if not range_errors or error.result not in (BAD_RANGE, INVALID_HANDLE):
+                    raise
+                if remain != size or error.payload != struct.pack('<I', 1):
+                    raise ValueError('Invalid replay range error trailer') from error
+                return error
             if len(data) <= 4:
                 raise ValueError('Empty replay data reply')
             last, = struct.unpack_from('<I', data)
             remain -= len(data) - 4
             if remain < 0 or last != int(remain == 0):
                 raise ValueError('Replay data length or final-chunk flag disagrees with the request')
-            output.write(data[4:])
+            if output is not None:
+                output.write(data[4:])
+        return None
 
 
 def load_progress(percent):
@@ -383,6 +464,11 @@ def main():
     for command in (load, draw, select, draws, clear):
         command.add_argument('--slot', type=int, choices=(0, 1), default=0)
     memory = commands.add_parser('read-memory', help='download bytes from a replay allocation')
+    memory.add_argument('--range', action='append', nargs=3, type=lambda value: int(value, 0),
+                        metavar=('HANDLE', 'OFFSET', 'SIZE'), default=[],
+                        help='append a range from the same request to the output (repeatable)')
+    memory.add_argument('--keep-valid', action='store_true',
+                        help='save successful ranges, report each result and return 1 if any range failed')
     surface = commands.add_parser('read-surface', help='render through a scene and download surface bytes')
     track = commands.add_parser('track-surface', help='step through one scene while rendering the other scenes')
     for command in (memory, surface, track):
@@ -413,7 +499,8 @@ def main():
         if value is not None and not 0 <= value <= 0xffffffff:
             parser.error(f'{name} must fit an unsigned 32-bit field')
     if args.action in ('load', 'start'):
-        source, target_path = output_path(args.host0.resolve(), args.path, '.rep')
+        source, target_path = output_path(args.host0.resolve(), args.path, '.rep', allow_utf8=True)
+        replay_path(target_path, MAX_LOAD_PATH_BYTES)
         if (args.action == 'load' or args.capture is None) and not source.is_file():
             parser.error(f'No native replay image at {source}')
     if args.action == 'start':
@@ -421,14 +508,19 @@ def main():
             parser.error('--frame and --all-frames require --capture')
         if not TITLE_ID.fullmatch(args.title_id):
             parser.error('--title-id must contain nine uppercase letters or digits')
-        player_file, player_path = output_path(args.host0.resolve(), args.player, Path(args.player).suffix)
+        player_file, player_path = output_path(
+            args.host0.resolve(), args.player, Path(args.player).suffix, allow_utf8=True)
         if not player_file.is_file():
             parser.error(f'No staged replay player at {player_file}')
+        source_warning = None
         if args.capture is not None:
-            from rep_compile import compile_replay
+            from rep_compile import build_replay
 
-            image = compile_replay(args.capture.read_bytes(), frame=args.frame, all_frames=args.all_frames)
+            compiled = build_replay(args.capture.read_bytes(), frame=args.frame, all_frames=args.all_frames)
+            source_warning = compiled.source_warning
+            image = compiled.encode()
             replay_draws(read_rep(image))
+            source.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=source.parent, prefix='.replay-') as work:
                 work.write(image)
                 work.flush()
@@ -437,12 +529,15 @@ def main():
             replay_draws(read_rep(source.read_bytes()))
         result = launch_replay(args.socket, player_path, args.title_id, target_path, args.timeout,
                                load_progress if args.progress else None)
+        if source_warning is not None:
+            result['source_warning'] = source_warning
         print(json.dumps(result, indent=2))
         return
     if args.action == 'trigger-capture':
         if not args.host0.is_dir():
             parser.error('--host0 must identify the directory served by the debug host')
-        capture_file, target_path = output_path(args.host0.resolve(), args.path, '.sgx')
+        capture_file, target_path = output_path(args.host0.resolve(), args.path, '.sgx', allow_utf8=True)
+        replay_path(target_path, MAX_CAPTURE_PATH_BYTES)
         if capture_file.exists():
             parser.error(f'Capture already exists at {capture_file}')
         capture_file.parent.mkdir(parents=True, exist_ok=True)
@@ -456,6 +551,7 @@ def main():
     if args.action == 'track-surface':
         track_mask = tracked_draw_mask(read_rep(args.image.read_bytes()), args.draw, args.scene,
                                        args.only_selected)
+    exit_code = 0
     with Pipe(args.socket, PROTOCOL, timeout=args.timeout) as pipe:
         replay = Replay(pipe)
         if args.action == 'info':
@@ -483,6 +579,7 @@ def main():
         else:
             options = {key: getattr(args, key) for key in ('draw', 'scene', 'clear_surfaces',
                        'force_store', 'enable_through_draw') if hasattr(args, key)}
+            reports = None
             with NamedTemporaryFile(dir=args.output.parent, prefix='.replay-') as work:
                 if args.action == 'track-surface':
                     draw_count, enabled, scene_count, clear_scenes = track_mask
@@ -490,15 +587,24 @@ def main():
                     replay.set_draws(draw_count, enabled, args.slot)
                     replay.set_clear(scene_count, clear_scenes, args.slot)
                     options['draw'] = draw_count - 1
-                replay.read_bytes(args.handle, args.offset, args.size, work, **options)
+                if args.action == 'read-memory':
+                    ranges = [(args.handle, args.offset, args.size), *args.range]
+                    reports = replay.read_memory_ranges(ranges, work, keep_valid=args.keep_valid)
+                else:
+                    replay.read_bytes(args.handle, args.offset, args.size, work, **options)
+                size = work.tell()
                 work.flush()
                 os.link(work.name, args.output)
-            result = dict(output=str(args.output), bytes=args.size)
+            result = dict(output=str(args.output), bytes=size)
+            if reports is not None:
+                result['ranges'] = reports
+                exit_code = int(any(row['result'] for row in reports))
     print(json.dumps(result, indent=2))
+    return exit_code
 
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError) as error:
         sys.exit(f'replay: {error}')

@@ -23,6 +23,7 @@ from uuid import UUID
 
 from deci4p_client import Pipe
 from sulpha_audio import update_live_pcm
+from sulpha_datetime import LOCAL_KIND, StockDateTime, signed_binary
 
 FILE = struct.Struct('<4sI')
 FRAME = struct.Struct('>BBH')
@@ -286,6 +287,16 @@ def interval_argument(value):
     except ValueError:
         pass
     raise argparse.ArgumentTypeError('expected nonnegative START:STOP seconds with START < STOP')
+
+
+def stock_event_range_argument(value):
+    try:
+        start, stop = (float(part) for part in value.split(':'))
+        if 0 <= start <= stop < 2**62 / 10_000_000:
+            return start, stop
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('expected nonnegative START:STOP seconds with START <= STOP')
 
 
 def capture_interval(stream, interval):
@@ -755,11 +766,13 @@ def trace_event(agent_id, timestamp, fields, agent):
     return row
 
 
-def capture(stream, *, profile_records=None):
+def capture(stream, *, profile_records=None, fallback_profiles=None, profiles_only=False, emit_fallback_profiles=False):
+    """Read raw messages using any supplied fallback event definitions."""
     header = stream.read(FILE.size)
     if len(header) != FILE.size or FILE.unpack(header) != (b'SULP', 1000):
         raise ValueError('Expected a native SULP v1000 raw Sulpha file')
-    profiles = {}
+    profiles = dict(fallback_profiles or ())
+    pending_profiles = set(profiles) if emit_fallback_profiles else set()
     for agent_id, request, _, payload in packets(stream):
         timestamp = response = 0
         if payload and payload[0][0] == 96:
@@ -767,7 +780,7 @@ def capture(stream, *, profile_records=None):
             timestamp = number(status.get(128, b''))
             response = number(status.get(129, b''))
         for opcode, raw in payload:
-            fields = dict(attributes(raw)) if opcode in (100, 120) else {}
+            fields = dict(attributes(raw)) if opcode == 100 or (opcode == 120 and not profiles_only) else {}
             if opcode == 100 and 123 in fields:
                 if profile_records is not None:
                     record = fields.get(131, bytes(16)), fields[123]
@@ -777,9 +790,17 @@ def capture(stream, *, profile_records=None):
                 if len(fields.get(131, b'')) == 16:
                     agent['guid'] = str(UUID(bytes=fields[131]))
                 profiles[agent_id] = agent
+                pending_profiles.discard(agent_id)
                 yield dict(kind='profile', agent_id=agent_id, **agent)
+            elif profiles_only:
+                continue
             elif opcode == 120 and 124 in fields:
-                yield trace_event(agent_id, timestamp, fields, profiles.get(agent_id, {}))
+                agent = profiles.get(agent_id, {})
+                row = trace_event(agent_id, timestamp, fields, agent)
+                if agent_id in pending_profiles and row['event_id'] in agent['events']:
+                    pending_profiles.remove(agent_id)
+                    yield dict(agent, kind='profile', agent_id=agent_id)
+                yield row
             else:
                 row = dict(kind='message', agent_id=agent_id, request=request, code=opcode,
                            timestamp=timestamp, result=response, attributes=raw)
@@ -793,6 +814,18 @@ def capture(stream, *, profile_records=None):
                     row.update(bookmark_id=typed_value(identifier, 131) if identifier is not None else -1,
                                bookmark_name=bookmark.get(12, b'').decode('utf-8', errors='replace'))
                 yield row
+
+
+def raw_schema_fallback(stream, schema_raw, *, profile_records=None):
+    """Load exact companion definitions for agents absent from the raw input."""
+    # An embedded definition belongs to the input even if it was advertised
+    # after an event. The companion must never take precedence for that agent.
+    start = stream.tell()
+    embedded = {row['agent_id'] for row in capture(stream, profiles_only=True)}
+    stream.seek(start)
+    records = {} if profile_records is None else profile_records
+    return {row['agent_id']: row for row in capture(schema_raw, profile_records=records, profiles_only=True)
+            if row['agent_id'] not in embedded}
 
 
 def json_bytes(value):
@@ -1016,10 +1049,25 @@ def datastore_bookmarks(stream, header):
         yield dict(source='user', index=index, name=name, dotnet_time=timestamp)
 
 
+def stock_event_block(times, target):
+    # Array.BinarySearch selects the first midpoint it finds on an exact tick.
+    low, high = 0, len(times) - 1
+    while low <= high:
+        middle = (low + high) // 2
+        if times[middle] == target:
+            return middle
+        if times[middle] < target:
+            low = middle + 1
+        else:
+            high = middle - 1
+    return high
+
+
 def datastore(stream, profiles, *, first=0, limit=None, since=None, include_records=False, include_snapshot=False,
-              timeline_only=False):
+              timeline_only=False, stock_range=None):
     header = datastore_header(stream)
     from netfleece import parse
+    from sulpha_export import dotnet_ticks
     start, count = header['EventsOffset'], header['EventsCount']
     end, agents, bookmarks = header['EventOffsetsTableOffset'], header['AgentOffset'], header['BookmarkOffset']
     if not profiles and not timeline_only:
@@ -1032,14 +1080,35 @@ def datastore(stream, profiles, *, first=0, limit=None, since=None, include_reco
     if include_snapshot and header['SnapshotSize']:
         from sulpha_snapshot import snapshot_records
 
-        yield from snapshot_records(stream, header, profiles)
+        yield from snapshot_records(stream, header, profiles, include_records=include_records)
     layout = struct.Struct('<IQQBB')
     if first >= count or limit == 0:
         return
     target = None
-    if since is not None:
-        from sulpha_export import dotnet_ticks
-
+    through = None
+    clock = None
+    local_clock = False
+    if stock_range is not None:
+        clock = StockDateTime()
+        origin, last = (signed_binary(header[field]) for field in ('FirstEventTime', 'LastEventTime'))
+        origin_ticks, daylight_fold = clock.decode(origin)
+        last_ticks = clock.ticks(last)
+        local_clock = bool((origin | last) & LOCAL_KIND)
+        if origin_ticks > last_ticks and not local_clock:
+            raise ValueError('The stock event range requires a chronological capture clock')
+        # AddTicks preserves the origin's kind. The SDK clips its query
+        # using signed ToBinary values, then uses DateTime for comparisons.
+        target_ticks, through = (origin_ticks + round(value * 10_000_000) for value in stock_range)
+        target = clock.encode(target_ticks, origin, daylight_fold)
+        stop = clock.encode(through, origin, daylight_fold)
+        if target > last or stop < origin:
+            return
+        if target < origin:
+            target_ticks = origin_ticks
+            target = clock.encode(target_ticks, origin, daylight_fold)
+        if stop > last:
+            through = last_ticks
+    elif since is not None:
         target = dotnet_ticks(header['FirstEventTime']) + round(since * 10_000_000)
         if target > dotnet_ticks(header['LastEventTime']):
             return
@@ -1056,12 +1125,22 @@ def datastore(stream, profiles, *, first=0, limit=None, since=None, include_reco
         else:
             stream.seek(end)
             entries = list(struct.iter_unpack('<QQ', stream.read(snapshots * 16)))
-            times = [dotnet_ticks(stamp) for _, stamp in entries]
-            if times != sorted(times):
+            read_ticks = clock.ticks if clock is not None else dotnet_ticks
+            times = [read_ticks(stamp) for _, stamp in entries]
+            # Wall time can go backwards across a Local-kind DST transition.
+            if clock is not None:
+                local_clock |= any(stamp & LOCAL_KIND for _, stamp in entries)
+            if not local_clock and times != sorted(times):
                 raise ValueError('Sulpha seek timestamps are out of order')
-            # Start on the preceding checkpoint so equal-time events in the
-            # previous block are retained.
-            block = max(0, bisect_left(times, target) - 1)
+            if clock is not None:
+                block = stock_event_block(times, target_ticks)
+                if local_clock and block < 0:
+                    raise ValueError('The stock event range has no preceding seek checkpoint')
+                block = max(0, block)
+            else:
+                # Start on the preceding checkpoint so equal-time events in the
+                # previous block are retained.
+                block = max(0, bisect_left(times, target) - 1)
             offset, expected_time = entries[block]
         anchor = block * period
         if offset > end - start - layout.size:
@@ -1074,7 +1153,11 @@ def datastore(stream, profiles, *, first=0, limit=None, since=None, include_reco
     else:
         stream.seek(start)
     remaining = count if limit is None else limit
-    for index in range(anchor, count):
+    # The SDK includes the first selected record in its skip count when
+    # seeking to a positive tick, then rewinds to read that record again.
+    seeking = stock_range is not None and target > 0
+    end_index = count - int(seeking)
+    for index in range(anchor, end_index):
         if remaining == 0:
             break
         item = stream.read(layout.size)
@@ -1083,7 +1166,16 @@ def datastore(stream, profiles, *, first=0, limit=None, since=None, include_reco
         size, ticks, binary_time, agent_id, event_id = layout.unpack(item)
         if size < layout.size or stream.tell() + size - layout.size > end:
             raise ValueError('Invalid Sulpha event extent')
-        if index < first or (target is not None and dotnet_ticks(binary_time) < target):
+        if clock is not None:
+            # SkipEvents compares the serialized kind bits only until the
+            # first match. ReadEvent then compares the decoded clock to STOP.
+            if seeking and signed_binary(binary_time) < target:
+                stream.seek(size - layout.size, 1)
+                continue
+            seeking = False
+            if clock.ticks(binary_time) > through:
+                break
+        elif index < first or (target is not None and dotnet_ticks(binary_time) < target):
             stream.seek(size - layout.size, 1)
             continue
         row = dict(kind='event', agent_id=agent_id, event_id=event_id, timestamp=ticks,
@@ -1457,6 +1549,8 @@ def main():
     parser.add_argument('--event-count', type=int, metavar='N', help='limit the number of listed events')
     parser.add_argument('--from-time', type=float, metavar='SECONDS',
                         help='list, step or start playback at this time after the first saved event')
+    parser.add_argument('--stock-event-range', type=stock_event_range_argument, metavar='START:STOP',
+                        help='list a closed range of elapsed seconds with the SDK .sulpha time-query behavior')
     parser.add_argument('--at-event', type=int, metavar='INDEX', help='show NGS state after this zero-based event')
     parser.add_argument('--at-time', type=float, metavar='SECONDS',
                         help='show NGS state or selected parameter histories through this capture time')
@@ -1515,7 +1609,8 @@ def main():
                         metavar='AGENT:EVENT[:PROPERTY,...]',
                         help='select events and properties by advertised names or numeric IDs; an empty '
                              'property suffix selects none, AGENT: leaves that producer stopped; repeat to select more')
-    parser.add_argument('--schema-raw', type=Path, help='raw .sul agent profiles for typed .sulpha events')
+    parser.add_argument('--schema-raw', type=Path,
+                        help='raw .sul agent profiles for analysis, --write-sulpha or --save-as --capture-range')
     parser.add_argument('--pcm', metavar='AGENT:EVENT:PROPERTY',
                         help='write PCM bytes from this property to --wav, IDs accept hexadecimal')
     parser.add_argument('--sink', type=lambda value: int(value, 0), help='select an NGS PCM sink ID')
@@ -1673,13 +1768,16 @@ def run(args, parser):
         parser.error('event index and count must be nonnegative')
     if args.from_time is not None and (args.event_start or not 0 <= args.from_time < 2**62 / 10_000_000):
         parser.error('--from-time requires a nonnegative time instead of --event-start')
-    listing_bounds = args.event_start or args.event_count is not None or (
+    if args.stock_event_range is not None and (args.event_start or args.event_count is not None
+                                               or args.from_time is not None):
+        parser.error('--stock-event-range selects its own listing bounds')
+    listing_bounds = args.stock_event_range is not None or args.event_start or args.event_count is not None or (
         args.from_time is not None and not (args.step or args.play))
     if listing_bounds and (
             args.record or args.ngs or args.write_sulpha or args.trim or args.csv or args.save_as or args.bookmarks
             or args.call_log or args.trace_log or args.node_references or args.history or args.play or args.step or args.wav
             or audio_json or args.pcm_raw or args.voice_timeline or args.schema is not None):
-        parser.error('--event-start, --from-time and --event-count apply to the JSON event listing')
+        parser.error('--event-start, --from-time, --event-count and --stock-event-range apply to the JSON event listing')
     retention = None
     if args.retain_seconds is not None:
         if args.record is None and args.trim is None:
@@ -1758,12 +1856,15 @@ def run(args, parser):
     if args.save_as is not None:
         from sulpha_datastore import save_datastore, save_selection
 
-        if args.wav is not None or args.schema_raw is not None:
+        if args.wav is not None:
             parser.error('--save-as writes a .sulpha datastore')
+        if args.schema_raw is not None and args.capture_range is None:
+            parser.error('--schema-raw with --save-as requires --capture-range on a raw .sul capture')
         with (args.input.open('rb') as raw_capture, analysis_input(raw_capture, args.analysis_progress) as stream,
+              (args.schema_raw.open('rb') if args.schema_raw is not None else nullcontext()) as schema,
               NamedTemporaryFile(dir=args.save_as.parent, prefix='.sulpha-') as output):
             if args.capture_range is not None:
-                save_selection(stream, output, args.capture_range)
+                save_selection(stream, output, args.capture_range, schema_raw=schema)
             else:
                 save_datastore(stream, output, additions=args.add_bookmark, renames=args.rename_bookmark,
                                deletions=args.delete_bookmark, clear=args.clear_bookmarks)
@@ -1775,27 +1876,33 @@ def run(args, parser):
     if bool(args.pcm or args.sink is not None or voice_meter) != bool(args.wav or args.pcm_raw or audio_json):
         parser.error('Audio output requires --pcm, --sink or --voice with --pcm-levels')
     if args.write_sulpha is not None:
-        if args.wav is not None or args.schema_raw is not None:
+        if args.wav is not None:
             parser.error('--write-sulpha reads a raw .sul capture and writes one datastore')
         from sulpha_datastore import write_datastore
 
         with (args.input.open('rb') as raw_capture, analysis_input(raw_capture, args.analysis_progress) as stream,
+              (args.schema_raw.open('rb') if args.schema_raw is not None else nullcontext()) as schema,
               NamedTemporaryFile(dir=args.write_sulpha.parent, prefix='.sulpha-') as output):
-            count = write_datastore(stream, output)
+            count = write_datastore(stream, output, schema_raw=schema)
             output.flush()
             os.link(output.name, args.write_sulpha)
         print(f'{args.write_sulpha}  {count} events')
         return
     if args.rate is not None and args.rate <= 0 or args.channels is not None and not 1 <= args.channels <= 32:
         parser.error('Invalid WAV rate or channel count')
-    profiles = {}
-    if args.schema_raw:
-        with args.schema_raw.open('rb') as stream:
-            profiles = {item['agent_id']: item for item in capture(stream) if item['kind'] == 'profile'}
     with args.input.open('rb') as raw_capture, analysis_input(raw_capture, args.analysis_progress) as stream:
         magic = stream.read(4)
         stream.seek(0)
         raw = magic == b'SULP'
+        if raw and args.stock_event_range is not None:
+            parser.error('--stock-event-range requires a saved .sulpha datastore')
+        profiles, fallback_profiles = {}, {}
+        if args.schema_raw:
+            with args.schema_raw.open('rb') as companion:
+                if raw and args.pcm_selection is None:
+                    fallback_profiles = raw_schema_fallback(stream, companion)
+                else:
+                    profiles = {item['agent_id']: item for item in capture(companion) if item['kind'] == 'profile'}
         include_snapshot = bool(args.ngs or args.history or args.sink is not None or args.resolve_handles or args.node_references
                                 or args.voice_timeline or voice_meter)
         cursor_step = args.step and (args.from_time is not None or args.step_kind == 'current')
@@ -1803,10 +1910,11 @@ def run(args, parser):
 
         def records():
             if raw:
-                return capture(stream)
+                return capture(stream, fallback_profiles=fallback_profiles, emit_fallback_profiles=True)
             return datastore(stream, profiles, first=playback_start if args.play else args.event_start,
                              limit=args.event_count, since=None if args.step else args.from_time,
-                             include_snapshot=include_snapshot, timeline_only=bool(cursor_step))
+                             include_snapshot=include_snapshot, timeline_only=bool(cursor_step),
+                             stock_range=args.stock_event_range)
 
         events = records()
         if args.schema is not None:
@@ -1828,7 +1936,7 @@ def run(args, parser):
                 row = None
                 if index is not None:
                     stream.seek(0)
-                    selected = capture(stream) if raw else datastore(stream, profiles, first=index, limit=1)
+                    selected = records() if raw else datastore(stream, profiles, first=index, limit=1)
                     row = next((event for event in indexed_events(selected) if event['event_index'] == index), None)
             else:
                 row = step_event(events, args.from_index, args.step, args.step_kind)

@@ -1,4 +1,5 @@
 """Read the SDK SceLibc mspace report from captured process memory."""
+import re
 import struct
 
 
@@ -33,6 +34,14 @@ def mspace_address(text, *, allow_zero=False):
         extent = 'a 32-bit address' if allow_zero else 'a nonzero 32-bit address'
         raise ValueError(f'The mspace address must be {extent}')
     return address
+
+
+def stock_mspace_address(text):
+    """Accept the command's decimal-first syntax, including an explicit zero."""
+    if not (re.fullmatch(r'[+-]?[0-9]+', text.strip(' \t\r\n\v\f'))
+            or re.fullmatch(r'\+?(?:0[xX])?[0-9a-fA-F]+', text)):
+        raise ValueError(f'Expected a decimal or hexadecimal mspace address, got {text!r}')
+    return mspace_address(text, allow_zero=True)
 
 
 def exported_mspaces(libraries):
@@ -88,7 +97,7 @@ def state_top(raw, address):
     return top
 
 
-def segment_descriptions(raw, address, read):
+def segment_descriptions(raw, address, read, *, stop_at_empty=False):
     descriptor = address + SEGMENT_OFFSET
     record = raw[SEGMENT_OFFSET:SEGMENT_OFFSET + SEGMENT.size]
     seen, ranges = set(), []
@@ -99,6 +108,8 @@ def segment_descriptions(raw, address, read):
         if record is None or len(record) != SEGMENT.size:
             raise MissingSegmentDescriptor(descriptor)
         base, size, descriptor, flags = SEGMENT.unpack(record)
+        if stop_at_empty and (not base or not size):
+            break
         if not base or not size or base + size > ADDRESS_LIMIT:
             raise ValueError('A segment descriptor has an invalid address range')
         if any(base < end and start < base + size for start, end in ranges):

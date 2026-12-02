@@ -614,15 +614,26 @@ def stat_files(device, source):
     return rows
 
 
-def touch_files(device, source):
+def touch_files(device, source, *, on_touch=None, stock_order=False):
     drive, native = split_device_path(source)
-    if not native.name:
+    # The SDK splits at the last separator, so a trailing slash selects
+    # an empty basename within that directory.
+    if stock_order and source.endswith('/'):
+        parent, basename = native, ''
+    elif native.name:
+        parent, basename = native.parent, native.name
+    else:
         raise ValueError('Expected a file or directory name in the Vita path')
-    parent = drive + ':/' + '/'.join(native.parent.parts)
+    parent = drive + ':/' + '/'.join(parent.parts)
     updated = target_time(time.time_ns())
-    paths = [parent.rstrip('/') + '/' + name for name in sorted(target_matches(device, parent, native.name))]
+    names = target_matches(device, parent, basename)
+    if not stock_order:
+        names.sort()
+    paths = [parent.rstrip('/') + '/' + name for name in names]
     for path in paths:
         device.chstat(path, atime_us=updated, mtime_us=updated)
+        if on_touch is not None:
+            on_touch(path)
     return dict(paths=paths, atime_us=updated, mtime_us=updated)
 
 

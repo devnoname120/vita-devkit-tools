@@ -1,6 +1,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -24,8 +25,8 @@ from battery_monitor import Monitor, battery_setting
 from deci4p_host import (CP_USB_PRODUCT, NODE_PC, NODE_VITA_USB, PROTOCOL_DBGP, PROTOCOL_DCMP,
                          PROTOCOL_DRFP, PROTOCOL_LOADP, PROTOCOL_TTYP, TTYP_ACK, TTYP_PACKET,
                          USB_PRODUCT, Deci4pStream, TargetManager, main as debug_host_main, serve_link)
-from deci4p_client import connect as local_control, control_reply, subscribe, subscribe_event_viewer
-from deci4p_wire import encode_packet
+from deci4p_client import Pipe, connect as local_control, control_reply, subscribe, subscribe_event_viewer
+from deci4p_wire import encode_packet, read_string
 from devkit_console import NODE_VITA_SDIO, POWER_CODES
 from event_filters import FilterState
 from loading_progress import ColdLoadingReport, project_cold_loading
@@ -38,16 +39,16 @@ from tm_network import (HELLO, HELLO_MAGIC, MANAGEMENT_NODE, ROUTE, ROUTE_LIST, 
                         USB_NO_DEVICE, USB_NO_DRIVER_INFO, NetworkLink, WORD, cp_setting_notifications,
                         CpControlLink, DiscoveryCancelled, cancel_discovery, connection_info, cp_control_request,
                         discover, discover_inventory, discovery_control, discovery_range, discovery_rule, inventory_table,
-                        encode_string, execute_power, netlog, setting_notifications, system_error_notification,
+                        PowerOffFailed, encode_string, execute_power, netlog, setting_notifications, system_error_notification,
                         setting_payload, validate_setting_payload,
                         read_exact, read_packet, read_properties,
                         protocol_dcmp_events, read_settings_layout, read_usb_info, settings_layout_packets,
                         monitor_connection_state, monitor_target_session, monitor_target_sessions, relay_presence_events,
-                        target_info, unit_packet, watch_protocol)
+                        activate_file, target_connection_callbacks, target_info, unit_packet, watch_protocol)
 from tm_relay import BATTERY, NODE_CP, PMEP, PMEP_HEADER, RelayServer, serve_cp_control, usb_units
 from tm_targets import TargetRegistry, matches_target_pattern, select_target_list
 from tm_network import main as network_main
-from tm_network import sdk_target_text
+from tm_network import TARGET_MANAGER_PRODUCT_VERSION, sdk_target_text
 
 
 class USBPipe:
@@ -70,6 +71,49 @@ class USBPipe:
 
 
 class TargetManagerNetwork(unittest.TestCase):
+    def test_relay_scopes_acknowledged_owner_demotion_and_ignores_peer_eof(self):
+        usb = USBPipe()
+        events = StringIO()
+        identity = bytes(range(16))
+        field = encode_string('CPID') + struct.pack('<HH', len(identity), 1) + identity
+        answer = struct.pack('<IHHI', 0, 1, 0, len(field) + 4) + field
+        with (RelayServer(('127.0.0.1', 0), events, shared=True, owner_lifecycle=True) as relay,
+              patch('tm_relay.find_usb_device', return_value=SimpleNamespace(speed=3, bus=1, address=2)),
+              patch('tm_relay.connected_usb', return_value=True), patch('tm_relay.UsbLink', return_value=usb),
+              patch('tm_relay.ConsoleUsbLink', return_value=SimpleNamespace(ok=False)),
+              patch('tm_relay.cp_read', return_value=answer)):
+            worker = threading.Thread(target=relay.serve_forever)
+            worker.start()
+            try:
+                with (NetworkLink(*relay.server_address, timeout=2) as owner,
+                      NetworkLink(*relay.server_address, timeout=2) as observer):
+                    observer.connect_notifications(1, 'same name', protocols=())
+                    owner.connect(1, 'same name', hardware_id=identity[::-1].hex())
+                    peer_scope = list(owner.socket.getsockname()[:2])
+                    owner.register_protocol(PROTOCOL_LOADP)
+                    owner.register_protocol(PROTOCOL_DBGP)
+                    owner.unregister_protocol(PROTOCOL_LOADP)
+                    self.assertNotIn('owner_connection_demoted', events.getvalue())
+                    owner.unregister_protocol(PROTOCOL_DBGP)
+                    self.assertEqual(observer.registrations(), [])
+                    rows = [json.loads(line) for line in events.getvalue().splitlines()]
+                    row, = [row for row in rows if row['kind'] == 'owner_connection_demoted']
+                    self.assertEqual((row['owner_peer'], row['relay_endpoint'], row['unit'], row['hardware_id'],
+                                      row['operation']),
+                                     (peer_scope, list(relay.server_address), 1, identity[::-1].hex(), 'unregister'))
+                    owner.register_protocol(PROTOCOL_LOADP)
+                    owner.socket.close()
+                    deadline = time.monotonic() + 2
+                    while 'client_disconnected' not in events.getvalue():
+                        if time.monotonic() >= deadline:
+                            self.fail('Owner EOF was not observed by the relay')
+                        time.sleep(.01)
+                    self.assertEqual(events.getvalue().count('owner_connection_demoted'), 1)
+                    self.assertEqual(observer.units(), [1])
+            finally:
+                relay.shutdown()
+                worker.join()
+
     def test_borrowed_release_waits_for_its_acks_and_preserves_other_owners(self):
         usb = USBPipe()
         events = StringIO()
@@ -187,6 +231,112 @@ class TargetManagerNetwork(unittest.TestCase):
         self.assertEqual(error_description(0xdeadbeef)['description'], '<unknown>')
         with self.assertRaisesRegex(ValueError, '32-bit result'):
             error_description(1 << 32)
+
+    def test_local_cli_describes_all_known_codes_and_reports_actual_language(self):
+        codes = error_symbols()
+        symbol_only = {'0x8004021a': 'Server default target'}
+        for language, cancellation in (('english', 'The request was canceled.'), ('japanese', '要求がキャンセルされました。')):
+            with self.subTest(language=language):
+                command = ['tm_network.py', 'error-description', '--language', language, *codes, '-2147220705', '0xdeadbeef']
+                with (patch.object(sys, 'argv', command), redirect_stdout(StringIO()) as out,
+                      patch('tm_network.NetworkLink') as network):
+                    network_main()
+                network.assert_not_called()
+                descriptions = json.loads(out.getvalue())
+                self.assertEqual(len(descriptions), len(codes) + 2)
+                by_code = {row['hex']: row for row in descriptions[:-2]}
+                self.assertEqual({code: row['symbols'] for code, row in by_code.items()}, codes)
+                for code, row in by_code.items():
+                    if code in symbol_only:
+                        self.assertEqual((row['description_language'], row['description_source']), ('english', 'enum'))
+                        self.assertEqual(row['description'], symbol_only[code])
+                    else:
+                        self.assertEqual((row['description_language'], row['description_source']), (language, 'portable'))
+                canceled = by_code['0x8004031f']
+                self.assertEqual(canceled['description'], cancellation)
+                self.assertEqual(descriptions[-2], canceled)
+                unknown = descriptions[-1]
+                self.assertEqual((unknown['description_language'], unknown['description_source']), (None, 'unknown'))
+                self.assertEqual(unknown['description'], '<unknown>')
+                self.assertEqual(unknown['symbols'], [])
+
+    def test_local_descriptions_resolve_the_named_error_families(self):
+        missing = error_description(0x800402d9)
+        self.assertEqual(missing['description'], 'The file or directory could not be found.')
+        self.assertEqual(missing['description'], error_description(0x80040353)['description'])
+        self.assertEqual(error_description(0x80040337)['description'], 'The requested file or entry already exists.')
+        self.assertEqual(error_description(0x8004028d)['description'], 'The reply contains an invalid breakpoint ID.')
+        self.assertEqual(error_description(0x8004028e)['description'], 'The reply contains an invalid watchpoint ID.')
+        self.assertEqual(error_description(0x80041003, language='japanese')['description'],
+                         'デバッグサービスからの応答がタイムアウトしました。')
+        self.assertEqual(error_description(0x80041004, language='japanese')['description'],
+                         'コンソール出力サービスからの応答がタイムアウトしました。')
+        self.assertEqual(error_description(0x80041010)['description'], 'This value marks the end of the error-code range.')
+        self.assertIn('revocation check', error_description(0x800402cc)['description'])
+
+    def test_local_interface_info_compares_all_revision_cases_without_connecting(self):
+        for revision, expected in (('17', 0x800402a0), ('0x12', 0), ('19', 0x800402a1)):
+            argv = ['tm_network.py', 'interface-info', '--expected-revision', revision]
+            with (self.subTest(revision=revision), patch.object(sys, 'argv', argv),
+                  redirect_stdout(StringIO()) as out, patch('tm_network.NetworkLink') as network):
+                network_main()
+                network.assert_not_called()
+                report = json.loads(out.getvalue())
+                self.assertEqual(report['implementation'], 'vita-devkit-tools')
+                self.assertEqual(report['compatibility_revision'], 18)
+                self.assertEqual(report['feature_number'], 32)
+                self.assertEqual(tuple(report['product_version']), ('major', 'minor', 'patch', 'build'))
+                self.assertEqual(tuple(report['product_version'].values()), TARGET_MANAGER_PRODUCT_VERSION)
+                check = report['compatibility_check']
+                self.assertEqual(check['expected'], int(revision, 0))
+                self.assertEqual(check['result'], expected)
+                self.assertEqual(check['compatible'], expected == 0)
+
+        for operands in (['interface-info', '--expected-revision', '-1'],
+                         ['interface-info', '--expected-revision', '0x100000000'],
+                         ['error-description', '0x100000000']):
+            with self.subTest(operands=operands):
+                with (patch.object(sys, 'argv', ['tm_network.py', *operands]),
+                      redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as exit_info):
+                    network_main()
+                self.assertEqual(exit_info.exception.code, 2)
+                self.assertIn('Expected', errors.getvalue())
+
+    def test_local_interface_info_reads_running_relay_and_preserves_native_greeting(self):
+        # The daemon may have been started from a different release than this client.
+        relay_version = (0, 1, 65536, 0xffffffff)
+        with (tempfile.TemporaryDirectory(dir='/tmp') as temp, patch('tm_relay.find_usb_device') as usb,
+              patch('tm_network.TARGET_MANAGER_PRODUCT_VERSION', relay_version),
+              RelayServer(('127.0.0.1', 0), shared=True) as relay, ThreadPoolExecutor(max_workers=1) as worker):
+            path = Path(temp) / 'relay.sock'
+            port = relay.server_address[1]
+            running = worker.submit(relay.serve_forever, .01)
+            try:
+                with serve_cp_control(relay, path):
+                    argv = ['tm_network.py', 'interface-info', '--relay-control', str(path), '--expected-revision', '18']
+                    with (patch('tm_network.TARGET_MANAGER_PRODUCT_VERSION', TARGET_MANAGER_PRODUCT_VERSION),
+                          patch.object(sys, 'argv', argv), redirect_stdout(StringIO()) as out):
+                        network_main()
+                    report = json.loads(out.getvalue())
+                    with NetworkLink('127.0.0.1', port) as link:
+                        self.assertEqual(link.hello, (0,) * 14)
+                        self.assertEqual(report['relay']['network_manager_version'], link.network_manager_version())
+                usb.assert_not_called()
+            finally:
+                relay.shutdown()
+                running.result(timeout=3)
+        self.assertEqual(report['implementation'], 'vita-devkit-tools')
+        self.assertEqual(report['component'], 'target-manager-client')
+        self.assertEqual(tuple(report['product_version'].values()), TARGET_MANAGER_PRODUCT_VERSION)
+        client_entrypoint = Path(network_main.__code__.co_filename)
+        self.assertEqual(report['entrypoint_sha256'], sha256(client_entrypoint.read_bytes()).hexdigest())
+        self.assertTrue(report['compatibility_check']['compatible'])
+        relay_entrypoint = Path(RelayServer.__init__.__code__.co_filename)
+        self.assertEqual(report['relay'], dict(implementation='vita-devkit-tools', component='target-manager-relay',
+                                               product_version=dict(major=0, minor=1, patch=65536, build=0xffffffff),
+                                               entrypoint_sha256=sha256(relay_entrypoint.read_bytes()).hexdigest(),
+                                               network_manager_version=dict(raw=0, version='0.0.0.0')))
+        self.assertNotEqual(report['entrypoint_sha256'], report['relay']['entrypoint_sha256'])
 
     def test_sdk_network_emulation_profile_packs_all_named_fields(self):
         sending = dict(zip(SDK_EMULATION_FIELDS, range(1, 14)), policy_flags=list(range(64)))
@@ -360,6 +510,46 @@ class TargetManagerNetwork(unittest.TestCase):
                               connection_state='connected', client=owner, connection_info='Another owner: Owner'))
         link.registrations.side_effect = ValueError('Native registration query refused')
         self.assertIsNone(monitor_connection_state(link, dict(client=owner)))
+
+    def test_monitor_distinguishes_the_four_saved_connection_levels(self):
+        row = dict(kind='target_connection_callback', unit=9, source='query')
+        self.assertEqual(list(target_connection_callbacks(9, 0)), [dict(row, callback='OnDisconnect')])
+        for level in (1, 2):
+            self.assertEqual(list(target_connection_callbacks(9, level)), [])
+        self.assertEqual(list(target_connection_callbacks(9, 3, connection_info='Fixture host')), [
+            dict(row, callback='OnConnect'),
+            dict(row, callback='OnConnected', connection_info='Fixture host'),
+        ])
+
+    def test_target_events_connect_callbacks_require_actual_transport_loss_or_revocation(self):
+        revoked = b'\x02\x05\0\0' + encode_string('Peer')
+        independent = (encode_packet(NODE_VITA_SDIO, 0, PROTOCOL_DCMP, revoked)
+                       + encode_packet(MANAGEMENT_NODE, NODE_VITA_SDIO, PROTOCOL_DCMP, revoked)
+                       + encode_packet(MANAGEMENT_NODE, 0, PROTOCOL_DCMP, b'\x02\x06\0\0'))
+        for cause in ('revoked', 'transport', 'normal'):
+            wire, peer = socket.socketpair()
+            with self.subTest(cause=cause), wire, peer:
+                link = NetworkLink.__new__(NetworkLink)
+                link.socket, link.unit, link.pending, link.timeout = wire, 9, [], 2
+                link.power_state = Mock(return_value=-1)
+                link.expiry_time = Mock(side_effect=ValueError('No expiry'))
+                link.initial_target_name = link.devkit_mode = Mock(return_value=None)
+                peer.sendall(independent)
+                if cause == 'revoked':
+                    peer.sendall(encode_packet(MANAGEMENT_NODE, 0, PROTOCOL_DCMP, revoked) * 2)
+                elif cause == 'transport':
+                    peer.shutdown(socket.SHUT_WR)
+                observed = link.target_events(.05, connection_callbacks=True)
+                if cause == 'normal':
+                    self.assertEqual(list(observed), [])
+                    continue
+                self.assertEqual(next(observed), dict(kind='target_connection_callback', unit=9,
+                                                      callback='OnDisconnect', source=cause))
+                if cause == 'transport':
+                    with self.assertRaises(ConnectionError):
+                        next(observed)
+                else:
+                    self.assertEqual(list(observed), [])
 
     def test_target_find_progress_completes_with_the_full_inventory(self):
         endpoints = [dict(host='127.0.0.1', units=[dict(unit=1)]),
@@ -603,6 +793,37 @@ class TargetManagerNetwork(unittest.TestCase):
                                        transition_pending=True, initial_state='on'))
         with self.assertRaisesRegex(ValueError, 'unsigned 32-bit request ID'):
             execute_power(link, 1, 'off', 2, request_id=7)
+
+    def test_sdk_shutdown_wakes_standby_and_recovers_from_an_acknowledged_failure(self):
+        link = Mock()
+        link.power_state.return_value = 0x200
+        link.notifications.return_value = ()
+        modes = [POWER_CODES[name] for name in ('on', 'off', 'syscon-off')]
+        with patch('tm_network.wait_power_transition', side_effect=[0x100, PowerOffFailed(), 0]) as wait:
+            report = execute_power(link, 7, 'off', 2, sdk_off=True)
+        self.assertEqual([call.args for call in link.power_control.call_args_list], [(mode, 7) for mode in modes])
+        self.assertEqual([call.args[2] for call in wait.call_args_list], modes)
+        self.assertEqual((report['initial_state'], report['state']), ('standby', 'off'))
+
+        link.reset_mock()
+        link.power_state.return_value = 0x100
+        link.power_control.side_effect = ValueError('native refusal')
+        with self.assertRaisesRegex(ValueError, 'native refusal'):
+            execute_power(link, 7, 'off', 2, sdk_off=True)
+        link.power_control.assert_called_once_with(POWER_CODES['off'], 7)
+
+    def test_cancelling_an_acknowledged_shutdown_ends_only_its_host_wait(self):
+        link = Mock(tag=42)
+        link.power_state.return_value = 0x100
+        link.notifications.return_value = ()
+        cancelled = threading.Event()
+        with self.assertRaisesRegex(InterruptedError, 'power wait cancelled'):
+            execute_power(link, 7, 'off', 2, sdk_off=True, cancelled=cancelled,
+                          observe_acknowledged=lambda *_: cancelled.set())
+        link.power_control.assert_called_once_with(POWER_CODES['off'], 7)
+        with self.assertRaisesRegex(InterruptedError, 'power command cancelled'):
+            execute_power(link, 7, 'off', 2, sdk_off=True, cancelled=cancelled)
+        link.power_control.assert_called_once_with(POWER_CODES['off'], 7)
 
     def test_async_reboot_progress_keeps_request_tag_after_client_leaves(self):
         events = StringIO()
@@ -1116,6 +1337,7 @@ class TargetManagerNetwork(unittest.TestCase):
             link.host, link.port, link.unit, link.client_name = 'current-relay', 8540, 9, 'Debugger'
             manager = TargetManager.__new__(TargetManager)
             manager.stream = SimpleNamespace(sock=link)
+            manager.custom_protocols = {0x37000}
             manager.servers = {PROTOCOL_DRFP: SimpleNamespace(root=Path('/served'), case_sensitive=None)}
             manager.console_cache = SimpleNamespace(packets=SimpleNamespace(maxlen=8))
             details = json.loads(manager.command('target-session details')[3:])
@@ -1137,6 +1359,7 @@ class TargetManagerNetwork(unittest.TestCase):
                 connect_wire.assert_not_called()
             manager.title_operations = Mock()
             manager.handle_dcmp(NODE_PC, b'\x02\x05\0\0' + encode_string('another host'))
+            self.assertEqual(manager.custom_protocols, set())
             self.assertIsNone(link.session_info()['hardware_id'])
 
     def test_cp_control_logging_level_controls_relay_diagnostics(self):
@@ -1589,6 +1812,12 @@ class TargetManagerNetwork(unittest.TestCase):
         self.assertTrue(events[1]['payload_redacted'])
         self.assertEqual(events[2], dict(kind='protocol_revoked', protocol=protocol, client='next-owner'))
         mock.unregister_protocol.assert_not_called()
+        events.clear()
+        watch_protocol(mock, protocol, 1, events.append, sdk_callbacks=True)
+        self.assertEqual([row['message'] for row in events],
+                         ['OnPacketReceived 0x2c000', 'OnStatusForceUnregistered 0x2c000'])
+        self.assertTrue(all('payload' not in row for row in events))
+        mock.unregister_protocol.assert_not_called()
 
     def test_shared_cp_console_uses_one_reader_and_delivers_each_ack_only_to_its_owner(self):
         direct = USBPipe()
@@ -2024,6 +2253,27 @@ class TargetManagerNetwork(unittest.TestCase):
                     ])
                     query.assert_called_once_with(4, 0, 7)
 
+    def test_target_events_keep_settings_on_the_selected_unit(self):
+        observer = NetworkLink.__new__(NetworkLink)
+        observer.unit = 7
+        selected = setting_payload(TARGET_NAME, 2, 'Selected') + struct.pack('<II', 0, 1)
+        foreign = setting_payload(TARGET_NAME, 2, 'Other') + struct.pack('<II', 0, 1)
+        packets = [
+            (None, 0, MANAGEMENT_NODE, TSMP, TSMP_HEADER.pack(6, 1, 0, 8, 19) + foreign),
+            (None, 0, MANAGEMENT_NODE, TSMP, TSMP_HEADER.pack(6, 1, 0, 8, 20) + b'\x01'),
+            (None, 0, MANAGEMENT_NODE, TSMP, TSMP_HEADER.pack(6, 1, 0, 7, 21) + selected),
+        ]
+        with (patch.object(observer, 'power_state', side_effect=ValueError('no current state')),
+              patch.object(observer, 'expiry_time', side_effect=ValueError('no current expiry')),
+              patch.object(observer, 'initial_target_name', return_value=None),
+              patch.object(observer, 'devkit_mode', return_value=None),
+              patch.object(observer, 'notification_packets', return_value=packets)):
+            self.assertEqual(list(observer.target_events(.25)), [
+                dict(kind='setting_applied', unit=7, tag=21, result=0, flags=1,
+                     setting=dict(name=TARGET_NAME, type=2, value='Selected')),
+                dict(kind='target_name_changed', unit=7, name='Selected'),
+            ])
+
     def test_initial_name_falls_back_to_cache_then_verified_hardware_id(self):
         observer = NetworkLink.__new__(NetworkLink)
         observer.unit = 7
@@ -2262,9 +2512,11 @@ class TargetManagerNetwork(unittest.TestCase):
                                        '496e76616c696420736176656461746120666f726d61742e00000000')
         format_progress = bytes.fromhex('0212000001640000000000000100000000000000')
         formatted = bytes.fromhex('0213000000000000000000000b000000537563636565646564210000')
-        valid_notices = [install_progress, installed, uninstall_progress, missing_title,
-                         save_import_progress, bad_save_import, format_progress, formatted]
+        pair_progress = b'\x02\x0e' + format_progress[2:]
         pair_result = b'\x02\x0f' + formatted[2:]
+        valid_notices = [install_progress, installed, uninstall_progress, missing_title,
+                         save_import_progress, bad_save_import, format_progress, formatted,
+                         pair_progress, pair_result]
         system_error = b'\2\7\0\0' + WORD.pack(42) + encode_string('ux0:/data/fault.psp2dmp')
 
         with (RelayServer(('127.0.0.1', 0), shared=True) as relay,
@@ -2281,9 +2533,10 @@ class TargetManagerNetwork(unittest.TestCase):
                     owner.register_protocol(PROTOCOL_LOADP)
                     observer.connect_notifications(1, 'passive-observer', protocols=())
                     cp_in.put(b''.join(encode_packet(NODE_VITA_SDIO, NODE_PC, PROTOCOL_DCMP, row)
-                                       for row in [installed[:16], formatted[:16], pair_result, *valid_notices]))
+                                       for row in [installed[:16], formatted[:16], pair_result[:16], *valid_notices]))
                     cp_in.put(encode_packet(NODE_CP, NODE_PC, PROTOCOL_DCMP, installed))
                     cp_in.put(encode_packet(NODE_CP, NODE_PC, PROTOCOL_DCMP, formatted))
+                    cp_in.put(encode_packet(NODE_CP, NODE_PC, PROTOCOL_DCMP, pair_result))
                     cp_in.put(encode_packet(NODE_CP, NODE_PC, PROTOCOL_DCMP, system_error))
                     received = list(owner.notifications(.25))
                     self.assertEqual(received, [(NODE_VITA_SDIO, NODE_PC, PROTOCOL_DCMP, row)
@@ -2344,6 +2597,13 @@ class TargetManagerNetwork(unittest.TestCase):
         self.assertEqual((result['progress']['percent'], result['message']), (100, 'Succeeded!'))
         self.assertTrue(operations.status(queued)['sent'])
         dispatch_next.assert_called_once_with()
+        operations.active = Operation('fixture', dict(id='pair', done=False, target_pending=True),
+                                      Mock(), Mock(), 0x34)
+        operations.accepted(struct.pack('<BBHII', 1, 0x35, 0, 0, 1234))
+        for _, _, _, row in received[8:10]:
+            self.assertTrue(operations.receive_dcmp(row))
+        self.assertTrue(operations.status('pair')['success'])
+        self.assertEqual(operations.status('pair')['progress']['percent'], 100)
 
     def test_registered_monitor_merges_console_and_cp_without_claiming_debug(self):
         cp_in = Queue()
@@ -2367,6 +2627,11 @@ class TargetManagerNetwork(unittest.TestCase):
                 payload = struct.pack('<II', 0, 0x100)
             elif (kind, code) == (3, 6):
                 payload = struct.pack('<II', 0, 3600)
+            elif (kind, code) == (7, 4):
+                from event_capture import SCHEMA_QUERY
+
+                self.assertEqual(request[TSMP_HEADER.size:], SCHEMA_QUERY)
+                payload = struct.pack('<II', 0, 0)
             elif read_name:
                 self.assertEqual((kind, code), (5, 0))
                 payload = WORD.pack(0) + setting_payload(TARGET_NAME, 2, '')
@@ -2610,6 +2875,68 @@ class TargetManagerNetwork(unittest.TestCase):
                     work.result(2)
             self.assertNotIn('cached_notification', records.getvalue())
 
+    def test_monitor_passively_reports_the_owned_custom_protocol_callbacks(self):
+        protocol = 0x37000
+        owned_frame = encode_packet(NODE_VITA_USB, NODE_PC, protocol, b'fixture private packet')
+
+        def dcmp(payload, source=NODE_VITA_USB):
+            return encode_packet(source, NODE_PC, PROTOCOL_DCMP, payload)
+
+        def state(service):
+            return dcmp(struct.pack('<BBHIIIH2xB3x', 2, 1, 0, service, 0x1000000, 0x1000200, NODE_VITA_USB, 3))
+
+        with (tempfile.TemporaryDirectory(dir='/tmp') as temp,
+              socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor() as workers):
+            root = Path(temp)
+            path = root / 'owner.sock'
+            listener.bind(str(path))
+            listener.listen()
+            host, target = socket.socketpair()
+            with host, target:
+                journal = StringIO()
+                stream = Deci4pStream(host, None, journal)
+                manager = TargetManager(stream, SimpleNamespace(host0=root), NODE_VITA_USB)
+                work = workers.submit(serve_link, host, listener, stream, manager)
+                try:
+                    target.sendall(state(protocol))
+                    with subscribe(path, 'monitor', 2) as monitor:
+                        monitor.settimeout(2)
+                        self.assertEqual(json.loads(control_reply(monitor))['kind'], 'file_serving_root_state')
+                        with Pipe(path, protocol, 2) as consumer:
+                            target.sendall(owned_frame)
+                            self.assertEqual(consumer.receive(time.monotonic() + 2), b'fixture private packet')
+                            target.sendall(state(protocol) + state(protocol + 1))
+                            target.sendall(dcmp(b'\x02\x03\0\0'))
+                            for code in range(5):
+                                target.sendall(dcmp(bytes((3, code, 0, 0)) + owned_frame))
+                            revoke = b'\x02\x06\0\0' + WORD.pack(protocol) + encode_string('next owner')
+                            target.sendall(dcmp(revoke, MANAGEMENT_NODE) + owned_frame)
+                            target.sendall(dcmp(b'\x02\x04\0\0\x55\0\0\0'))
+                            callbacks = []
+                            while True:
+                                row = json.loads(control_reply(monitor))
+                                if row['kind'] == 'custom_protocol_callback':
+                                    callbacks.append(row)
+                                if row.get('subject') == 0x55:
+                                    break
+                    expected = ['OnPacketReceived', 'OnStatusProtocol', 'OnStatusSpace', 'OnErrorInvalidHeader',
+                                'OnErrorNoConnection', 'OnErrorNoProtocol', 'OnErrorNoSpace', 'OnErrorSuspended',
+                                'OnStatusForceUnregistered']
+                    self.assertEqual([row['callback'] for row in callbacks], expected)
+                    for row in callbacks:
+                        if row['callback'] == 'OnStatusSpace':
+                            self.assertNotIn('protocol', row)
+                            self.assertEqual(row['message'], 'OnStatusSpace')
+                        else:
+                            self.assertEqual(row['protocol'], protocol)
+                            self.assertEqual(row['message'], f"{row['callback']} {protocol:#x}")
+                        self.assertNotIn('payload', row)
+                    self.assertNotIn('custom_protocol_callback', journal.getvalue())
+                finally:
+                    target.close()
+                    work.result(2)
+                    manager.close()
+
     def test_event_viewer_monitor_falls_back_to_an_older_control_host(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
             path = Path(temp) / 'owner.sock'
@@ -2619,6 +2946,8 @@ class TargetManagerNetwork(unittest.TestCase):
 
             def legacy():
                 for request, reply in (
+                    (b'events monitor event-viewer lifecycle\n',
+                     b'error expected events monitor on a dedicated connection\n'),
                     (b'events monitor event-viewer\n', b'error expected events monitor on a dedicated connection\n'),
                     (b'events monitor\n', b'ok events monitor\n{"kind":"file_serving_root_state"}\n'),
                 ):
@@ -2630,7 +2959,7 @@ class TargetManagerNetwork(unittest.TestCase):
 
             with ThreadPoolExecutor() as workers:
                 served = workers.submit(legacy)
-                observer, rows = subscribe_event_viewer(path, 2)
+                observer, rows = subscribe_event_viewer(path, 2, lifecycle=True)
                 with observer:
                     self.assertEqual(rows, ())
                     self.assertEqual(json.loads(control_reply(observer)), dict(kind='file_serving_root_state'))
@@ -2652,6 +2981,9 @@ class TargetManagerNetwork(unittest.TestCase):
         cached = dict(kind='event_viewer_schema', source='cached_notification', unit=7, title_id='NPXS19999',
                       xml='<root />', time_monotonic_ns=5)
         live = dict(kind='event_viewer_schema', unit=7, title_id='NPXS19999', xml='<root><new /></root>')
+        duplicate = dict(kind='event_viewer_schema', source='query', unit=7, title_id=cached['title_id'],
+                         xml=cached['xml'], request_tag=12)
+        queried = dict(duplicate, title_id='OTHER0001', xml='<other />')
 
         # Each opted-in subscriber receives its own definition. A normal
         # monitor on the same owner still sees only the original file rows.
@@ -2659,7 +2991,7 @@ class TargetManagerNetwork(unittest.TestCase):
             with self.subTest(event_viewer=event_viewer):
                 debug, producer = socket.socketpair()
                 cp = Mock(unit=7)
-                cp.target_events.return_value = (live,) if event_viewer else ()
+                cp.target_events.return_value = (duplicate, queried, live) if event_viewer else ()
                 args = ['tm_network.py', 'monitor', '/owned.sock', '--seconds', '.2']
                 if event_viewer:
                     args.append('--event-viewer')
@@ -2676,12 +3008,15 @@ class TargetManagerNetwork(unittest.TestCase):
                 rows = [json.loads(line) for line in output.getvalue().splitlines()]
                 if event_viewer:
                     self.assertEqual(rows[:3], [root, expected, dict(cached, hardware_id=identity)])
-                    self.assertEqual([row for row in rows if row != live][3:], events[1:])
-                    self.assertEqual(rows.count(live), 1)
+                    self.assertEqual([row for row in rows if row not in (live, queried)][3:], events[1:])
+                    self.assertEqual([row for row in rows if row in (live, queried)], [queried, live])
+                    self.assertNotIn(duplicate, rows)
+                    self.assertTrue(cp.target_events.call_args.kwargs['refresh_schema'])
                     advice.assert_called_once_with(Path('/owned.sock'), 5.0)
                     subscribe.assert_not_called()
                 else:
                     self.assertEqual(rows, events)
+                    self.assertNotIn('refresh_schema', cp.target_events.call_args.kwargs)
                     subscribe.assert_called_once_with(Path('/owned.sock'), 'monitor', 5.0)
                     advice.assert_not_called()
                 cp.connect_notifications.assert_called_once_with(7, protocols=(), hardware_id=identity)
@@ -2963,6 +3298,123 @@ class TargetManagerNetwork(unittest.TestCase):
                 producer.settimeout(2)
                 self.assertEqual(producer.recv(1), b'')
 
+    def test_passive_monitor_can_advise_a_new_registry_entry_without_a_socket(self):
+        identity = '35' * 16
+        with tempfile.TemporaryDirectory() as temp:
+            registry = TargetRegistry(Path(temp) / 'watch.sqlite3')
+            records = []
+            cp = Mock(unit=9)
+            added = False
+            original_targets = registry.targets
+
+            def targets(**filters):
+                nonlocal added
+                if not added:
+                    added = True
+                    registry.register([dict(host='fixture.invalid', port=8540, unit=7,
+                                            hardware_id=identity, name='New kit')])
+                return original_targets(**filters)
+
+            def read_cp(seconds, *, stop_fd, event_viewer, refresh_schema):
+                self.assertTrue(event_viewer and refresh_schema)
+                yield dict(kind='target_devkit_mode', unit=9, mode=1)
+                select.select([stop_fd], [], [], seconds)
+
+            cp.target_events.side_effect = read_cp
+            with (patch.object(registry, 'targets', side_effect=targets),
+                  patch('tm_network.NetworkLink', return_value=nullcontext(cp)) as link,
+                  patch('tm_network.target_sessions') as owners):
+                monitor_target_sessions((), 2, .4, records.append, event_viewer=True, registry=registry,
+                                        follow_registered=True, passive_selectors=())
+            self.assertEqual([row['kind'] for row in records if row['kind'] in ('target_added', 'target_devkit_mode')],
+                             ['target_added', 'target_devkit_mode'])
+            self.assertIn(dict(kind='target_devkit_mode', hardware_id=identity, unit=9, mode=1), records)
+            link.assert_called_once_with('fixture.invalid', 8540, 2)
+            cp.connect_notifications.assert_called_once_with(7, protocols=(), hardware_id=identity)
+            owners.assert_not_called()
+            cp.register_protocol.assert_not_called()
+
+    def test_passive_event_viewer_refresh_keeps_native_notice_order_and_refusals(self):
+        from event_capture import CP_SCHEMA, EVENT_BATCH, SCHEMA_QUERY
+        from event_schema import CP_EVENT
+
+        def provider(title, revision):
+            xml = f'<root revision="{revision}"/>'.encode()
+            length = CP_SCHEMA.size + len(xml)
+            size = (length + 3) & ~3
+            return CP_SCHEMA.pack(size, len(title), title, len(xml)) + xml + bytes(size - length)
+
+        unit, tag = 9, 0x5600
+        notice = EVENT_BATCH.pack(1) + CP_EVENT.pack(CP_EVENT.size, 9, b'NPXS19999', 1, 2,
+                                                    23, 24, 100, 0, 0, 7, 0, 0)
+        event = unit_packet(6, 12, unit, 0, notice)
+        for outcome in ('success', 'refused', 'incomplete', 'cold'):
+            observer, peer = socket.socketpair()
+            with self.subTest(outcome=outcome), observer, peer:
+                link = NetworkLink.__new__(NetworkLink)
+                link.socket, link.timeout, link.unit = observer, .15 if outcome == 'incomplete' else 2, unit
+                link.tag, link.pending = tag, []
+                if outcome == 'success':
+                    link.pending.append(unit_packet(6, 11, unit, 0, provider(b'OTHER0001', 'queued')))
+                link.power_state = Mock(side_effect=ValueError('no power sample'))
+                link.expiry_time = Mock(side_effect=ValueError('no expiry sample'))
+                link.initial_target_name = Mock(return_value=None)
+                link.devkit_mode = Mock(return_value=None)
+
+                def respond():
+                    header, _, _, _, payload = read_packet(peer, time.monotonic() + 2)
+                    self.assertEqual(header + payload, unit_packet(7, 4, unit, tag, SCHEMA_QUERY))
+                    foreign = unit_packet(7, 5, 7, tag, struct.pack('<II', 0x1234, 0))
+                    other_tag = unit_packet(7, 5, unit, tag + 1, struct.pack('<II', 0x5678, 0))
+                    if outcome == 'refused':
+                        records = [unit_packet(7, 5, unit, tag, struct.pack('<II', 0x2001, 0)), event]
+                    else:
+                        snapshot = struct.pack('<II', 0, 2) + provider(b'NPXS19999', 'stale') + provider(b'OTHER0001', 'current')
+                        first = TSMP_HEADER.pack(7, 5, 1, unit, tag) + snapshot[:41]
+                        fresh = unit_packet(6, 11, unit, 0, provider(b'NPXS19999', 'inline'))
+                        tail = unit_packet(7, 5, unit, tag, snapshot[41:])
+                        records = [fresh, encode_packet(0, MANAGEMENT_NODE, TSMP, first), event]
+                        if outcome == 'success':
+                            records.extend((tail, event))
+                        if outcome == 'cold':
+                            power = encode_packet(NODE_CP, MANAGEMENT_NODE, PROTOCOL_DCMP,
+                                                  bytes((2, 4, 0, 0, 0, 1, 0, unit)))
+                            records.extend((power, tail))
+                    peer.sendall(foreign + other_tag + b''.join(records))
+                    if outcome == 'cold':
+                        header, _, _, _, payload = read_packet(peer, time.monotonic() + 2)
+                        self.assertEqual(header + payload, unit_packet(7, 4, unit, tag + 1, SCHEMA_QUERY))
+                        fresh = struct.pack('<II', 0, 1) + provider(b'NPXS19999', 'after-boot')
+                        peer.sendall(unit_packet(7, 5, unit, tag + 1, fresh))
+
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    response = workers.submit(respond)
+                    rows = list(link.target_events(.1, event_viewer=True, refresh_schema=True))
+                    response.result(2)
+                if outcome == 'refused':
+                    self.assertEqual(rows[0], dict(kind='event_query_error', source='query', query='schema',
+                                                   unit=unit, request_tag=tag, result=0x2001))
+                    self.assertEqual(rows[1]['kind'], 'event_viewer_notification')
+                    self.assertEqual(len(rows), 2)
+                elif outcome == 'success':
+                    self.assertEqual([row['kind'] for row in rows], ['event_viewer_schema', 'event_viewer_schema',
+                                                                    'event_viewer_notification', 'event_viewer_schema',
+                                                                    'event_viewer_notification'])
+                    self.assertIn('revision="queued"', rows[0]['xml'])
+                    self.assertIn('revision="inline"', rows[1]['xml'])
+                    self.assertEqual((rows[3]['title_id'], rows[3]['source'], rows[3]['request_tag']),
+                                     ('OTHER0001', 'query', tag))
+                    self.assertEqual([row['pid'] for row in rows if row['kind'] == 'event_viewer_notification'], [23, 23])
+                elif outcome == 'cold':
+                    self.assertEqual([row['kind'] for row in rows],
+                                     ['event_viewer_schema', 'event_viewer_notification', 'target_power',
+                                      'event_viewer_schema', 'event_viewer_schema'])
+                    self.assertEqual([(row['request_tag'], row['title_id']) for row in rows[-2:]],
+                                     [(tag, 'OTHER0001'), (tag + 1, 'NPXS19999')])
+                    self.assertIn('revision="after-boot"', rows[-1]['xml'])
+                else:
+                    self.assertEqual([row['kind'] for row in rows], ['event_viewer_schema', 'event_viewer_notification'])
+
     def test_registered_monitor_key_wakes_a_quiet_cp_observer(self):
         debug, peer = socket.socketpair()
         key, terminal = socket.socketpair()
@@ -3035,6 +3487,11 @@ class TargetManagerNetwork(unittest.TestCase):
             self.assertEqual(second_peer.recv(1), b'')
 
     def test_registered_monitor_follows_two_owned_units_and_releases_each_observer(self):
+        for callbacks in (False, True):
+            with self.subTest(connection_callbacks=callbacks):
+                self.check_registered_monitor_two_units(callbacks)
+
+    def check_registered_monitor_two_units(self, callbacks):
         bindings = usb_units([('1', '1-1.2', '1-1.3'), ('9', '2-2.4', '2-2.5')])
         devices = {(product, path): SimpleNamespace(unit=unit, bus=path[0], address=path[1][-1], speed=2)
                    for unit, paths in bindings.items() for product, path in paths.items()}
@@ -3074,6 +3531,11 @@ class TargetManagerNetwork(unittest.TestCase):
         def send_second_after_first_releases():
             self.assertEqual(first_peer.recv(1), b'')
             second_peer.sendall(b'{"kind":"console_output","pid":23,"text":"second"}\n')
+            if callbacks:
+                target = server.units[1]
+                notice = bytes([2, 4, 0, 0, 0x80, 1, 0, 0])
+                with target.cp_owner:
+                    target.cp_stream.power_notice(0x80, 1, NODE_PC, notice)
 
         with (first_debug, first_peer, second_debug, second_peer,
               RelayServer(('127.0.0.1', 0), units=bindings, shared=True) as server,
@@ -3096,6 +3558,8 @@ class TargetManagerNetwork(unittest.TestCase):
                     first_peer.shutdown(socket.SHUT_WR)
                     cli = ['tm_network.py', 'monitor', str(first_path), str(absent), str(second_path),
                            str(first_path), '--seconds', '.65']
+                    if callbacks:
+                        cli.append('--connection-callbacks')
                     with (patch('deci4p_client.connect',
                                 side_effect=lambda path, *_: (nullcontext(), 'ok ' + json.dumps(sessions[path]))),
                           patch('deci4p_client.subscribe', side_effect=lambda path, *_: subs[path]) as subscribe,
@@ -3111,9 +3575,17 @@ class TargetManagerNetwork(unittest.TestCase):
                         own = [row for row in rows if row['hardware_id'] == identity]
                         self.assertEqual({row['unit'] for row in own}, {unit})
                         owner = f'{name}-owner'
-                        self.assertEqual(own[0], dict(kind='target_connection_state', source='query', unit=unit,
-                                                       hardware_id=identity, connection_state='connected',
-                                                       client=owner, connection_info=owner))
+                        if callbacks:
+                            base = dict(kind='target_connection_callback', source='query', unit=unit, hardware_id=identity)
+                            self.assertEqual([row for row in own if row['kind'] == base['kind']], [
+                                dict(base, callback='OnConnect'), dict(base, callback='OnConnected', connection_info=owner),
+                            ])
+                            self.assertEqual(own[:2], [dict(base, callback='OnConnect'),
+                                                       dict(base, callback='OnConnected', connection_info=owner)])
+                        else:
+                            self.assertEqual(own[0], dict(kind='target_connection_state', source='query', unit=unit,
+                                                           hardware_id=identity, connection_state='connected',
+                                                           client=owner, connection_info=owner))
                         power, = [row for row in own if row['kind'] == 'target_power_state']
                         self.assertEqual((power['state'], power['subject'], power['phase'], power['source']),
                                          (0x100, 0, 1, 'query') if unit == 1 else (0x200, 0x81, 1, 'query'))
@@ -3124,11 +3596,48 @@ class TargetManagerNetwork(unittest.TestCase):
                         self.assertEqual([row['mode'] for row in own if row['kind'] == 'target_devkit_mode'], [mode])
                         self.assertEqual([(row['pid'], row['text']) for row in own if row['kind'] == 'console_output'],
                                          [(23, name)])
+                        self.assertEqual([(row['subject'], row['phase']) for row in own if row['kind'] == 'target_power'],
+                                         [(0x80, 1)] if callbacks and unit == 1 else [])
                     self.assertEqual([row['client'] for row in first.registrations()], ['first-owner'])
                     self.assertEqual([row['client'] for row in second.registrations()], ['second-owner'])
                     self.assertEqual(second_peer.recv(1), b'')
                     self.assertEqual({call.kwargs['device'].unit for call in usb.call_args_list}, {1, 9})
                     self.assertEqual(usb.call_count, 2)
+
+                    def passive_connect(link, *args, **kwargs):
+                        native_connect(link, *args, **kwargs)
+                        unit = server.units[link.unit]
+                        notice = bytes([2, 4, 0, 0, 0x80, 1, 0, 0])
+                        with unit.cp_owner:
+                            unit.cp_stream.power_notice(0x80, 1, NODE_PC, notice)
+
+                    native_connect = NetworkLink.connect_notifications
+                    with tempfile.TemporaryDirectory() as temp:
+                        registry = TargetRegistry(Path(temp) / 'passive.sqlite3')
+                        host, port = server.server_address
+                        registry.register([dict(host=host, port=port, unit=9, hardware_id='01' * 16, name='First kit'),
+                                           dict(host=host, port=port, unit=1, hardware_id='09' * 16, name='Second kit')])
+                        registry.cached_name('09' * 16, name='SDK nickname')
+                        argv = ['tm_network.py', '--registry', str(registry.path), 'monitor', '--seconds', '.12',
+                                '--target', 'first KIT', '--target', 'SDK nickname', '--target', '01' * 16,
+                                '--target', 'missing']
+                        with (patch.object(sys, 'argv', argv), redirect_stdout(StringIO()) as output,
+                              redirect_stderr(StringIO()) as warnings,
+                              patch.object(NetworkLink, 'connect_notifications', passive_connect),
+                              patch('tm_network.target_sessions') as owners):
+                            network_main()
+                        owners.assert_not_called()
+                        self.assertEqual(warnings.getvalue(), 'Skipping invalid target: missing\n')
+                        passive_rows = list(map(json.loads, output.getvalue().splitlines()))
+                        self.assertEqual({(row['hardware_id'], row['unit']) for row in passive_rows},
+                                         {('01' * 16, 1), ('09' * 16, 9)})
+                        self.assertEqual(sorted(row['unit'] for row in passive_rows if row['kind'] == 'target_power'),
+                                         [1, 9])
+                        self.assertFalse(any(row['kind'] == 'target_connection_state' for row in passive_rows))
+                        nickname, = [row for row in passive_rows if row['kind'] == 'target_name_state' and row['unit'] == 9]
+                        self.assertEqual((nickname['name'], nickname['source']), ('SDK nickname', 'cached'))
+                        self.assertEqual([row['client'] for row in first.registrations()], ['first-owner'])
+                        self.assertEqual([row['client'] for row in second.registrations()], ['second-owner'])
             finally:
                 server.shutdown()
                 worker.join()
@@ -3179,6 +3688,138 @@ class TargetManagerNetwork(unittest.TestCase):
             read_properties(reply[:25])
         with self.assertRaisesRegex(ValueError, 'layout exceeds its reply'):
             read_settings_layout(struct.pack('<II', 0, 5) + b'abc')
+
+    def test_activation_key_queries_and_formats_the_stock_cp_property(self):
+        key = bytes.fromhex('01a2bc00 f0f1f2f3 00000000 ee000012 aaff0a09')
+
+        def reply(name='ActivationKey', kind=1, value=key):
+            entry = encode_string(name) + struct.pack('<HH', len(value), kind) + value
+            return struct.pack('<IHHI', 0, 1, 0, len(entry) + 4) + entry
+
+        with RelayServer(('127.0.0.1', 0)) as server, patch(
+                'tm_relay.connected_usb', return_value=True), patch('tm_relay.cp_read', return_value=reply()) as read:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                host, port = server.server_address
+                args = ['tm_network.py', '--port', str(port), '--timeout', '2', 'activation-key', host, '--unit', '1']
+                with patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+                    network_main()
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    host=host, unit=1, activation_key_hex=key.hex(),
+                    formatted_activation_key='01a2bc00-f0f1f2f3-00000000-ee000012-aaff0a09'))
+                read.assert_called_once_with(3, 0, 1, 0, WORD.pack(1) + encode_string('ActivationKey'),
+                                             on_packet=server.cp_traffic.count)
+                with NetworkLink(host, port, timeout=2) as link:
+                    for malformed, message in ((reply(value=key[:-1]), 'length'),
+                                               (reply(name='CPID'), 'binary ActivationKey'),
+                                               (reply(kind=2), 'binary ActivationKey')):
+                        read.return_value = malformed
+                        with self.assertRaisesRegex(ValueError, message):
+                            link.activation_key(unit=1)
+                self.assertFalse(server.owner.locked())
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_activation_file_uses_the_local_cp_queue_and_restarts_after_acceptance(self):
+        cp_id = bytes(range(16))
+        identity = cp_id[::-1].hex()
+        unit = 2
+        request_data = b'synthetic activation file\x00\xff'
+        expiration = 0x12345678
+        calls = []
+        staged_files = []
+        mode = 'success'
+
+        def exchange_cp(protocol, request, expected, *, on_packet, timeout=5):
+            kind, code, flags, a, b = TSMP_HEADER.unpack_from(request)
+            self.assertEqual((protocol, flags), (TSMP, 0))
+            self.assertEqual(expected, TSMP_HEADER.pack(kind, code + 1, flags, a, b))
+            data = request[TSMP_HEADER.size:]
+            if (kind, code) == (3, 0):
+                self.assertEqual(a, 1)
+                self.assertEqual(data, WORD.pack(1) + encode_string('CPID'))
+                value = bytes(16) if mode == 'wrong-queue' and b >= 0x80000000 else cp_id
+                entry = encode_string('CPID') + struct.pack('<HH', len(value), 1) + value
+                return expected + struct.pack('<IHHI', 0, 1, 0, len(entry) + 4) + entry
+            if (kind, code) == (4, 0):
+                return expected + struct.pack('<II', 0, 0x100)
+            self.assertEqual((kind, code, b, timeout), (4, 4, 0, 60))
+            self.assertGreaterEqual(a, 0x80000000)
+            native_path, end = read_string(data)
+            self.assertEqual(end, len(data))
+            self.assertEqual(data, encode_string(native_path))
+            self.assertTrue(native_path.startswith('host0:/psp2-activation-'))
+            staged_file = host0 / native_path.removeprefix('host0:/')
+            self.assertEqual(staged_file.read_bytes(), request_data)
+            staged_files.append(staged_file)
+            calls.append('apply')
+            if mode == 'lost':
+                raise TimeoutError('activation reply lost')
+            if mode == 'refused':
+                return expected + struct.pack('<II', 1, 0)
+            if mode == 'malformed':
+                return expected + WORD.pack(0)
+            return expected + struct.pack('<II', 0, expiration)
+
+        def power(link, selected, operation, timeout):
+            self.assertEqual((selected, timeout), (unit, 2))
+            self.assertEqual(link.hardware_id(selected), identity)
+            calls.append(operation)
+            return dict(operation=operation)
+
+        with (tempfile.TemporaryDirectory(dir='/tmp') as scratch,
+              RelayServer(('127.0.0.1', 0), units={unit: None}) as server,
+              patch('tm_relay.connected_usb', return_value=True),
+              patch('tm_relay.cp_exchange', side_effect=exchange_cp),
+              patch('tm_network.execute_power', side_effect=power)):
+            root = Path(scratch)
+            host0 = root / 'host0'
+            host0.mkdir()
+            original = root / 'supplied.afv'
+            original.write_bytes(request_data)
+            local_cp, owner = root / 'cp.sock', root / 'debug.sock'
+            host, port = server.server_address
+            sessions = {identity: [dict(host=host, port=port, unit=unit, file_serving_root=str(host0))]}
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with (serve_cp_control(server, local_cp),
+                      patch('tm_network.target_sessions', return_value=sessions) as owner_query,
+                      redirect_stderr(StringIO())):
+                    args = ['tm_network.py', '--timeout', '2', 'activate-file', str(original),
+                            '--control', str(owner), '--cp-control', str(local_cp), '--restart-timeout', '2']
+                    with patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+                        network_main()
+                    owner_query.assert_called_once_with((owner,), 2, details=True)
+                    self.assertEqual(json.loads(output.getvalue()), dict(
+                        hardware_id=identity, unit=unit, expiration=expiration,
+                        restart=[dict(operation='off'), dict(operation='on')]))
+                    self.assertEqual(calls, ['apply', 'off', 'on'])
+                    self.assertEqual(list(host0.iterdir()), [])
+                    self.assertEqual(original.read_bytes(), request_data)
+
+                    for mode, error, expected, retained in (
+                            ('wrong-queue', 'must belong to the same DevKit', [], False),
+                            ('refused', 'failed with result 0x00000001', ['apply'], False),
+                            ('lost', 'staged file remains.*reply lost', ['apply'], True),
+                            ('malformed', 'staged file remains.*Invalid activation completion', ['apply'], True)):
+                        with self.subTest(mode=mode):
+                            calls.clear()
+                            with self.assertRaisesRegex(ValueError, error):
+                                activate_file(original, owner, local_cp, 2, 2)
+                            self.assertEqual(calls, expected)
+                            self.assertEqual(list(host0.iterdir()), [staged_files[-1].parent] if retained else [])
+                            if retained:
+                                staged_files[-1].unlink()
+                                staged_files[-1].parent.rmdir()
+                    with NetworkLink(host, port, timeout=2) as link:
+                        self.assertEqual(link.tsmp(4, 4, unit, data=encode_string('host0:/file.afv')), WORD.pack(1))
+                    self.assertEqual(calls, ['apply'])
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_cp_only_unit_can_be_discovered_and_powered_on_before_selection(self):
         started = bytes.fromhex('02 04 00 00 00 00 00 00')
@@ -3760,3 +4401,229 @@ class TargetManagerNetwork(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_registry_host_exec_setting_persists_lazily_on_v2_databases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'targets.sqlite3'
+            registry = TargetRegistry(path)
+            self.assertFalse(registry.host_exec_enabled())
+            self.assertFalse(path.exists())
+
+            # Populate a normal v2 database without server_settings table first.
+            registry.register([dict(hardware_id='a' * 32, name='Kit', host='127.0.0.1', port=8540, unit=1)])
+            events_before = registry.events()
+            self.assertFalse(registry.host_exec_enabled())
+
+            # Lazily creates server_settings while preserving schema version 2 and events.
+            self.assertTrue(registry.set_host_exec_enabled(True))
+            self.assertTrue(TargetRegistry(path).host_exec_enabled())
+            self.assertEqual(registry.events(), events_before)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+                row = db.execute("SELECT value FROM server_settings WHERE key = 'EnableHostExec'").fetchone()
+                self.assertEqual(row, ('1',))
+
+            self.assertFalse(registry.set_host_exec_enabled(False))
+            self.assertFalse(TargetRegistry(path).host_exec_enabled())
+            for invalid in (1, 0, 'true', None):
+                with self.assertRaises(ValueError):
+                    registry.set_host_exec_enabled(invalid)
+
+    def test_cp_control_host_exec_persists_and_tm_network_cli_routes(self):
+        with tempfile.TemporaryDirectory(prefix='tm-hexec-') as scratch:
+            root = Path(scratch).resolve()
+            registry_path = root / 'targets.sqlite3'
+            mem_control = root / 'mem.sock'
+            persisted_control = root / 'persisted.sock'
+
+            # In-memory default False when registry=None, clean rejection of non-boolean values.
+            with RelayServer(('127.0.0.1', 0)) as relay, serve_cp_control(relay, mem_control):
+                self.assertEqual(cp_control_request(mem_control, 2, action='host-exec'), dict(enabled=False))
+                self.assertEqual(cp_control_request(mem_control, 2, action='host-exec', enabled=True),
+                                 dict(enabled=True))
+                self.assertEqual(cp_control_request(mem_control, 2, action='host-exec'), dict(enabled=True))
+                for bad in (1, 0, 'enable', None):
+                    with self.assertRaisesRegex(ValueError, 'boolean'):
+                        cp_control_request(mem_control, 2, action='host-exec', enabled=bad)
+                self.assertEqual(cp_control_request(mem_control, 2, action='host-exec'), dict(enabled=True))
+
+            # Registry-backed relay persists across restarts and works with tm_network.py CLI subcommands.
+            with RelayServer(('127.0.0.1', 0), registry=registry_path) as relay, \
+                    serve_cp_control(relay, persisted_control):
+                for argv, expected in (
+                    (['tm_network.py', 'host-exec-enabled', '--socket', str(persisted_control)], False),
+                    (['tm_network.py', 'enable-host-exec', '--socket', str(persisted_control), 'enable'], True),
+                    (['tm_network.py', 'host-exec', '--socket', str(persisted_control)], True),
+                    (['tm_network.py', '--registry', str(registry_path), 'host-exec-enabled'], True),
+                    (['tm_network.py', '--registry', str(registry_path), 'enable-host-exec', 'disable'], False),
+                    (['tm_network.py', 'host-exec-enabled', '--socket', str(persisted_control)], False),
+                    (['tm_network.py', 'host-exec', '--socket', str(persisted_control), 'ENABLE'], True),
+                ):
+                    with self.subTest(argv=argv), patch.object(sys, 'argv', argv), \
+                            redirect_stdout(StringIO()) as out:
+                        network_main()
+                    self.assertEqual(json.loads(out.getvalue()), dict(enabled=expected))
+
+            # Re-opening a new RelayServer against the same registry sees persisted True.
+            with RelayServer(('127.0.0.1', 0), registry=registry_path) as reopened, \
+                    serve_cp_control(reopened, persisted_control):
+                self.assertEqual(cp_control_request(persisted_control, 2, action='host-exec'), dict(enabled=True))
+
+    def test_shared_relay_routes_tmcp_exclusively_over_cp_sdio(self):
+        from tmcp_host_exec import PROTOCOL_TMCP
+
+        direct = USBPipe()
+        to_cp, from_cp = Queue(), Queue()
+        closed = threading.Event()
+
+        def cp_read(timeout):
+            try:
+                return from_cp.get(timeout=timeout)
+            except Empty:
+                return b''
+
+        def from_sdio(payload, protocol=PROTOCOL_DCMP):
+            from_cp.put(encode_packet(NODE_VITA_SDIO, NODE_PC, protocol, payload))
+
+        def sdio_dcmp(command, data=b''):
+            return encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, bytes((0, command, 0, 0)) + data)
+
+        cp = SimpleNamespace(ok=True, read=cp_read, write=to_cp.put, close=closed.set)
+        with (RelayServer(('127.0.0.1', 0), shared=True) as server,
+              patch('tm_relay.connected_usb', return_value=True),
+              patch('tm_relay.UsbLink', return_value=direct),
+              patch('tm_relay.ConsoleUsbLink', return_value=cp)):
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with (NetworkLink(*server.server_address, timeout=2) as owner,
+                      NetworkLink(*server.server_address, timeout=2) as bystander):
+                    owner.connect(1, 'tmcp-owner')
+                    bystander.connect(1, 'tmcp-bystander')
+                    owner.register_protocol(PROTOCOL_TMCP)
+                    self.assertEqual(to_cp.get(timeout=2), sdio_dcmp(0))
+
+                    # Vita announces 0x2E000 on NODE_VITA_SDIO -> relay opens with DCMP 0/4 and advertises route.
+                    from_sdio(struct.pack('<BBHIIIH2xB3x', 2, 1, 0, PROTOCOL_TMCP, 1, 2, NODE_VITA_SDIO, 1))
+                    self.assertEqual(to_cp.get(timeout=2), sdio_dcmp(4, WORD.pack(PROTOCOL_TMCP)))
+
+                    info = bystander.protocol_info(PROTOCOL_TMCP)
+                    self.assertTrue(info['available'])
+                    self.assertEqual(info['node'], NODE_VITA_SDIO)
+                    self.assertEqual((info['version'], info['version_limit']), (1, 2))
+                    self.assertEqual(info['registration']['client'], 'tmcp-owner')
+
+                    # Exclusive protocol: bystander cannot register or transmit on 0x2E000.
+                    with self.assertRaisesRegex(ValueError, '0x00001007'):
+                        bystander.register_protocol(PROTOCOL_TMCP)
+                    bystander.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, b'unauthorized'))
+                    bystander_dcmp = [payload for _, _, proto, payload in bystander.notifications(.15)
+                                      if proto == PROTOCOL_DCMP]
+                    self.assertTrue(any(p[:2] == b'\x03\x02' for p in bystander_dcmp))
+                    with self.assertRaises(Empty):
+                        to_cp.get(timeout=.1)
+
+                    # Bidirectional forwarding to exclusive owner only.
+                    from_sdio(b'\x10\x00\x01\x00req-from-vita', PROTOCOL_TMCP)
+                    owner.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, b'\x11\x00\x01\x00res-from-host'))
+                    self.assertEqual(
+                        to_cp.get(timeout=2),
+                        encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, b'\x11\x00\x01\x00res-from-host'),
+                    )
+                    owner_tmcp = [payload for _, _, proto, payload in owner.notifications(.15) if proto == PROTOCOL_TMCP]
+                    bystander_tmcp = [payload for _, _, proto, payload in bystander.notifications(.1)
+                                      if proto == PROTOCOL_TMCP]
+                    self.assertEqual(owner_tmcp, [b'\x10\x00\x01\x00req-from-vita'])
+                    self.assertEqual(bystander_tmcp, [])
+
+                    # Unregistering sends DCMP 0/5; route remains advertised while announced on Vita.
+                    owner.unregister_protocol(PROTOCOL_TMCP)
+                    self.assertEqual(to_cp.get(timeout=2), sdio_dcmp(5, WORD.pack(PROTOCOL_TMCP)))
+                    self.assertTrue(bystander.protocol_info(PROTOCOL_TMCP)['available'])
+
+                    # New owner registers -> relay re-opens with DCMP 0/4.
+                    bystander.register_protocol(PROTOCOL_TMCP)
+                    self.assertEqual(to_cp.get(timeout=2), sdio_dcmp(4, WORD.pack(PROTOCOL_TMCP)))
+
+                    # Vita unregisters 0x2E000 -> route disappears from NETMP 10.
+                    from_sdio(struct.pack('<BBHIIIH2xB3x', 2, 1, 0, PROTOCOL_TMCP, 1, 2, NODE_VITA_SDIO, 0))
+                    deadline = time.monotonic() + 2
+                    while bystander.protocol_info(PROTOCOL_TMCP)['available'] and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertFalse(bystander.protocol_info(PROTOCOL_TMCP)['available'])
+                self.assertTrue(closed.wait(2))
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_deci4p_usblink_configures_unconfigured_device_and_ignores_darwin_kernel_driver_error(self):
+        from deci4p_host import UsbLink
+
+        class FakeUSBError(OSError):
+            pass
+
+        class FakeUSBTimeoutError(FakeUSBError):
+            pass
+
+        in_ep = SimpleNamespace(bEndpointAddress=0x81, bmAttributes=2, wMaxPacketSize=512)
+        out_ep = SimpleNamespace(bEndpointAddress=0x02, bmAttributes=2, wMaxPacketSize=512)
+        iface = SimpleNamespace(bInterfaceNumber=0, bInterfaceClass=0xff)
+        config = {(0, 0): iface}
+        configured = []
+
+        class FakeDevice:
+            bus = 2
+            address = 5
+
+            def get_active_configuration(self):
+                if not configured:
+                    raise FakeUSBError('Entity not found')
+                return config
+
+            def set_configuration(self):
+                configured.append(True)
+
+            def is_kernel_driver_active(self, _ifnum):
+                raise NotImplementedError('Darwin libusb backend')
+
+            def detach_kernel_driver(self, _ifnum):
+                raise AssertionError('should not be called')
+
+        def fake_find_desc(parent, **kwargs):
+            if parent is config and kwargs.get('bInterfaceClass') == 0xff:
+                return iface
+            match = kwargs.get('custom_match')
+            if parent is iface and match is not None:
+                for ep in (in_ep, out_ep):
+                    if match(ep):
+                        return ep
+            return None
+
+        claimed = []
+        fake_core = SimpleNamespace(USBError=FakeUSBError, USBTimeoutError=FakeUSBTimeoutError,
+                                    find=lambda **_kw: None)
+        fake_util = SimpleNamespace(
+            find_descriptor=fake_find_desc,
+            endpoint_direction=lambda addr: 0x80 if addr & 0x80 else 0x00,
+            endpoint_type=lambda attr: attr & 3,
+            ENDPOINT_IN=0x80,
+            ENDPOINT_OUT=0x00,
+            ENDPOINT_TYPE_BULK=2,
+            claim_interface=lambda dev, i: claimed.append((dev, i)),
+            dispose_resources=lambda _dev: None,
+        )
+        fake_usb = SimpleNamespace(core=fake_core, util=fake_util)
+        device = FakeDevice()
+        with (patch.dict(sys.modules, {'usb': fake_usb, 'usb.core': fake_core, 'usb.util': fake_util}),
+              patch.object(UsbLink, 'read_endpoint', lambda self: None)):
+            link = UsbLink(device=device)
+            try:
+                self.assertEqual(configured, [True])
+                self.assertEqual(claimed, [(device, iface)])
+                self.assertIs(link.reader_endpoint, in_ep)
+                self.assertIs(link.writer_endpoint, out_ep)
+            finally:
+                link.stopping.set()
+                link.thread.join(timeout=2)
+                link.host.close()
+                link.worker.close()

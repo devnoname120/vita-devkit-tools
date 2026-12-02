@@ -36,10 +36,13 @@ class ShaderSpillTests(unittest.TestCase):
 
         shaders = CapturedShaders.__new__(CapturedShaders)
         shaders.metadata = {0x81000000: primary, 0x81001000: secondary}
+        shaders.source_programs = {}
+        shaders.presentation = {}
         shaders.model = Mock()
         shaders.model.captured.return_value = {}
         shaders.program = Mock(side_effect=lambda launch: (
-            dict(entry_page_offset='0x20', spill_bytes=(28, 12)[launch]),
+            dict(gpu_address='0x34000020', range_gpu_address='0x34000020',
+                 entry_page_offset='0x20', spill_bytes=(28, 12)[launch]),
             bytes(8), ((0x81000000, 0x81001000)[launch], None)))
 
         self.assertEqual(shaders.metrics('vertex', 0, 1)['spill_bytes'], 40)

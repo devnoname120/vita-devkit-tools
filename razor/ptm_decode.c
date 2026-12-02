@@ -13,6 +13,39 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* The Python consumer opts into this little-endian internal stream. The
+ * high nibble is the record kind and the low nibble is its field count. */
+enum packed_kind {
+    PACKED_RANGE = 1, PACKED_TIMESTAMP, PACKED_BOUNDARY, PACKED_CONTEXT,
+    PACKED_WAYPOINT, PACKED_SYNC, PACKED_RESTART, PACKED_CYCLE, PACKED_GAP,
+    PACKED_STAMP, PACKED_EXCEPTION,
+};
+
+static int packed_output;
+static char packed_buffer[256 * 1024];
+
+static int write_packed(uint8_t kind, const uint64_t *values, size_t count)
+{
+    uint8_t record[1 + 9 * sizeof(uint64_t)];
+    record[0] = (uint8_t)((kind << 4) | count);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    memcpy(record + 1, values, count * sizeof(uint64_t));
+#else
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t value = values[i];
+        for (unsigned j = 0; j < sizeof value; ++j)
+            record[1 + i * sizeof value + j] = (uint8_t)(value >> (8 * j));
+    }
+#endif
+    size_t size = 1 + count * sizeof(uint64_t);
+    return fwrite(record, 1, size, stdout) == size ? 0 : -1;
+}
+
+#define WRITE_RECORD(kind, format, ...) \
+    (packed_output ? write_packed(kind, (const uint64_t[]){__VA_ARGS__}, \
+                                  sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t)) \
+                   : printf(format, __VA_ARGS__))
+
 struct executable_image {
     uint8_t *data;
     size_t size;
@@ -183,7 +216,8 @@ static ocsd_datapath_resp_t emit(const void *context, ocsd_trc_index_t packet,
         if (!confirmed_range(output, packet, item)) {
             if (output->instruction_ranges)
                 return OCSD_RESP_CONT;
-            result = printf("boundary %" PRIu64 " %d 0\n", (uint64_t)packet, OCSD_GEN_TRC_ELEM_I_RANGE_NOPATH);
+            result = WRITE_RECORD(PACKED_BOUNDARY, "boundary %" PRIu64 " %d %d\n",
+                                  (uint64_t)packet, OCSD_GEN_TRC_ELEM_I_RANGE_NOPATH, 0);
         } else if (output->instruction_ranges) {
             if (!item->num_instr_range || (item->isa != ocsd_isa_arm && item->isa != ocsd_isa_thumb2))
                 return OCSD_RESP_CONT;
@@ -191,7 +225,7 @@ static ocsd_datapath_resp_t emit(const void *context, ocsd_trc_index_t packet,
                             (uint64_t)packet, (uint64_t)item->st_addr, (uint64_t)item->en_addr,
                             item->isa == ocsd_isa_arm ? 1 : 2);
         } else {
-            result = printf("range %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %d %u %u %d %" PRId64 "\n",
+            result = WRITE_RECORD(PACKED_RANGE, "range %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %d %u %u %d %" PRId64 "\n",
                             (uint64_t)packet, (uint64_t)item->st_addr, (uint64_t)item->en_addr,
                             item->num_instr_range, (int)item->last_i_subtype,
                             item->last_instr_exec, item->last_instr_sz,
@@ -200,20 +234,20 @@ static ocsd_datapath_resp_t emit(const void *context, ocsd_trc_index_t packet,
         }
         break;
     case OCSD_GEN_TRC_ELEM_TIMESTAMP:
-        result = printf("timestamp %" PRIu64 " %" PRIu64 " %d\n",
+        result = WRITE_RECORD(PACKED_TIMESTAMP, "timestamp %" PRIu64 " %" PRIu64 " %d\n",
                         (uint64_t)packet, item->timestamp,
                         item->has_cc && item->cycle_count <= INT32_MAX ? (int)item->cycle_count : -1);
         break;
     case OCSD_GEN_TRC_ELEM_NO_SYNC:
-        result = printf("boundary %" PRIu64 " %d %u\n", (uint64_t)packet,
+        result = WRITE_RECORD(PACKED_BOUNDARY, "boundary %" PRIu64 " %d %u\n", (uint64_t)packet,
                         (int)item->elem_type, (unsigned)item->unsync_eot_info);
         break;
     case OCSD_GEN_TRC_ELEM_TRACE_ON:
-        result = printf("boundary %" PRIu64 " %d %u\n", (uint64_t)packet,
+        result = WRITE_RECORD(PACKED_BOUNDARY, "boundary %" PRIu64 " %d %u\n", (uint64_t)packet,
                         (int)item->elem_type, (unsigned)item->trace_on_reason);
         break;
     case OCSD_GEN_TRC_ELEM_EXCEPTION:
-        result = printf("boundary %" PRIu64 " %d %" PRIu64 " %u\n", (uint64_t)packet,
+        result = WRITE_RECORD(PACKED_BOUNDARY, "boundary %" PRIu64 " %d %" PRIu64 " %u\n", (uint64_t)packet,
                         (int)item->elem_type, item->excep_ret_addr ? (uint64_t)item->en_addr : 0,
                         (unsigned)item->exception_number);
         break;
@@ -222,12 +256,12 @@ static ocsd_datapath_resp_t emit(const void *context, ocsd_trc_index_t packet,
     case OCSD_GEN_TRC_ELEM_EXCEPTION_RET:
     case OCSD_GEN_TRC_ELEM_I_RANGE_NOPATH:
     case OCSD_GEN_TRC_ELEM_EO_TRACE:
-        result = printf("boundary %" PRIu64 " %d %" PRIu64 "\n",
+        result = WRITE_RECORD(PACKED_BOUNDARY, "boundary %" PRIu64 " %d %" PRIu64 "\n",
                         (uint64_t)packet, (int)item->elem_type,
                         item->elem_type == OCSD_GEN_TRC_ELEM_ADDR_NACC ? (uint64_t)item->st_addr : 0);
         break;
     case OCSD_GEN_TRC_ELEM_PE_CONTEXT:
-        result = printf("context %" PRIu64 " %u %u\n",
+        result = WRITE_RECORD(PACKED_CONTEXT, "context %" PRIu64 " %u %u\n",
                         (uint64_t)packet, item->context.ctxt_id_valid, item->context.context_id);
         break;
     default:
@@ -307,26 +341,28 @@ static void emit_cycle_index(const void *context, ocsd_datapath_op_t operation,
     case PTM_PKT_WPOINT_UPDATE:
         // A waypoint update records an executed address without a cycle delta.
         if (item->addr.valid_bits == 32) {
-            printf("cycle_waypoint %" PRIu64, (uint64_t)index);
             // Five address bytes encode the ISA in the waypoint itself.
             if (bytes >= 6 && item->curr_isa == ocsd_isa_arm)
-                printf(" %" PRIu64, (uint64_t)item->addr.val);
-            putchar('\n');
+                WRITE_RECORD(PACKED_WAYPOINT, "cycle_waypoint %" PRIu64 " %" PRIu64 "\n",
+                             (uint64_t)index, (uint64_t)item->addr.val);
+            else
+                WRITE_RECORD(PACKED_WAYPOINT, "cycle_waypoint %" PRIu64 "\n", (uint64_t)index);
             return;
         }
         break;
     case PTM_PKT_I_SYNC:
         if (item->i_sync_reason == iSync_Periodic && item->addr.valid_bits == 32) {
-            printf("cycle_sync %" PRIu64 " %" PRIu64 "\n",
+            WRITE_RECORD(PACKED_SYNC, "cycle_sync %" PRIu64 " %" PRIu64 "\n",
                    (uint64_t)index, (uint64_t)item->addr.val & ~UINT64_C(1));
             return;
         }
         if (item->i_sync_reason == iSync_TraceEnable && item->addr.valid_bits == 32) {
-            printf("cycle_restart %" PRIu64 " %" PRIu64,
-                   (uint64_t)index, (uint64_t)item->addr.val & ~UINT64_C(1));
+            uint64_t target = (uint64_t)item->addr.val & ~UINT64_C(1);
             if (state->has_timestamp && item->cc_valid && item->cycle_count && item->cycle_count != UINT32_MAX)
-                printf(" %" PRIu32, item->cycle_count);
-            putchar('\n');
+                WRITE_RECORD(PACKED_RESTART, "cycle_restart %" PRIu64 " %" PRIu64 " %" PRIu32 "\n",
+                             (uint64_t)index, target, item->cycle_count);
+            else
+                WRITE_RECORD(PACKED_RESTART, "cycle_restart %" PRIu64 " %" PRIu64 "\n", (uint64_t)index, target);
             return;
         }
         break;
@@ -336,15 +372,18 @@ static void emit_cycle_index(const void *context, ocsd_datapath_op_t operation,
         // cycle-accurate tracing also supplies a cycle count.
         if (item->cc_valid) {
             if (item->cycle_count != UINT32_MAX)
-                printf("cycle %" PRIu64 " %" PRIu32 " 0 -1\n",
-                       (uint64_t)index, item->cycle_count);
+                WRITE_RECORD(PACKED_CYCLE, "cycle %" PRIu64 " %" PRIu32 " %d %d\n",
+                             (uint64_t)index, item->cycle_count, 0, -1);
             else
-                printf("cycle_gap %" PRIu64 "\n", (uint64_t)index);
+                WRITE_RECORD(PACKED_GAP, "cycle_gap %" PRIu64 "\n", (uint64_t)index);
         }
         // The PFT R bit signals a change since the previous timestamp.
-        printf("cycle_stamp %" PRIu64 " %" PRIu64 " %u%s\n",
-               (uint64_t)index, item->timestamp, item->ts_update_bits,
-               bytes && raw && (raw[0] & 4) ? " 1" : "");
+        if (bytes && raw && (raw[0] & 4))
+            WRITE_RECORD(PACKED_STAMP, "cycle_stamp %" PRIu64 " %" PRIu64 " %u %d\n",
+                         (uint64_t)index, item->timestamp, item->ts_update_bits, 1);
+        else
+            WRITE_RECORD(PACKED_STAMP, "cycle_stamp %" PRIu64 " %" PRIu64 " %u\n",
+                         (uint64_t)index, item->timestamp, item->ts_update_bits);
         return;
     case PTM_PKT_ATOM:
     case PTM_PKT_BRANCH_ADDRESS:
@@ -355,20 +394,21 @@ static void emit_cycle_index(const void *context, ocsd_datapath_op_t operation,
                 if (item->addr.valid_bits != 32)
                     break;
                 if (item->exception.bits.present) {
-                    printf("cycle_exception %" PRIu64 " %" PRIu32 "\n", (uint64_t)index, item->cycle_count);
+                    WRITE_RECORD(PACKED_EXCEPTION, "cycle_exception %" PRIu64 " %" PRIu32 "\n",
+                                 (uint64_t)index, item->cycle_count);
                     return;
                 }
                 target = (int64_t)(item->addr.val & ~UINT64_C(1));
             }
-            printf("cycle %" PRIu64 " %" PRIu32 " 1 %" PRIi64 "\n",
-                   (uint64_t)index, item->cycle_count, target);
+            WRITE_RECORD(PACKED_CYCLE, "cycle %" PRIu64 " %" PRIu32 " %d %" PRIi64 "\n",
+                         (uint64_t)index, item->cycle_count, 1, target);
             return;
         }
         break;
     default:
         break;
     }
-    printf("cycle_gap %" PRIu64 "\n", (uint64_t)index);
+    WRITE_RECORD(PACKED_GAP, "cycle_gap %" PRIu64 "\n", (uint64_t)index);
 }
 
 /* Stock PFT timing advances across exceptions and counted I-sync packets. */
@@ -450,6 +490,14 @@ static int feed(dcd_tree_handle_t decoder, FILE *trace)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--packed-v1") == 0) {
+        if (argc == 2)
+            return puts("PTM1") < 0;
+        packed_output = 1;
+        setvbuf(stdout, packed_buffer, _IOFBF, sizeof packed_buffer);
+        --argc;
+        ++argv;
+    }
     int packet_index = argc > 1 && strcmp(argv[1], "--packet-index") == 0;
     int cycle_index = argc > 1 && strcmp(argv[1], "--cycle-index") == 0;
     int stock_clock_index = argc > 1 && strcmp(argv[1], "--stock-clock-index") == 0;
@@ -459,7 +507,8 @@ int main(int argc, char **argv)
         --argc;
         ++argv;
     }
-    if (argc < 6 || (argc - 6) % 4 != 0 || (packets_only && argc != 6)) {
+    if (argc < 6 || (argc - 6) % 4 != 0 || (packets_only && argc != 6)
+        || (packed_output && (packet_index || stock_clock_index || instruction_ranges))) {
         fputs("usage: ptm_decode [--packet-index|--cycle-index|--stock-clock-index|--instruction-ranges] "
               "TRACE SOURCE ETMCR ETMIDR ETMCCER "
               "[FILE ADDRESS OFFSET BYTES]...\n",

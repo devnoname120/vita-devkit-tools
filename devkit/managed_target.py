@@ -50,10 +50,11 @@ def legacy_target(selector, registry, *, control=None):
 
 @contextmanager
 def managed_target(target, host0, registry=None, *, reboot=False, force_connect=False, notify=print,
-                   loading=None, allow_control_release=False):
+                   loading=None, allow_control_release=False, console_cache_size=None):
     if host0 is None or not host0.is_dir():
         raise ValueError('A registered target needs the directory to serve as --host0')
-    registered = TargetRegistry(registry).get(target or None)
+    registry_path = registry.path if isinstance(registry, TargetRegistry) else registry
+    registered = TargetRegistry(registry_path).get(target or None)
     if reboot:
         with NetworkLink(registered['host'], registered['port']) as cp:
             options = {}
@@ -80,12 +81,14 @@ def managed_target(target, host0, registry=None, *, reboot=False, force_connect=
         if loading is not None:
             loading.title_events = directory / 'title-events.jsonl'
             command.extend(('--events', str(loading.title_events)))
-        if registry is not None:
-            command.extend(('--registry', str(registry)))
+        if registry_path is not None:
+            command.extend(('--registry', str(registry_path)))
         if force_connect:
             command.append('--force-connect')
         if allow_control_release:
             command.append('--allow-control-release')
+        if console_cache_size is not None:
+            command.extend(('--console-cache-size', str(console_cache_size)))
         with log.open('w', encoding='utf-8') as connection:
             host = subprocess.Popen(command, stdout=connection, stderr=subprocess.STDOUT, start_new_session=True)
             try:

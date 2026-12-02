@@ -9,7 +9,7 @@ import sys
 import threading
 
 
-# psp2tm.exe 3.60.0.2 request, release, transfer and reclaim handlers.
+# reference Target Manager 3.60.0.2 request, release, transfer and reclaim handlers.
 REQUEST_PENDING = 0x8004037f
 NO_REQUEST = 0x80040380
 REQUEST_CANCELLED = 0x80040381

@@ -262,7 +262,10 @@ def event_log(records, agent_guid, kinds, *, errors_only=False, handle=None, res
         agent = profiles.get(event['agent_id'], {})
         if agent.get('guid') != agent_guid or (kinds and event['event'] not in kinds):
             continue
-        properties = agent['events'][event['event_id']]['properties']
+        definition = agent['events'].get(event['event_id'])
+        if definition is None:
+            continue
+        properties = definition['properties']
         values = {item['id']: item['value'] for item in event['properties']}
         if errors_only and (properties.get(1, {}).get('type') != 131 or not values.get(1, 0) < 0):
             continue

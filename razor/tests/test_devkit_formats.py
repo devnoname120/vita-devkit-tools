@@ -37,7 +37,7 @@ from dump_analysis import analysis
 from event_capture import (BootEventConsole, NETWORK_CLOCK_TAG, POWER_PROBE_TAG, SCHEMA_QUERY,
                            SCHEMA_SYNC_TAG, capture_cp_frames, capture_host_events, encode_capture,
                            event_filter, main as event_main, merge_captures, network_cp_frames, read_capture, record_document,
-                           require_powered_off)
+                           query_viewer_schemas, require_powered_off)
 from event_filters import FilterState
 from event_host import HOST_PROVIDER
 from event_reports import event_values
@@ -440,6 +440,58 @@ class DevKitFormats(unittest.TestCase):
         self.assertEqual(sent, [unit_packet(7, 0, 1, NETWORK_CLOCK_TAG),
                                 unit_packet(7, 4, 1, NETWORK_CLOCK_TAG + 1, SCHEMA_QUERY)])
 
+    def test_standalone_schema_query_reassembles_selected_reply_and_reports_owned_refusal(self):
+        def schema(title, value):
+            xml = f'<root><provider name="{value}"/></root>'.encode()
+            padded = xml + bytes(-len(xml) % 4)
+            return struct.pack('<II12sI', 24 + len(padded), len(title), title, len(xml)) + padded
+
+        selected, tag, target_id = 9, 52, 41
+        first, second = b'NPXS19999', b'NPXS20000'
+        identity = '09' * 16
+        link = Mock(unit=selected, tag=tag)
+        link.pending = [unit_packet(6, 11, selected, 0, schema(first, 'before query'))]
+        body = struct.pack('<II', 0, 2) + schema(first, 'stale') + schema(second, 'queried')
+
+        def reply(*args, **kwargs):
+            fragment = TSMP_HEADER.pack(7, 5, 1, selected, tag) + body[:37]
+            link.pending.extend([
+                encode_packet(0, MANAGEMENT_NODE, PROTOCOL_TSMP, fragment),
+                unit_packet(6, 11, selected, 0, schema(first, 'current')),
+                unit_packet(6, 11, 1, 0, schema(second, 'foreign')),
+                unit_packet(7, 5, selected, tag, body[37:]),
+            ])
+
+        link.tsmp.side_effect = reply
+        with patch('event_capture.NetworkLink') as native:
+            native.return_value.__enter__.return_value = link
+            rows = query_viewer_schemas('fixture.invalid', 8540, selected, 2, target_id, hardware_id=identity)
+        link.connect_notifications.assert_called_once_with(
+            selected, 'Event Viewer schema query', protocols=(), hardware_id=identity)
+        link.tsmp.assert_called_once_with(7, 4, selected, data=SCHEMA_QUERY, keep_reply=True)
+        self.assertEqual([(r['title_id'], r['source'], r['packet_index']) for r in rows],
+                         [(HOST_PROVIDER, 'host', 0), (first.decode(), 'notification', 3),
+                          (second.decode(), 'query', 5)])
+        self.assertIn('current', rows[1]['xml'])
+        self.assertIn('queried', rows[2]['xml'])
+        self.assertTrue(all(r['target_id'] == target_id for r in rows))
+
+        link.pending = []
+        link.tsmp.side_effect = lambda *_args, **_kwargs: link.pending.append(
+            unit_packet(7, 5, selected, tag, struct.pack('<II', 0x2001, 0)))
+        session = dict(host='fixture.invalid', port=8540, unit=selected)
+        with (patch('event_capture.NetworkLink') as native,
+              patch('event_capture.target_sessions', return_value={identity: [session]}) as sessions,
+              patch.object(sys, 'argv', ['event_capture.py', 'query-schemas', '--socket', 'owned.sock',
+                                        '--target-id', '0x29']), redirect_stdout(StringIO()) as out):
+            native.return_value.__enter__.return_value = link
+            self.assertEqual(event_main(), 1)
+            sessions.assert_called_once_with((Path('owned.sock'),), 5)
+        refusal = json.loads(out.getvalue().splitlines()[1])
+        self.assertEqual(refusal, dict(kind='event_query_error', source='query', query='schema',
+                                       unit=selected, request_tag=tag, result=0x2001, target_id=target_id,
+                                       packet_index=1, observed_us=None))
+
     def test_cp_capture_reassembles_schema_replies_before_applying_them(self):
         title = b'NPXS19999\0'
 
@@ -673,6 +725,7 @@ class DevKitFormats(unittest.TestCase):
     def test_decoded_cp_and_kernel_console_lanes_are_cached_and_selectable(self):
         manager = TargetManager.__new__(TargetManager)
         manager.stream = Deci4pStream(None, None)
+        manager.custom_protocols = set()
         manager.console_cache = ConsoleCache()
         manager.console_cache.resize(4)
         manager.observe_console_processes = Mock()

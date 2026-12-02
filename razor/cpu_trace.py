@@ -21,9 +21,21 @@ SHORT_TIME_MASK = (1 << 21) - 1
 UINT32 = (1 << 32) - 1
 KERNEL_PID = 0x10005
 PA_CLOCK_HZ = 333_000_000
-CPU_CYCLE_QUARTER_PA_TICKS = {333_000_000: 4, 444_000_000: 3}
+CPU_CLOCK_222_HZ = 222_000_000
+# A 222 MHz cycle takes 3/2 PA ticks. This rate must be measured.
+DECLARED_CPU_CLOCK_RATES = (333_000_000, 444_000_000)
+CPU_CYCLE_QUARTER_PA_TICKS = {333_000_000: 4, 444_000_000: 3, CPU_CLOCK_222_HZ: 6}
 KERNEL_RECORD_WORDS = {1: 3, 2: 3, 3: 3, 4: 7, 5: 4}
 FORMATTER_SYNC = b'\xff\xff\xff\x7f'
+UNKNOWN_THREAD_INCIDENT = 255
+
+
+def valid_pa_quarter_ticks(cycles, quarters, *, inferred):
+    if not inferred:
+        return 3 * cycles <= quarters <= 4 * cycles
+    # A mix of 3-, 4- and 6-quarter-tick cycles can reach every sum
+    # between the extremes except one less than the maximum.
+    return 3 * cycles <= quarters <= 6 * cycles and quarters != 6 * cycles - 1
 
 
 def timestamp_ticks(value, encoding):
@@ -36,6 +48,24 @@ def timestamp_ticks(value, encoding):
         value ^= value >> 16
         value ^= value >> 32
     return value
+
+
+def unfinished_scheduler_runs(events, latest_switches, last_switch_out):
+    """Close provable scheduler tails at the last recorded switch-out."""
+    for core, run in events.running.items():
+        pid, tid, begin = (run[key] for key in ('pid', 'tid', 'ticks'))
+        if latest_switches.get((pid, tid)) is not run:
+            continue
+        stop = last_switch_out
+        pending = events.pending.get(core)
+        if pending is not None and pending[0] in (2, 3):
+            # A switch header is evidence that the old run ended even
+            # when the rest of the record did not survive the capture.
+            stop = min(stop, pending[2])
+        if begin < stop:
+            yield dict(kind='scheduled', pid=pid, tid=tid, core=core,
+                       start_ticks=begin, stop_ticks=stop, priority=run['priority'],
+                       affinity=run['affinity'], stop_incident=UNKNOWN_THREAD_INCIDENT)
 
 
 def raw_bounds(data):

@@ -5,13 +5,15 @@ from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from hashlib import sha256
 from heapq import heapify, heappop, heappush
 from itertools import islice
 import json
 import mmap
 from pathlib import Path
+from shutil import copyfileobj
 import struct
 import subprocess
 import sys
@@ -23,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'profile'))
 from elf32 import Elf, sha
 
 from cpu_archive import CODE_ARM, CODE_THUMB, CODE_DATA, executable_symbol_owners, read_footer
-from cpu_trace import CPU_CYCLE_QUARTER_PA_TICKS, Events, pa_records, raw_bounds, timestamp_ticks
+from cpu_trace import (CPU_CLOCK_222_HZ, CPU_CYCLE_QUARTER_PA_TICKS, DECLARED_CPU_CLOCK_RATES,
+                       Events, pa_records, raw_bounds, timestamp_ticks, valid_pa_quarter_ticks)
 from macho import macho_image
 from pft_fiber import FiberRun, Fibers, SAVE_RETURN, SuspendedFiber, TRANSFER, find_fiber_code, find_ult_entries
 from pft_maps import mapped_image_symbols, read_map_windows, slice_schedule, window_for_slice, window_provenance
@@ -43,20 +46,24 @@ TRACE_NO_SYNC, TRACE_ON, TRACE_EOT, TRACE_ADDR_NACC = 1, 2, 3, 7
 TRACE_EXCEPTION, TRACE_EXCEPTION_RET = 9, 10
 SYSCALL_EXCEPTIONS = (2, 10)
 INTERRUPT_EXCEPTIONS = (14, 15)
+RAW_IRQ_SYSCALL = 'raw_irq_to_syscall'
 SET_ARM_CLOCK_NID = 0x74DB5AE5
 THREAD_CLOCK_PREFIX = 'pft-clock:'
 PROCESS_CLOCK_PREFIX = 'pft-clock-process:'
 CPU_CLOCK_MARKERS = {f'{prefix}{rate}': rate for prefix in (THREAD_CLOCK_PREFIX, PROCESS_CLOCK_PREFIX)
-                     for rate in CPU_CYCLE_QUARTER_PA_TICKS}
+                     for rate in DECLARED_CPU_CLOCK_RATES}
 CPU_CLOCK_ESTIMATE_TOLERANCE = 1  # PA tick
+encode_json = json.JSONEncoder(separators=(',', ':')).encode
 
 
 @dataclass(frozen=True)
 class PaEndpoint:
     ticks: tuple
-    cpu_hz: int
+    cpu_hz: Optional[int]
     bounds: tuple
     scheduler_bound: bool = False
+    raw_companion: bool = False
+    ult_bracket: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,8 +130,11 @@ class Invocation:
     # fragments survive only a proven handler resume or logical transfer.
     active_start: Optional[tuple] = None
     active_prefix: Optional[ActiveFragment] = None
+    raw_veneer_child_prefix: Optional[ActiveFragment] = None
+    raw_ult_handoff: Optional[tuple] = None
     unmapped_entry: bool = False
     entry_pa: Optional[PaEndpoint] = None
+    ult_entry_bracket: Optional[tuple] = None
     syscalls: int = 0
     interrupts: int = 0
     child_pa_quarter_ticks: Optional[int] = 0
@@ -132,6 +142,7 @@ class Invocation:
     own_timing: Optional[OwnTiming] = None
     opaque_syscall: bool = False
     opaque_resume: Optional[tuple] = None
+    profile: tuple = ()
 
     def exception_counts(self):
         counts = {}
@@ -283,11 +294,77 @@ def image_regions(spec, anchors=()):
     return elf.path, sha(elf.data), regions, image_symbols(elf, delta, executable, section_relative)
 
 
+class ProfileTotals:
+    __slots__ = ('calls', 'returns', 'inclusive_count', 'inclusive_cycles',
+                 'exclusive_count', 'exclusive_cycles')
+
+    def __init__(self):
+        self.calls = self.returns = self.inclusive_count = self.inclusive_cycles = 0
+        self.exclusive_count = self.exclusive_cycles = 0
+
+    def returned(self, inclusive, exclusive):
+        self.returns += 1
+        if inclusive is not None:
+            self.inclusive_count += 1
+            self.inclusive_cycles += inclusive
+        if exclusive is not None:
+            self.exclusive_count += 1
+            self.exclusive_cycles += exclusive
+
+    def report(self):
+        return dict(observed_calls=self.calls, paired_returns=self.returns,
+                    inclusive_timed_returns=self.inclusive_count, inclusive_cycles=self.inclusive_cycles,
+                    exclusive_timed_returns=self.exclusive_count, exclusive_cycles=self.exclusive_cycles)
+
+
+class CallProfile:
+    """Aggregate at the decoded edges and retain only unique functions and call sites."""
+
+    def __init__(self, symbols, tid=None, site_range=None):
+        self.symbols = symbols
+        self.tid = tid
+        self.site_range = site_range
+        self.owners = defaultdict(lambda: (defaultdict(ProfileTotals), defaultdict(ProfileTotals)))
+
+    def entered(self, thread, caller, target, site):
+        if self.tid is not None and (thread is None or thread[1] != self.tid):
+            return ()
+        if self.site_range is not None and not self.site_range[0] <= site < self.site_range[1]:
+            return ()
+        functions, edges = self.owners[thread]
+        function = functions[target]
+        edge = edges[caller, site, target]
+        function.calls += 1
+        edge.calls += 1
+        return function, edge
+
+    def address(self, address):
+        result = dict(address=address)
+        if address in self.symbols:
+            result['symbol'], result['module'] = self.symbols[address]
+        return result
+
+    def report(self):
+        threads = []
+        for owner, (functions, edges) in sorted(self.owners.items(), key=lambda row: row[0] or (-1, -1)):
+            pid, tid = owner if owner is not None else (None, None)
+            threads.append(dict(
+                pid=pid, tid=tid,
+                functions=[dict(**self.address(address), **stats.report())
+                           for address, stats in sorted(functions.items())],
+                edges=[dict(caller=caller, call_site=site, callee=callee, **stats.report())
+                       for (caller, site, callee), stats in sorted(
+                           edges.items(), key=lambda row: (-1 if row[0][0] is None else row[0][0], *row[0][1:]))]))
+        return dict(version=1, owner='entry_thread', tid_filter=self.tid, call_site_range=self.site_range,
+                    threads=threads)
+
+
 class Calls:
     """Follow proven links and returns inside a continuous decoded stream."""
 
     def __init__(self, output=None, require_thread=False, calls_only=False, symbols=None,
-                 recover_active_cycles=False, clock_markers=False, infer_clock=False, elapsed_pa=False):
+                 recover_active_cycles=False, clock_markers=False, infer_clock=False, elapsed_pa=False,
+                 profile=None):
         self.output = output
         self.elements = Counter()
         self.unavailable_addresses = Counter()
@@ -300,6 +377,8 @@ class Calls:
         self.interrupted_pc = None
         self.suspended_handler = None
         self.last_range_offset = None
+        self.raw_irq_prefixes = {}
+        self.irq_pa_returns = {}
         self.cycle = 0
         self.timing_generation = 0
         self.context = None
@@ -324,6 +403,7 @@ class Calls:
         self.clock_requests = []
         self.clock_request_intervals = defaultdict(list)
         self.elapsed_pa = elapsed_pa
+        self.profile = profile
 
     def emit(self, *, stock_direct_target=None, **event):
         if self.output is not None:
@@ -350,18 +430,24 @@ class Calls:
                 event['symbol'], event['module'] = self.symbols[address]
             if self.stock_callgraph is not None:
                 stock_event = event
+                packet_target = None
+                if (event['kind'] == 'call' and stock_direct_target in (None, -1) and self.cycle_index is not None
+                        and 'next_range_offset' in event and 'source_segment' not in event
+                        and self.cycle_index.confirm_branch(event['trace_offset'], event['next_range_offset'],
+                                                            event['target'])):
+                    packet_target = event['target']
                 if event.get('exclusive_cycle_source') is not None:
                     # Independently counted self spans do not establish the stock clock projection.
                     stock_event = dict(event, exclusive_cycles=None)
                     stock_event.pop('exclusive_cycle_source')
                     stock_event.pop('exclusive_pa_quarter_ticks', None)
                 self.stock_callgraph.observe(stock_event, stock_direct_target, clock=self.stock_pa_clock,
-                                             schedule=self.schedule_bounds)
+                                             schedule=self.schedule_bounds, packet_target=packet_target)
             if written:
                 if not self.write_stock_pa and 'stock_clock_inclusive_pa_ticks' in event:
                     event = dict(event)
                     event.pop('stock_clock_inclusive_pa_ticks')
-                self.output.write(json.dumps(event, separators=(',', ':')) + '\n')
+                self.output.write(encode_json(event) + '\n')
 
     def count(self, address, key, value=1):
         self.calls[address][key] += value
@@ -385,9 +471,37 @@ class Calls:
     def discard_entries(self, entries, index, reason, run):
         scope = {f'{run.kind}_id': run.object_id} if run is not None else {'fiber_id': None}
         for entry in reversed(entries):
+            prefix = self.observed_interrupt_prefix(entry, index) if reason == 'unmapped_control_flow' else {}
+            if self.raw_irq_prefixes:
+                prefix.update(self.raw_irq_prefixes.pop(entry.call_id, {}))
+            if self.irq_pa_returns:
+                self.irq_pa_returns.pop(entry.call_id, None)
             self.count(entry.address, 'incomplete')
             self.emit(kind='incomplete_call', call_id=entry.call_id, trace_offset=index,
-                      reason=reason, **scope, **entry.exception_counts())
+                      reason=reason, **scope, **entry.exception_counts(), **prefix)
+
+    def observed_interrupt_prefix(self, entry, boundary):
+        """Measure the owned execution up to an IRQ even if its continuation was lost."""
+        if (not self.recover_active_cycles or self.fibers is not None or not self.can_time_in_segment(entry)
+                or entry.unmapped_entry or entry.interrupts != 1 or entry.syscalls):
+            return {}
+        clock = self.cycle_index
+        start = entry.trace_offset
+        handler = clock.handler_entry
+        if (handler is None or entry.active_start != (self.segment, start, None)
+                or handler[1] not in INTERRUPT_EXCEPTIONS or not start < handler[0] < boundary):
+            return {}
+        stop, _ = handler
+        first, last = bisect_left(clock.exceptions, start), bisect_right(clock.exceptions, stop)
+        if last != first + 1 or clock.exceptions[first] != stop or not clock.active_bytes_observed(start, stop):
+            return {}
+        bounds = clock.clock_bounds(start, stop)
+        cycles = clock.contiguous_cycles(start, stop, include_exceptions=True)
+        if not cycles or bounds is None or not self.cycle_scope(*bounds, self.thread):
+            return {}
+        # An incomplete invocation retains only the independently observed
+        # prefix. Its return and whole-invocation timing remain unknown.
+        return dict(observed_active_prefix_cycles=cycles, observed_active_prefix_stop_offset=stop)
 
     def boundary(self, index, code, address):
         self.elements[f'boundary_{code}'] += 1
@@ -467,16 +581,49 @@ class Calls:
     def estimated_clock(self, entry, end_offset, cycles, *, measured=False):
         if not self.can_time_in_segment(entry) or (not measured and self.call_cycle_evidence(entry, end_offset) != cycles):
             return None
-        return self.scoped_clock_estimate(entry.trace_offset, end_offset, across_handlers=measured)
+        estimate = self.scoped_clock_estimate(entry.trace_offset, end_offset, across_handlers=measured,
+                                              allow_edge=not measured)
+        if estimate is None and not measured:
+            estimate = self.scoped_clock_estimate(entry.trace_offset, end_offset, across_handlers=True,
+                                                  allow_restarts=False, allow_edge=True)
+        return estimate
 
-    def scoped_clock_estimate(self, start, stop, *, across_handlers=False):
-        estimate = self.cycle_index.estimate_clock(start, stop, across_handlers=across_handlers)
+    def scoped_clock_estimate(self, start, stop, *, across_handlers=False, allow_restarts=True, allow_edge=False):
+        estimate = self.cycle_index.estimate_clock(start, stop, across_handlers=across_handlers,
+                                                  allow_restarts=allow_restarts)
+        if estimate is None and allow_edge:
+            estimate = self.cycle_index.edge_clock_estimate(start, stop, across_handlers=across_handlers)
         if (estimate is not None and self.cycle_scope(*estimate[1], self.thread)
                 and not self.clock_request_overlaps(estimate[1])):
             return estimate
         return None
 
-    def fragment_clock_rate(self, begin, end, bounds):
+    def requested_active_clock(self, entry, end_offset, cycles, *, measured=False):
+        if (self.schedule_bounds is None or not self.can_time_in_segment(entry)
+                or not self.clock_request_intervals.get(self.thread[0])):
+            return None
+        clock = self.cycle_index
+        begin = entry.trace_offset
+        observed = (clock.active_cycles(begin, end_offset, require_exception=True) if measured else
+                    self.call_cycle_evidence(entry, end_offset))
+        if observed is None or observed != cycles:
+            return None
+        bounds = clock.clock_bounds(begin, end_offset, fallback=self.schedule_bounds)
+        rate = self.requested_clock_rate(begin, end_offset, bounds)
+        return (rate, bounds) if rate is not None else None
+
+    def requested_clock_rate(self, begin, end, bounds):
+        clock = self.cycle_index
+        if (bounds is None or self.schedule_bounds is None or not self.cycle_scope(*bounds, self.thread)
+                or clock.rate_changed(begin, end) or self.clock_request_overlaps(bounds)):
+            return None
+        for start, stop, rate in self.clock_request_intervals.get(self.thread[0], ()):
+            if start <= bounds[0] <= bounds[1] <= stop:
+                window = max(start, self.schedule_bounds[0]), min(stop, self.schedule_bounds[1])
+                return clock.estimate_requested_clock(begin, end, rate, window)
+        return None
+
+    def fragment_clock_rate(self, begin, end, bounds, *, syscall_edge=False):
         clock = self.cycle_index
         if clock.rate_changed(begin, end):
             return None
@@ -487,51 +634,201 @@ class Calls:
         strict = self.scoped_clock_estimate(begin, end)
         if strict is not None:
             return strict[0]
-        for start, stop, rate in self.clock_request_intervals.get(self.thread[0], ()):
-            if start <= bounds[0] <= bounds[1] <= stop:
-                window = max(start, self.schedule_bounds[0]), min(stop, self.schedule_bounds[1])
-                return clock.estimate_requested_clock(begin, end, rate, window)
+        if clock.contiguous_cycles(begin, end) is not None:
+            across = self.scoped_clock_estimate(begin, end, across_handlers=True, allow_restarts=False)
+            if across is not None:
+                return across[0]
+        if syscall_edge:
+            edge = clock.edge_clock_estimate(begin, end, across_handlers=True)
+            if (edge is not None and self.cycle_scope(*edge[1], self.thread)
+                    and not self.clock_request_overlaps(edge[1])):
+                return edge[0]
+        return self.requested_clock_rate(begin, end, bounds)
+
+    def raw_logical_pa(self, offset, run):
+        resolve = self.cycle_index.raw_logical_endpoint
+        if resolve is not None and run is not None:
+            original = resolve(self.cycle_index, offset, self.thread, run)
+            if original is not None:
+                tick, rate, bracket, rate_bounds, *extra = original
+                request_bounds = extra[0] if extra else rate_bounds
+                if (self.cycle_scope(*rate_bounds, self.thread)
+                        and not self.clock_request_overlaps(request_bounds)):
+                    return PaEndpoint((tick, tick), rate, bracket, raw_companion=True)
         return None
 
     def pa_endpoint(self, offset, *, active_start=None):
         clock = self.cycle_index
         if clock is None or self.thread is None or self.cycle_scope is None:
             return None
+        if clock.raw_logical_endpoint is not None and self.fibers is not None and self.fibers.known:
+            original = self.raw_logical_pa(offset, self.fibers.active_run)
+            if original is not None:
+                return original
         bounds = clock.clock_bounds(offset, offset)
         rate = None
         if bounds is not None:
+            inferred_bounds = None
             if self.infer_clock:
                 estimate = self.scoped_clock_estimate(offset, offset)
-                rate = estimate[0] if estimate is not None else None
+                if estimate is None:
+                    estimate = self.scoped_clock_estimate(offset, offset, across_handlers=True, allow_restarts=False)
+                if estimate is not None:
+                    rate, inferred_bounds = estimate
             else:
                 rate = self.marker_clock_rate(bounds)
-            if rate is not None and (ticks := clock.anchored_pa_ticks(offset, rate)) is not None:
-                endpoint = PaEndpoint(ticks, rate, bounds)
-                if not self.infer_clock and ticks[0] != ticks[1]:
-                    return self.refine_pa_endpoint(offset, endpoint)
-                return endpoint
+            if rate is not None:
+                ticks = clock.anchored_pa_ticks(offset, rate, allowed_bounds=inferred_bounds,
+                                                allow_slip=self.infer_clock)
+                endpoint_bounds = bounds
+                if ticks is None and not self.infer_clock:
+                    slip = clock.quantized_adjacent_pa_bracket(offset, rate)
+                    if slip is not None and self.marker_clock_rate(slip[1]) == rate:
+                        ticks, endpoint_bounds = slip
+                elif ticks is not None and self.infer_clock and clock.anchored_pa_ticks(offset, rate, allow_slip=False) is None:
+                    slip = clock.quantized_adjacent_pa_bracket(offset, rate, allowed_bounds=inferred_bounds)
+                    if slip is not None:
+                        ticks, endpoint_bounds = slip
+                if ticks is not None:
+                    endpoint = PaEndpoint(ticks, rate, endpoint_bounds)
+                    if ticks[0] != ticks[1]:
+                        endpoint = self.refine_pa_endpoint(offset, endpoint, inferred_bounds=inferred_bounds)
+                        if self.infer_clock and endpoint.ticks[0] != endpoint.ticks[1]:
+                            return self.refine_inferred_pa_endpoint(offset, endpoint)
+                    return endpoint
         if self.infer_clock:
-            estimate = clock.initial_endpoint_clock(offset) if bounds is not None else None
+            estimate = None
+            if bounds is not None:
+                estimate = (clock.edge_clock_estimate(offset, offset)
+                            or clock.edge_clock_estimate(offset, offset, across_handlers=True))
             if estimate is not None:
                 observed_rate, observed_scope = estimate
                 if self.cycle_scope(*observed_scope, self.thread) and not self.clock_request_overlaps(observed_scope):
-                    tick = clock.anchored_pa_tick(offset, observed_rate)
+                    tick = clock.anchored_pa_tick(offset, observed_rate, allowed_bounds=observed_scope)
                     if tick is not None:
                         return PaEndpoint((tick, tick), observed_rate, bounds)
+            endpoint = self.inferred_partial_pa_endpoint(offset)
+            if endpoint is not None:
+                return endpoint
+            if bounds is not None and clock.counted_restarts and self.schedule_bounds is not None:
+                if self.schedule_bounds[0] <= bounds[0] <= bounds[1] <= self.schedule_bounds[1]:
+                    estimate = self.scoped_clock_estimate(offset, offset, across_handlers=True)
+                    if estimate is not None:
+                        rate, _ = estimate
+                        tick = clock.counted_restart_pa_tick(offset, rate)
+                        if tick is not None:
+                            return PaEndpoint((tick, tick), rate, bounds)
+                elif bounds[0] < self.schedule_bounds[0] <= bounds[1] <= self.schedule_bounds[1]:
+                    recovered = clock.cross_schedule_counted_restart_pa(offset, self.schedule_bounds)
+                    if recovered is not None:
+                        tick, rate, bracket, rate_bounds, request_bounds = recovered
+                        if (self.cycle_scope(*rate_bounds, self.thread)
+                                and not self.clock_request_overlaps(request_bounds)):
+                            return PaEndpoint((tick, tick), rate, bracket)
+            if bounds is None:
+                if clock.raw_prefix_endpoint is not None:
+                    original = clock.raw_prefix_endpoint(clock, offset)
+                    if original is not None:
+                        tick, rate, bracket, rate_bounds = original
+                        if self.cycle_scope(*rate_bounds, self.thread) and not self.clock_request_overlaps(rate_bounds):
+                            return PaEndpoint((tick, tick), rate, bracket, scheduler_bound=True, raw_companion=True)
             return None
         if self.schedule_bounds is None:
             return None
-        bracket = clock.restart_pa_bracket(offset, self.schedule_bounds)
+        bracket = clock.partial_pa_bracket(offset, self.schedule_bounds)
         if bracket is not None:
             partial_bounds = bracket[0][1], bracket[1][1]
             partial_rate = self.marker_clock_rate(partial_bounds)
             if partial_rate is not None and (ticks := clock.anchored_pa_ticks(offset, partial_rate, bracket=bracket)) is not None:
                 return PaEndpoint(ticks, partial_rate, partial_bounds)
         if rate is not None and self.schedule_bounds[0] <= bounds[0] <= bounds[1] <= self.schedule_bounds[1]:
-            tick = clock.counted_restart_pa_tick(offset, rate)
+            tick = clock.counted_restart_pa_tick(offset, rate, require_branch_target=True)
             if tick is not None:
                 return PaEndpoint((tick, tick), rate, bounds)
         return self.clipped_pa_endpoint(offset, active_start)
+
+    def inferred_partial_pa_endpoint(self, offset):
+        if self.schedule_bounds is None:
+            return None
+        clock = self.cycle_index
+        bracket = (clock.partial_pa_bracket(offset, self.schedule_bounds, initial=True)
+                   or clock.partial_pa_bracket(offset, self.schedule_bounds))
+        if bracket is None:
+            return None
+        estimate = clock.partial_clock(bracket)
+        if estimate is None:
+            return None
+        rate, scope = estimate
+        if self.cycle_scope(*scope, self.thread) and not self.clock_request_overlaps(scope):
+            ticks = clock.anchored_pa_ticks(offset, rate, bracket=bracket)
+            if ticks is not None and ticks[0] == ticks[1]:
+                return PaEndpoint(ticks, rate, (bracket[0][1], bracket[1][1]), scheduler_bound=True)
+        return None
+
+    def syscall_resume_pa_bound(self, offset, active_start):
+        """Bound a resumed branch between the native syscall exit and a hardware stamp."""
+        if active_start is None:
+            return None
+        segment, branch, resumed_at = active_start
+        if segment != self.segment or resumed_at is None:
+            return None
+        return self.owned_pa_prefix(offset, resumed_at, branch)
+
+    def raw_veneer_pa_bound(self, offset, active_start):
+        """Bound the raw IRQ-to-syscall wrapper's return before the first archived stamp."""
+        clock = self.cycle_index
+        if clock.raw_resumed_prefix is None or active_start is None:
+            return None
+        segment, resume, exited = active_start
+        if segment != self.segment or exited is None:
+            return None
+        interval = clock.raw_resumed_prefix(clock, resume, offset, exited)
+        if interval is None:
+            return None
+        stamp, time, lead, tail = interval
+        bracket = exited, time
+        rate = self.requested_clock_rate(resume, stamp, bracket)
+        if rate is None:
+            return None
+        scale = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+        lower, upper = 4 * exited + lead * scale, 4 * (time + 1) - tail * scale
+        if lower < upper:
+            return PaEndpoint((lower // 4, (upper - 1) // 4), rate, bracket,
+                              scheduler_bound=True, raw_companion=True)
+        return None
+
+    def owned_pa_prefix(self, offset, lower_tick, counted_from, *, ult_bracket=False):
+        """Use an owned lower bound and a continuous path to the first stamp."""
+        clock = self.cycle_index
+        if (clock is None or self.schedule_bounds is None or self.cycle_scope is None or not clock.stamp_offsets
+                or not counted_from <= offset < clock.stamp_offsets[0]):
+            return None
+        stamped_at = clock.stamp_times[0]
+        start, stop = self.schedule_bounds
+        if (not start <= lower_tick <= stamped_at <= stop
+                or not self.cycle_scope(lower_tick, stamped_at, self.thread)
+                or clock.contiguous_cycles(counted_from, clock.stamp_offsets[0], include_exceptions=True) is None):
+            return None
+        bound = lower_tick, stamped_at
+        return PaEndpoint(bound, None, bound, scheduler_bound=True, ult_bracket=ult_bracket)
+
+    def syscall_entry_pa_bound(self, entry, trap, syscall_start):
+        """Bound a mapped invocation before its observed syscall trap."""
+        if self.schedule_bounds is None or not self.can_time_in_segment(entry):
+            return None
+        clock = self.cycle_index
+        offset = entry.trace_offset
+        if not clock.stamp_offsets or not clock.stamp_offsets[-1] < offset <= trap:
+            return None
+        stamped_at = clock.stamp_times[-1]
+        start, stop = self.schedule_bounds
+        if (not start <= stamped_at <= syscall_start <= stop
+                or not self.cycle_scope(stamped_at, syscall_start, self.thread)
+                or clock.contiguous_cycles(clock.stamp_offsets[-1], offset, include_exceptions=True) is None
+                or clock.contiguous_cycles(offset, trap, include_exceptions=True) is None):
+            return None
+        bound = stamped_at, syscall_start
+        return PaEndpoint(bound, None, bound, scheduler_bound=True)
 
     def clipped_pa_endpoint(self, offset, active_start):
         """Bound an observed flow item using one raw stamp and the native run edges."""
@@ -582,16 +879,23 @@ class Calls:
         bounds = min(span[0] for _, span in candidates), max(span[1] for _, span in candidates)
         return PaEndpoint((lower // 4, (upper - 1) // 4), rate, bounds, scheduler_bound=True)
 
-    def refine_pa_endpoint(self, offset, endpoint):
-        """Use an adjacent stamp if it proves one tick within the declared-rate run."""
+    def refine_pa_endpoint(self, offset, endpoint, *, inferred_bounds=None):
+        """Use adjacent stamps inside the established rate window."""
         clock = self.cycle_index
         rate = endpoint.cpu_hz
+
+        def supports_rate(bounds):
+            if inferred_bounds is not None:
+                begin, end = bounds
+                return inferred_bounds[0] <= begin <= end <= inferred_bounds[1]
+            return self.marker_clock_rate(bounds) == rate
+
         lower, upper = clock.anchored_pa_limits(offset, rate)
         first, last = endpoint.bounds
         for bracket in clock.adjacent_pa_brackets(offset):
             (begin, start), (end, stop) = bracket
             bounds = (start, stop)
-            if clock.clock_bounds(begin, end) != bounds or self.marker_clock_rate(bounds) != rate:
+            if clock.clock_bounds(begin, end) != bounds or not supports_rate(bounds):
                 continue
             limits = clock.anchored_pa_limits(offset, rate, bracket=bracket)
             if limits is None:
@@ -601,13 +905,100 @@ class Calls:
                 lower, upper = max(lower, lo), min(upper, hi)
                 first, last = min(first, start), max(last, stop)
         combined = first, last
-        if (lower < upper and lower // 4 == (upper - 1) // 4
-                and self.marker_clock_rate(combined) == rate):
+        if lower < upper and lower // 4 == (upper - 1) // 4 and supports_rate(combined):
             tick = lower // 4
             return PaEndpoint((tick, tick), rate, combined)
         return endpoint
 
+    def refine_inferred_pa_endpoint(self, offset, endpoint):
+        """Resolve a fractional PA tick with more same-run hardware stamps."""
+        rate = endpoint.cpu_hz
+        clock = self.cycle_index
+        scope = self.thread, self.schedule_bounds
+
+        def owned(begin, end):
+            return self.cycle_scope(begin, end, self.thread) and not self.clock_request_overlaps((begin, end))
+
+        bracket = clock.owned_phase_bracket(offset, rate, scope, owned)
+        if bracket is None or not owned(bracket[0][1], bracket[1][1]):
+            return endpoint
+        ticks = clock.anchored_pa_ticks(offset, rate, bracket=bracket)
+        if ticks is None or not endpoint.ticks[0] <= ticks[0] == ticks[1] <= endpoint.ticks[1]:
+            return endpoint
+        return replace(endpoint, ticks=ticks, bounds=(bracket[0][1], bracket[1][1]))
+
+    def refine_irq_pa_endpoint(self, offset, endpoint):
+        """Tighten a verified IRQ endpoint in its continuous, owned clock run."""
+        clock = self.cycle_index
+        if (endpoint is None or endpoint.ticks[0] == endpoint.ticks[1]
+                or not self.infer_clock or clock is None or self.cycle_scope is None):
+            return endpoint
+        rate = endpoint.cpu_hz
+        offsets, ticks = clock.stamp_offsets, clock.stamp_times
+        left, right = bisect_right(offsets, offset) - 1, bisect_left(offsets, offset)
+        if rate not in CPU_CYCLE_QUARTER_PA_TICKS or not 0 <= left < right < len(offsets):
+            return endpoint
+        rates = clock.index_clock_intervals(include_exceptions=True)
+        phase = rates[left]
+        if phase[0] != rate:
+            return endpoint
+        limits = clock.anchored_pa_limits(offset, rate)
+        if limits is None:
+            return endpoint
+        lower, upper = limits
+
+        def owned(first, last):
+            bounds = ticks[first], ticks[last]
+            return self.cycle_scope(*bounds, self.thread) and not self.clock_request_overlaps(bounds)
+
+        while True:
+            before = left > 0 and rates[left - 1] == phase and owned(left - 1, right)
+            after = right < len(rates) and rates[right] == phase and owned(left - int(before), right + 1)
+            if not before and not after:
+                return endpoint
+            left, right = left - int(before), right + int(after)
+            bracket = ((offsets[left], ticks[left]), (offsets[right], ticks[right]))
+            limits = clock.anchored_pa_limits(offset, rate, bracket=bracket)
+            if limits is None:
+                return endpoint
+            lower, upper = max(lower, limits[0]), min(upper, limits[1])
+            if lower >= upper:
+                return endpoint
+            first, last = lower // 4, (upper - 1) // 4
+            if first == last:
+                return replace(endpoint, ticks=(first, first), bounds=(ticks[left], ticks[right]))
+
+    def ult_pa_bracket(self, offset):
+        """Bound an endpoint with PA stamps in its active ULT's physical run."""
+        if self.fibers is None or not self.fibers.known or self.cycle_scope is None:
+            return None
+        run = self.fibers.active_run
+        clock = self.cycle_index
+        if run is None or run.kind != 'ult' or clock is None:
+            return None
+        bounds = clock.clock_bounds(offset, offset)
+        if bounds is None:
+            if not clock.owned_native_prefix(offset):
+                return None
+            endpoint = self.owned_pa_prefix(offset, clock.native_run_start, offset, ult_bracket=True)
+            if endpoint is None:
+                return None
+            bounds = endpoint.bounds
+        else:
+            left = clock.stamp_offsets[bisect_right(clock.stamp_offsets, offset) - 1]
+            right = clock.stamp_offsets[bisect_left(clock.stamp_offsets, offset)]
+            first, last = bisect_left(clock.gaps, left), bisect_right(clock.gaps, right)
+            # A normal counted I-sync does not break PA timestamp ordering.
+            if first != last and (last != first + 1 or clock.gaps[first] not in clock.counted_restarts):
+                return None
+            endpoint = PaEndpoint(bounds, None, bounds, ult_bracket=True)
+        if (not self.cycle_scope(*bounds, self.thread)
+                or bounds[0] >= bounds[1] or run.start > bounds[1] or bounds[0] > run.stop):
+            return None
+        return run, endpoint
+
     def anchored_pa_elapsed(self, entry, resume, target, at, observed_resume):
+        irq_proof = self.irq_pa_returns.pop(entry.call_id, None) if self.irq_pa_returns else None
         clock = self.cycle_index
         if clock is None or self.thread is None or entry.thread is None or entry.thread[0] != self.thread[0]:
             return None
@@ -616,6 +1007,21 @@ class Calls:
             return None
         first = entry.entry_pa
         last = self.pa_endpoint(stop, active_start=entry.active_start)
+        if irq_proof is not None and irq_proof[:2] == (self.segment, stop):
+            first = irq_proof[2]
+            last = self.refine_irq_pa_endpoint(stop, last)
+        if last is None and self.infer_clock and entry.thread == self.thread:
+            if entry.handler_recovery == 'ptm_scheduled_syscall':
+                last = self.syscall_resume_pa_bound(stop, entry.active_start)
+            elif observed_resume and entry.handler_recovery == RAW_IRQ_SYSCALL:
+                last = self.raw_veneer_pa_bound(stop, entry.active_start)
+        if (self.infer_clock and (first is None or last is None) and entry.segment != self.segment
+                and entry.ult_entry_bracket is not None and (returned := self.ult_pa_bracket(stop)) is not None):
+            initial, begin = entry.ult_entry_bracket
+            resumed, end = returned
+            if (initial.object_id == resumed.object_id and initial.ordinal < resumed.ordinal
+                    and initial.stop <= resumed.start):
+                first, last = first or begin, last or end
         rate = None
         if entry.segment == self.segment:
             if not self.can_time_in_segment(entry):
@@ -635,7 +1041,7 @@ class Calls:
             return None
         return first, last, rate, stop
 
-    def active_fragment(self, entry, end, *, trap=None):
+    def active_fragment(self, entry, end, *, trap=None, include_prefix=True):
         clock = self.cycle_index
         if entry.active_start is None or clock is None or self.schedule_bounds is None:
             return None
@@ -654,12 +1060,16 @@ class Calls:
         bounds = max(bounds[0], start_tick), min(bounds[1], stop_tick)
         if bounds[0] > bounds[1]:
             return None
-        clock_rate = self.fragment_clock_rate(begin, end, bounds)
+        # Counted handler packets may corroborate the rate at the slice edge.
+        # The separately measured active cycles still exclude handler work.
+        syscall_edge = (not trap.interrupt if trap is not None else
+                        resumed_at is not None and entry.handler_recovery == 'ptm_scheduled_syscall')
+        clock_rate = self.fragment_clock_rate(begin, end, bounds, syscall_edge=syscall_edge)
         pa_quarter_ticks = cycles * CPU_CYCLE_QUARTER_PA_TICKS[clock_rate] if clock_rate is not None else None
         stock_ticks = self.stock_fragment_ticks(entry, begin, end, trap, resumed_at)
         fragment = ActiveFragment(cycles, clock.active_bytes_observed(begin, end, accounted_children=True),
                                   clock_rate, pa_quarter_ticks, stock_ticks)
-        if entry.active_prefix is not None:
+        if include_prefix and entry.active_prefix is not None:
             fragment = entry.active_prefix.combine(fragment)
         return fragment
 
@@ -698,7 +1108,7 @@ class Calls:
             return None
         start = entry.trace_offset
         first, last = bisect_left(clock.exceptions, start), bisect_right(clock.exceptions, stop)
-        if last - first != 1:
+        if first == last or irq and last - first != 1:
             return None
         trap = clock.exceptions[first]
         if (trap in clock.syscall_handlers) == irq:
@@ -706,16 +1116,26 @@ class Calls:
         resume = clock.handlers.get(trap)
         if resume is None or not start < trap < resume <= stop:
             return None
+        if last - first > 1 and (entry.syscalls != 1 or any(
+                nested >= resume or nested not in clock.nested_handler_irqs
+                for nested in clock.exceptions[first + 1:last])):
+            return None
         if irq:
-            if clock.contiguous_cycles(start, stop, include_exceptions=True) is None:
-                return None
-            return self.stock_pa_clock.duration(start, stop, self.schedule_bounds, monotonic=True)
+            projected = self.stock_pa_clock.endpoints(start, stop, self.schedule_bounds, monotonic=True)
+            if projected is not None:
+                if clock.contiguous_cycles(start, stop, include_exceptions=True) is not None:
+                    return projected[1] - projected[0]
+                calibrated = self.scoped_clock_estimate(start, stop, across_handlers=True)
+                if calibrated is not None and clock.counted_handler_pa_endpoints(
+                        start, trap, resume, stop, calibrated[0]) == projected:
+                    return projected[1] - projected[0]
+            return None
         left = self.stock_pa_clock.endpoints(start, trap, self.schedule_bounds)
         right = self.stock_pa_clock.endpoints(resume, stop, self.schedule_bounds)
         if left is None or right is None:
             return None
         stock = self.stock_callgraph
-        if stock is not None and stock.syscall_edges is not None:
+        if stock is not None:
             handler = self.segment, trap, resume
             stock.observe_syscall_edge(entry.call_id, left[1], True, handler)
             stock.observe_syscall_edge(entry.call_id, right[0], False, handler)
@@ -743,7 +1163,7 @@ class Calls:
 
     def stock_syscall_edge(self, record, offset, *, entering):
         stock = self.stock_callgraph
-        if (not record.interrupt and stock is not None and stock.syscall_edges is not None
+        if (not record.interrupt and stock is not None
                 and self.stock_pa_clock is not None and self.stack):
             point = self.stock_pa_clock.endpoints(offset, offset, self.schedule_bounds)
             if point is not None:
@@ -770,9 +1190,33 @@ class Calls:
         for entry in self.stack:
             entry.active_prefix = self.active_fragment(entry, offset, trap=record)
             entry.active_start = None
+            if (self.elapsed_pa and self.infer_clock and not record.interrupt
+                    and entry.entry_pa is None and entry.active_prefix is not None):
+                entry.entry_pa = self.syscall_entry_pa_bound(entry, offset, record.start)
         if any(entry.active_prefix is not None for entry in self.stack):
             self.suspended_handler = record
             self.stock_syscall_edge(record, offset, entering=True)
+
+    def suspend_in_raw_syscall_veneer(self, record, irq, tail_cycles, rate, child_cycles):
+        if (not self.stack or self.fibers is not None or any(entry.active_prefix is not None for entry in self.stack)):
+            return
+        prefixes = [self.active_fragment(entry, irq, trap=record) for entry in self.stack]
+        if prefixes[-1] is None:
+            return
+        scale = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+        quarters = tail_cycles * scale
+        wrapper = self.stack[-1]
+        if child_cycles is not None:
+            wrapper.raw_veneer_child_prefix = ActiveFragment(child_cycles, True, rate, child_cycles * scale)
+        for entry, prefix in zip(self.stack, prefixes):
+            if prefix is not None:
+                # The ARM call contributes to this wrapper's inclusive time.
+                # Its self time needs the nested call's complete measurement.
+                covered = entry is not wrapper or child_cycles is not None
+                tail = ActiveFragment(tail_cycles, covered, rate, quarters)
+                entry.active_prefix = prefix.combine(tail)
+                entry.active_start = None
+                entry.handler_recovery = RAW_IRQ_SYSCALL
 
     def resume_handler(self, offset, target):
         record, self.suspended_handler = self.suspended_handler, None
@@ -819,7 +1263,7 @@ class Calls:
             return None
         timing.cycles += cycles
         if timing.pa_quarter_ticks is not None:
-            rate = None if clock.rate_changed(begin, end) else self.marker_clock_rate(bounds)
+            rate = self.fragment_clock_rate(begin, end, bounds)
             if rate is None:
                 timing.pa_quarter_ticks = None
             else:
@@ -828,8 +1272,18 @@ class Calls:
         return timing
 
     def returned(self, index, target, at, cycle, generation, *, source=None,
-                 observed_resume=False, verified_veneer=False):
+                 observed_resume=False, verified_veneer=False, raw_veneer_child=None):
         entry = self.stack.pop()
+        if entry.raw_veneer_child_prefix is not None:
+            if raw_veneer_child is None:
+                entry.child_timing_known = False
+            else:
+                entry.child_cycles += raw_veneer_child.cycles
+                quarters = raw_veneer_child.pa_quarter_ticks
+                if quarters is None or entry.child_pa_quarter_ticks is None:
+                    entry.child_pa_quarter_ticks = None
+                else:
+                    entry.child_pa_quarter_ticks += quarters
         cycles = cycle - entry.cycle if entry.generation == generation else None
         active = None
         if cycles is None and entry.active_prefix is not None and self.cycle_index is not None:
@@ -883,68 +1337,89 @@ class Calls:
             own = self.close_own_span(entry, at)
             if own is not None:
                 exclusive = own.cycles
-        event = dict(kind='return', trace_offset=at, next_range_offset=index, function=entry.address,
-                     target=target, cycles=cycles, exclusive_cycles=exclusive,
-                     call_id=entry.call_id, context_id=self.context, **entry.exception_counts())
-        if source is not None:
-            event.update(source)
-        if (self.fibers is not None and self.fibers.active_run is not None and entry.thread is not None
-                and (entry.thread, entry.core) != (self.thread, self.core)):
-            event.update(entry_tid=entry.thread[1], entry_core=entry.core, entry_segment=entry.segment)
-        if observed_resume:
-            event['matched_resume_address'] = True
-        if own is not None:
-            event['exclusive_cycle_source'] = 'ptm_veneer_parent_spans'
-            if own.pa_quarter_ticks is not None:
-                event['exclusive_pa_quarter_ticks'] = own.pa_quarter_ticks
-        stock_ticks = self.stock_active_ticks(entry, at, cycles, active, exception_stop)
-        if stock_ticks is not None:
-            event['stock_clock_inclusive_pa_ticks'] = stock_ticks
-        if exception_stop is not None:
-            event['cycle_source'] = 'ptm_exception_boundaries'
-            if handler_cycles is not None:
-                event['exception_handler_cycles'] = handler_cycles
-        clock_stop = at if exception_stop is None else exception_stop
-        if opaque_cycles is not None:
-            event['cycle_source'] = 'ptm_opaque_child_span'
-            clock_stop = measurement[1]
-        if active is not None:
-            event['cycle_source'] = entry.handler_recovery or 'ptm_waypoints'
-            if active.cpu_hz is not None and not self.infer_clock:
-                event['cpu_clock_hz'] = active.cpu_hz
-            if active.pa_quarter_ticks is not None:
-                prefix = 'estimated_' if self.infer_clock else ''
-                mode = 'estimated' if self.infer_clock else 'declared'
-                self.elements[f'timed_at_{mode}_cpu_clock'] += 1
-                if self.infer_clock or active.cpu_hz is None:
-                    event[f'{prefix}inclusive_pa_quarter_ticks'] = active.pa_quarter_ticks
-                    if exclusive is not None and entry.child_pa_quarter_ticks is not None:
-                        own = active.pa_quarter_ticks - entry.child_pa_quarter_ticks
-                        if 3 * exclusive <= own <= 4 * exclusive:
-                            event[f'{prefix}exclusive_pa_quarter_ticks'] = own
-        elif cycles is not None and self.clock_markers is not None:
-            clock = self.declared_clock(entry, clock_stop, measured=exception_stop is not None)
-            if clock is not None:
-                hz, bounds, scheduler_bound = clock
-                event.update(cpu_clock_hz=hz, clock_bracket_pa_ticks=bounds)
-                if scheduler_bound:
-                    event['clock_bracket_source'] = 'ptm_and_scheduler'
-                self.elements['timed_at_declared_cpu_clock'] += 1
-            else:
-                self.elements['unproven_cpu_clock'] += 1
-        elif cycles is not None and self.infer_clock:
-            clock = self.estimated_clock(entry, clock_stop, cycles,
-                                         measured=exception_stop is not None)
-            if clock is not None:
-                hz, bounds = clock
-                event.update(estimated_cpu_clock_hz=hz, clock_estimate_pa_ticks=bounds)
-                self.elements['timed_at_estimated_cpu_clock'] += 1
-            else:
-                self.elements['unproven_cpu_clock'] += 1
-        quarters = event.get('estimated_inclusive_pa_quarter_ticks' if self.infer_clock else 'inclusive_pa_quarter_ticks')
-        hz = event.get('estimated_cpu_clock_hz' if self.infer_clock else 'cpu_clock_hz')
-        if hz is not None:
-            quarters = cycles * CPU_CYCLE_QUARTER_PA_TICKS[hz]
+        if entry.profile:
+            function, edge = entry.profile
+            function.returned(cycles, exclusive)
+            edge.returned(cycles, exclusive)
+        event, quarters = None, None
+        if self.output is not None or self.clock_markers is not None or self.infer_clock or self.elapsed_pa:
+            event = dict(kind='return', trace_offset=at, next_range_offset=index, function=entry.address,
+                         target=target, cycles=cycles, exclusive_cycles=exclusive,
+                         call_id=entry.call_id, context_id=self.context, **entry.exception_counts())
+            if self.raw_irq_prefixes:
+                event.update(self.raw_irq_prefixes.pop(entry.call_id, {}))
+            if source is not None:
+                event.update(source)
+            if (self.fibers is not None and self.fibers.active_run is not None and entry.thread is not None
+                    and (entry.thread, entry.core) != (self.thread, self.core)):
+                event.update(entry_tid=entry.thread[1], entry_core=entry.core, entry_segment=entry.segment)
+            if observed_resume:
+                event['matched_resume_address'] = True
+            if own is not None:
+                event['exclusive_cycle_source'] = 'ptm_veneer_parent_spans'
+                if own.pa_quarter_ticks is not None:
+                    prefix = 'estimated_' if self.infer_clock else ''
+                    event[f'{prefix}exclusive_pa_quarter_ticks'] = own.pa_quarter_ticks
+            stock_ticks = self.stock_active_ticks(entry, at, cycles, active, exception_stop)
+            if stock_ticks is not None:
+                event['stock_clock_inclusive_pa_ticks'] = stock_ticks
+            if exception_stop is not None:
+                event['cycle_source'] = 'ptm_exception_boundaries'
+                if handler_cycles is not None:
+                    event['exception_handler_cycles'] = handler_cycles
+            clock_stop = at if exception_stop is None else exception_stop
+            if opaque_cycles is not None:
+                event['cycle_source'] = 'ptm_opaque_child_span'
+                clock_stop = measurement[1]
+            if active is not None:
+                if entry.handler_recovery == RAW_IRQ_SYSCALL:
+                    event['cycle_source'] = 'ptm_scheduled_syscall'
+                    event['active_cycle_provenance'] = RAW_IRQ_SYSCALL
+                    if exclusive is not None and raw_veneer_child is not None:
+                        event['exclusive_cycle_source'] = RAW_IRQ_SYSCALL
+                else:
+                    event['cycle_source'] = entry.handler_recovery or 'ptm_waypoints'
+                if active.cpu_hz is not None and not self.infer_clock:
+                    event['cpu_clock_hz'] = active.cpu_hz
+                if active.pa_quarter_ticks is not None:
+                    prefix = 'estimated_' if self.infer_clock else ''
+                    mode = 'estimated' if self.infer_clock else 'declared'
+                    self.elements[f'timed_at_{mode}_cpu_clock'] += 1
+                    if self.infer_clock or active.cpu_hz is None:
+                        event[f'{prefix}inclusive_pa_quarter_ticks'] = active.pa_quarter_ticks
+                        if exclusive is not None and entry.child_pa_quarter_ticks is not None:
+                            own = active.pa_quarter_ticks - entry.child_pa_quarter_ticks
+                            if valid_pa_quarter_ticks(exclusive, own, inferred=self.infer_clock):
+                                event[f'{prefix}exclusive_pa_quarter_ticks'] = own
+            elif cycles is not None and self.clock_markers is not None:
+                clock = self.declared_clock(entry, clock_stop, measured=exception_stop is not None)
+                if clock is not None:
+                    hz, bounds, scheduler_bound = clock
+                    event.update(cpu_clock_hz=hz, clock_bracket_pa_ticks=bounds)
+                    if scheduler_bound:
+                        event['clock_bracket_source'] = 'ptm_and_scheduler'
+                    self.elements['timed_at_declared_cpu_clock'] += 1
+                else:
+                    self.elements['unproven_cpu_clock'] += 1
+            elif cycles is not None and self.infer_clock:
+                clock = self.estimated_clock(entry, clock_stop, cycles,
+                                             measured=exception_stop is not None)
+                from_request = clock is None
+                if from_request:
+                    clock = self.requested_active_clock(entry, clock_stop, cycles,
+                                                        measured=exception_stop is not None)
+                if clock is not None:
+                    hz, bounds = clock
+                    event.update(estimated_cpu_clock_hz=hz, clock_estimate_pa_ticks=bounds)
+                    if from_request:
+                        event['clock_estimate_source'] = 'ptm_and_clock_request'
+                    self.elements['timed_at_estimated_cpu_clock'] += 1
+                else:
+                    self.elements['unproven_cpu_clock'] += 1
+            quarters = event.get('estimated_inclusive_pa_quarter_ticks' if self.infer_clock else 'inclusive_pa_quarter_ticks')
+            hz = event.get('estimated_cpu_clock_hz' if self.infer_clock else 'cpu_clock_hz')
+            if hz is not None:
+                quarters = cycles * CPU_CYCLE_QUARTER_PA_TICKS[hz]
         if self.stack:
             parent = self.stack[-1]
             timing = parent.own_timing
@@ -967,7 +1442,8 @@ class Calls:
                 parent.child_pa_quarter_ticks += quarters
         if measurement is not None:
             elapsed, stop_offset, _, _ = measurement
-            event.update(elapsed_cycles=elapsed, elapsed_cycle_source='ptm_waypoints', elapsed_end_offset=stop_offset)
+            if event is not None:
+                event.update(elapsed_cycles=elapsed, elapsed_cycle_source='ptm_waypoints', elapsed_end_offset=stop_offset)
             self.count(entry.address, 'elapsed_cycle_returns')
             self.count(entry.address, 'elapsed_cycles', elapsed)
         if self.elapsed_pa:
@@ -981,6 +1457,10 @@ class Calls:
                     event.update(elapsed_pa_ticks=ticks, elapsed_start_pa_ticks=entry_first,
                                  elapsed_stop_pa_ticks=return_first, elapsed_pa_stop_offset=stop,
                                  elapsed_pa_source='ptm_endpoint_anchors')
+                    if entry.raw_ult_handoff is not None:
+                        spans = self.ult_migration_active_spans(entry, first, last, cycles)
+                        if spans is not None:
+                            event.update(elapsed_pa_active_spans=spans, elapsed_pa_active_span_source='raw_ult_migration')
                     self.count(entry.address, 'elapsed_pa_returns')
                     self.count(entry.address, 'elapsed_pa_ticks', ticks)
                 else:
@@ -992,6 +1472,12 @@ class Calls:
                                    if endpoint.scheduler_bound]
                 if scheduler_edges:
                     event['elapsed_pa_scheduler_edges'] = scheduler_edges
+                if first.raw_companion or last.raw_companion:
+                    event['elapsed_pa_raw_companion_edges'] = [name for name, endpoint in (
+                        ('entry', first), ('return', last)) if endpoint.raw_companion]
+                if first.ult_bracket or last.ult_bracket:
+                    event['elapsed_pa_ult_bracket_edges'] = [name for name, endpoint in (
+                        ('entry', first), ('return', last)) if endpoint.ult_bracket]
                 if self.infer_clock:
                     event['elapsed_pa_clock_source'] = 'ptm_timestamp_estimate'
                 if rate is not None:
@@ -1000,7 +1486,23 @@ class Calls:
                     event.update(elapsed_pa_start_cpu_hz=first.cpu_hz, elapsed_pa_stop_cpu_hz=last.cpu_hz,
                                  elapsed_pa_entry_segment=entry.segment,
                                  elapsed_pa_entry_bracket=first.bounds, elapsed_pa_return_bracket=last.bounds)
-        self.emit(**event)
+        if event is not None:
+            self.emit(**event)
+
+    def ult_migration_active_spans(self, entry, first, last, cycles):
+        """Witness one ULT transfer without counting parked time as execution."""
+        if self.thread == entry.thread:
+            return None
+        departure, arrival, segment = entry.raw_ult_handoff
+        if (segment != self.segment or departure is None or arrival is None
+                or not first.raw_companion or not last.raw_companion
+                or first.bounds != departure.bounds or last.bounds != arrival.bounds
+                or any(point.cpu_hz != 333_000_000 for point in (first, departure, arrival, last))):
+            return None
+        start, out, resume, stop = (point.ticks[0] for point in (first, departure, arrival, last))
+        if start < out < resume < stop and out - start + stop - resume == cycles:
+            return (start, out), (resume, stop)
+        return None
 
     def resume_ancestor(self, index, target, at, segment, cycle):
         if (self.thread is None or segment != self.segment or self.cycle_index is None
@@ -1093,9 +1595,15 @@ class Calls:
                         parent.child_timing_known = False
                 self.discard_calls(index, 'fiber_switch', keep=depth)
                 if self.recover_active_cycles:
+                    track_ult = (source is not None and source.kind == 'ult' and destination is None
+                                 and self.cycle_index.raw_logical_endpoint is not None)
+                    departure = self.raw_logical_pa(at, source) if track_ult else None
                     for entry in self.stack:
                         entry.active_prefix = self.active_fragment(entry, at)
                         entry.active_start = None
+                        if track_ult:
+                            first = entry.raw_ult_handoff is None and entry.segment == self.segment
+                            entry.raw_ult_handoff = (departure if first else None, None, None)
                 fibers.suspend(SuspendedFiber(pc, self.stack, cycle, generation, self.thread,
                                              self.segment, self.core, at, fibers.active_run, window))
                 self.stack = []
@@ -1111,11 +1619,17 @@ class Calls:
         if saved is not None:
             if restore:
                 self.stack = saved.stack
+                new_carrier = (destination is not None and destination.kind == 'ult' and source is None
+                               and saved.thread != self.thread)
+                arrival = self.raw_logical_pa(at, destination) if new_carrier else None
                 for entry in self.stack:
                     entry.cycle += cycle - saved.cycle
                     entry.generation = generation if entry.generation == saved.generation else -1
                     if entry.active_prefix is not None:
                         entry.active_start = self.segment, at, None
+                    if entry.raw_ult_handoff is not None:
+                        departure, prior, _ = entry.raw_ult_handoff
+                        entry.raw_ult_handoff = (departure if prior is None else None, arrival, self.segment)
                 if saved.thread != self.thread:
                     self.elements[f'{destination.kind}_thread_migrations'] += 1
                     migration.update(previous_tid=saved.thread[1], previous_core=saved.core)
@@ -1150,6 +1664,11 @@ class Calls:
             self.next_call_id += 1
             entry = Invocation(target, return_pc, cycle, generation, self.next_call_id, at, segment,
                                thread=self.thread, core=self.core, unmapped_entry=unmapped_entry, entry_pa=entry_pa)
+            if self.elapsed_pa and self.infer_clock and segment == self.segment and not unmapped_entry:
+                entry.ult_entry_bracket = self.ult_pa_bracket(at)
+            if self.profile is not None:
+                caller = self.stack[-1].address if self.stack else None
+                entry.profile = self.profile.entered(self.thread, caller, target, site)
             if (self.recover_active_cycles and segment == self.segment
                     and (self.fibers is None or self.fibers.known)):
                 entry.active_start = self.segment, at, None
@@ -1165,10 +1684,11 @@ class Calls:
                 source['unmapped_entry_offset'] = index
             else:
                 source['next_range_offset'] = index
-            self.emit(kind='call', trace_offset=at, target=target,
-                      return_address=return_pc, call_site=site, context_id=self.context,
-                      call_id=entry.call_id, parent_call_id=parent,
-                      stock_direct_target=immediate[0] if immediate else None, **source)
+            if self.output is not None:
+                self.emit(kind='call', trace_offset=at, target=target,
+                          return_address=return_pc, call_site=site, context_id=self.context,
+                          call_id=entry.call_id, parent_call_id=parent,
+                          stock_direct_target=immediate[0] if immediate else None, **source)
         elif self.stack and target == self.stack[-1].return_pc:
             self.returned(index, target, at, cycle, generation, source=source)
         elif not self.resume_ancestor(index, target, at, segment, cycle):
@@ -1231,24 +1751,39 @@ class Calls:
         if branch is None:
             return None
         if entry.segment == self.segment:
-            return index
+            return branch
         if entry.opaque_resume is None or entry.opaque_resume[0] != self.segment:
             return None
         return branch if self.cycle_index.next_flow_is(entry.opaque_resume[1], branch) else None
 
     def return_before_interrupt(self, index, target):
-        if not self.stack or self.pending is None or self.pending[0] != ARM_RETURN:
-            return
-        _, _, at, _, segment, cycles, generation, *_ = self.pending
-        if self.stack[-1].return_pc != target or segment != self.segment or at >= index:
-            return
-        if self.cycle_index is not None and not self.cycle_index.confirm_branch(at, index, target):
-            return
+        if not self.stack or self.stack[-1].return_pc != target:
+            return None
+        observed_resume = self.unmapped
+        if observed_resume:
+            entry = self.stack[-1]
+            if (not entry.unmapped_entry or self.thread is None or entry.thread != self.thread
+                    or entry.segment != self.segment or self.cycle_index is None
+                    or sum(frame.return_pc == target for frame in self.stack) != 1):
+                return None
+            at = self.cycle_index.return_branch(index, target)
+            if at is None or at <= entry.trace_offset:
+                return None
+            cycles, generation = self.cycle, self.timing_generation
+        else:
+            if self.pending is None or self.pending[0] != ARM_RETURN:
+                return None
+            _, _, at, _, segment, cycles, generation, *_ = self.pending
+            if segment != self.segment or at >= index:
+                return None
+            if self.cycle_index is not None and not self.cycle_index.confirm_branch(at, index, target):
+                return None
         # The interrupt names the next PC after the completed return. Its
         # handler may prevent the decoder from emitting a caller range here.
         self.elements['matched_returns_before_interrupt'] += 1
-        self.returned(index, target, at, cycles, generation,
+        self.returned(index, target, at, cycles, generation, observed_resume=observed_resume,
                       source={'before_interrupt': True, 'next_range_offset': None, 'exception_offset': index})
+        return at
 
     def feed(self, kind, values, *, follow_control=True):
         self.last_offset = values[0]
@@ -1274,7 +1809,8 @@ class Calls:
                                   source=source, observed_resume=True)
                 else:
                     self.boundary(index, 'unmapped_control_flow', 0)
-            self.transition(index, start)
+            if self.pending is not None:
+                self.transition(index, start)
             self.last_range_offset = index
             if self.fibers is not None:
                 self.fibers.instruction_range(start)
@@ -1286,9 +1822,10 @@ class Calls:
                 self.pending = (opcode, end, index, end - last_size, self.segment,
                                 self.cycle, self.timing_generation, *targets)
                 self.pending_pa = self.pa_endpoint(index) if self.elapsed_pa and opcode == BRANCH_LINK else None
-            self.emit(kind='range', trace_offset=index, start=start, stop=end,
-                      num_instructions=instructions, last_instruction_bytes=last_size,
-                      last_instruction_executed=bool(executed), cycles=None if cycles < 0 else cycles)
+            if self.output is not None and (not self.calls_only or self.stock_callgraph is not None):
+                self.emit(kind='range', trace_offset=index, start=start, stop=end,
+                          num_instructions=instructions, last_instruction_bytes=last_size,
+                          last_instruction_executed=bool(executed), cycles=None if cycles < 0 else cycles)
         elif kind == 'timestamp':
             index, ticks, cycles, *flags = values
             # When a timestamp omits a delta, it doesn't consume an instruction
@@ -1317,18 +1854,27 @@ class Calls:
                   and metadata[0] in SYSCALL_EXCEPTIONS):
                 detail = self.start_opaque_syscall(index, metadata[0])
             if code == TRACE_EXCEPTION and self.stack and (detail or self.interrupted_pc is not None):
+                if (self.interrupted_pc is not None and self.stock_pa_clock is not None and self.cycle_index is not None
+                        and metadata and metadata[0] in INTERRUPT_EXCEPTIONS):
+                    self.cycle_index.nested_handler_irqs.add(index)
                 if self.interrupted_pc is None:
                     self.interrupted_pc = detail & ~1
-                    if not self.unmapped and metadata:
+                    if metadata:
                         exception = metadata[0]
-                        if exception in SYSCALL_EXCEPTIONS:
-                            self.stack[-1].syscalls += 1
-                        elif exception in INTERRUPT_EXCEPTIONS:
-                            self.return_before_interrupt(index, self.interrupted_pc)
-                            if self.stack:
-                                self.stack[-1].interrupts += 1
-                        if self.cycle_index is not None:
-                            self.cycle_index.start_handler(index, exception, self.last_range_offset)
+                        returned = (self.return_before_interrupt(index, self.interrupted_pc)
+                                    if exception in INTERRUPT_EXCEPTIONS else None)
+                        if not self.unmapped or returned is not None:
+                            if exception in SYSCALL_EXCEPTIONS:
+                                self.stack[-1].syscalls += 1
+                            elif exception in INTERRUPT_EXCEPTIONS and self.stack:
+                                frame = self.stack[-1]
+                                frame.interrupts += 1
+                                if self.stock_callgraph is not None:
+                                    self.stock_callgraph.observe_interrupt(frame.call_id, index, self.stock_pa_clock,
+                                                                          self.schedule_bounds)
+                            if self.cycle_index is not None:
+                                self.cycle_index.start_handler(index, exception,
+                                                              returned if returned is not None else self.last_range_offset)
                 self.timing_generation += 1
                 self.unmapped = True
                 self.pending = None
@@ -1374,14 +1920,20 @@ class WaypointCycles:
         self.handler_entry = None
         self.handlers = {}
         self.syscall_handlers = set()
+        self.nested_handler_irqs = set()
         self.clock_regressions = array('Q')
         self.previous_stamp = 0
         self.previous_partial_stamp = None
+        self.native_run_start = None
+        self.raw_prefix_endpoint = None
+        self.raw_resumed_prefix = None
+        self.raw_logical_endpoint = None
         self.partial_before_full = {}
         self.rate_change_starts, self.rate_change_stops = array('Q'), array('Q')
         self.clock_known = False
         self.total = 0
         self.clock_intervals = {}
+        self.owned_phase_brackets = {}
 
     def feed(self, kind, values):
         offset = values[0]
@@ -1390,6 +1942,7 @@ class WaypointCycles:
             self.clock_known = False
             self.previous_partial_stamp = None
             self.clock_intervals.clear()
+            self.owned_phase_brackets.clear()
             if kind == 'cycle_restart':
                 self.restarts[offset] = values[1]
                 if offset and len(values) == 3 and 0 < values[2] < 0xffffffff:
@@ -1397,6 +1950,7 @@ class WaypointCycles:
             else:
                 self.archived_sync = None
         elif kind == 'cycle_stamp':
+            self.owned_phase_brackets.clear()
             _, ticks, updated, *flags = values
             prev_partial, self.previous_partial_stamp = self.previous_partial_stamp, None
             if flags and flags[0]:
@@ -1661,6 +2215,14 @@ class WaypointCycles:
             earliest, latest = max(earliest, bounds[0]), min(latest, bounds[1])
         return (earliest, latest) if earliest <= latest else None
 
+    def owned_native_prefix(self, offset):
+        """Require a recorded flow point after the initial native I-sync."""
+        if self.native_run_start is None or offset <= 0 or 0 not in self.restarts:
+            return False
+        first = bisect_left(self.flow_offsets, offset)
+        return (first < len(self.flow_offsets) and self.flow_offsets[first] == offset
+                and bisect_right(self.gaps, offset) == 1 and self.gaps[0] == 0)
+
     def clock_bounds(self, start, stop, *, fallback=None):
         """Absolute hardware timestamps bracketing two offsets."""
         if start > stop:
@@ -1679,8 +2241,8 @@ class WaypointCycles:
         return (self.stamp_times[before] if has_left else fallback[0],
                 self.stamp_times[after] if has_right else fallback[1])
 
-    def restart_pa_bracket(self, offset, schedule):
-        """Resolve an adjacent partial stamp using only its owned run and a full stamp."""
+    def partial_pa_bracket(self, offset, schedule, *, initial=False):
+        """Resolve a leading partial stamp against the next full stamp and owned run."""
         after = bisect_left(self.stamp_offsets, offset)
         if after == len(self.stamp_offsets):
             return None
@@ -1691,10 +2253,12 @@ class WaypointCycles:
         partial_offset, bits, width = partial
         if not partial_offset < offset < full_offset:
             return None
-        prior_gap = bisect_left(self.gaps, partial_offset) - 1
-        if prior_gap < 0 or self.gaps[prior_gap] not in self.restarts:
-            return None
-        if prior_gap + 1 != bisect_right(self.gaps, full_offset):
+        gaps = bisect_right(self.gaps, full_offset)
+        if initial:
+            if after or gaps:
+                return None
+        elif (not gaps or gaps != bisect_left(self.gaps, partial_offset)
+              or self.gaps[gaps - 1] not in self.restarts):
             return None
         start, stop = schedule
         if not 0 <= start <= full_ticks <= stop < 1 << self.timestamp_bits:
@@ -1714,14 +2278,46 @@ class WaypointCycles:
             return None
         return (partial_offset, candidates[0]), (full_offset, full_ticks)
 
-    def anchored_pa_ticks(self, offset, rate, *, bracket=None):
+    def anchored_pa_ticks(self, offset, rate, *, bracket=None, allowed_bounds=None, allow_slip=True):
         """Bound the waypoint to an inclusive PA tick range at the established rate."""
         limits = self.anchored_pa_limits(offset, rate, bracket=bracket)
         if limits is not None:
             lower, upper = limits
             if lower < upper:
                 return lower // 4, (upper - 1) // 4
+            if allow_slip and bracket is None and lower == upper and rate == 333_000_000:
+                slip = self.quantized_adjacent_pa_bracket(offset, rate, allowed_bounds=allowed_bounds)
+                if slip is not None:
+                    return slip[0]
         return None
+
+    def quantized_adjacent_pa_bracket(self, offset, rate, *, allowed_bounds=None):
+        """Resolve a 1-cycle 333 MHz quantization slip using one unique adjacent stamp."""
+        if rate != 333_000_000:
+            return None
+        limits = self.anchored_pa_limits(offset, rate)
+        if limits is None or limits[0] != limits[1]:
+            return None
+        before = bisect_right(self.stamp_offsets, offset) - 1
+        after = bisect_left(self.stamp_offsets, offset)
+        if before < 0 or after == len(self.stamp_offsets) or before == after:
+            return None
+        matches = []
+        for first, last in ((before - 1, after), (before, after + 1)):
+            if not 0 <= first < last < len(self.stamp_offsets):
+                continue
+            begin_off, begin_tick = self.stamp_offsets[first], self.stamp_times[first]
+            end_off, end_tick = self.stamp_offsets[last], self.stamp_times[last]
+            bounds = (begin_tick, end_tick)
+            if allowed_bounds is not None and not (allowed_bounds[0] <= begin_tick <= end_tick <= allowed_bounds[1]):
+                continue
+            if self.clock_bounds(begin_off, end_off) != bounds:
+                continue
+            adjacent = self.anchored_pa_limits(offset, rate, bracket=((begin_off, begin_tick), (end_off, end_tick)))
+            if adjacent is not None and adjacent[1] - adjacent[0] == 4:
+                tick = adjacent[0] // 4
+                matches.append(((tick, tick), bounds))
+        return matches[0] if len(matches) == 1 else None
 
     def adjacent_pa_brackets(self, offset):
         """Try a bounded set of nearby stamps on each side of the shortest bracket."""
@@ -1765,15 +2361,75 @@ class WaypointCycles:
         upper = 4 * (after_ticks + 1) - tail * scale
         return lower, upper
 
-    def anchored_pa_tick(self, offset, rate):
-        ticks = self.anchored_pa_ticks(offset, rate)
+    def anchored_pa_tick(self, offset, rate, *, allowed_bounds=None):
+        ticks = self.anchored_pa_ticks(offset, rate, allowed_bounds=allowed_bounds)
         return ticks[0] if ticks is not None and ticks[0] == ticks[1] else None
 
-    def counted_restart_pa_tick(self, offset, rate):
-        """Place a captured branch after a normal counted I-sync on the PA clock."""
+    def owned_phase_bracket(self, offset, rate, scope, owned):
+        """Find the tightest counted stamp pair in this owned clock run."""
+        stamps, ticks = self.stamp_offsets, self.stamp_times
+        right = bisect_left(stamps, offset)
+        if not 0 < right < len(stamps) or stamps[right] == offset:
+            return None
+        key = rate, scope
+        if key not in self.owned_phase_brackets:
+            self.owned_phase_brackets[key] = self.index_owned_phase_brackets(rate, owned)
+        pair = self.owned_phase_brackets[key][right - 1]
+        if pair is None:
+            return None
+        first, last = pair
+        return (stamps[first], ticks[first]), (stamps[last], ticks[last])
+
+    def index_owned_phase_brackets(self, rate, owned):
+        """Index the decisive quarter-tick limits once per owning slice."""
+        offsets, ticks = self.stamp_offsets, self.stamp_times
+        intervals = self.index_clock_intervals(include_exceptions=True)
+        result = [None] * len(intervals)
+        scale = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+
+        def remember(start, phases):
+            # All candidate endpoints in one stamp interval share the
+            # same lower and upper phase witnesses. Ties keep the nearest.
+            earlier = []
+            best = 0
+            for i, phase in enumerate(phases[:-1]):
+                if phase >= phases[best]:
+                    best = i
+                earlier.append(best)
+            best = len(phases) - 1
+            for i in range(best, 0, -1):
+                if phases[i] <= phases[best]:
+                    best = i
+                result[start + i - 1] = start + earlier[i - 1], start + best
+
+        start, phases = 0, [0]
+        for i, (measured, run) in enumerate(intervals):
+            cycles = None
+            if measured == rate and owned(ticks[i], ticks[i + 1]):
+                cycles = self.contiguous_cycles(offsets[i], offsets[i + 1], include_exceptions=True)
+            if cycles is not None:
+                step = 4 * (ticks[i + 1] - ticks[i]) - cycles * scale
+                # Two whole PA stamps at a steady rate can differ from
+                # the counted interval by at most three quarter ticks.
+                if abs(step) <= 3:
+                    if i == run and i != start:
+                        remember(start, phases)
+                        start, phases = i, [0]
+                    phases.append(phases[-1] + step)
+                    continue
+            remember(start, phases)
+            start, phases = i + 1, [0]
+        remember(start, phases)
+        return result
+
+    def counted_restart_pa_tick(self, offset, rate, *, require_branch_target=False):
+        """Place a captured waypoint after a normal counted I-sync on the PA clock."""
         before = bisect_left(self.stamp_offsets, offset) - 1
         after = bisect_right(self.stamp_offsets, offset)
-        if before < 0 or after == len(self.stamp_offsets) or self.branch_target(offset) is None:
+        flow = bisect_left(self.flow_offsets, offset)
+        if (before < 0 or after == len(self.stamp_offsets)
+                or flow == len(self.flow_offsets) or self.flow_offsets[flow] != offset
+                or (require_branch_target and self.branch_target(offset) is None)):
             return None
         first, last = self.stamp_offsets[before], self.stamp_offsets[after]
         gap = bisect_left(self.gaps, first)
@@ -1795,28 +2451,124 @@ class WaypointCycles:
         lead, fraction = divmod((restart_cycles + self.totals[b] - self.totals[a]) * scale, 4)
         return first_tick + lead if not fraction else None
 
+    def cross_schedule_counted_restart_pa(self, offset, owned, *, restart_offset=None):
+        """Resolve a waypoint across a schedule-in normal counted I-sync restart."""
+        before = bisect_left(self.stamp_offsets, offset) - 1
+        after = bisect_right(self.stamp_offsets, offset)
+        if before < 0 or after + 1 >= len(self.stamp_offsets):
+            return None
+        first, last = self.stamp_offsets[before], self.stamp_offsets[after]
+        first_tick, last_tick = self.stamp_times[before], self.stamp_times[after]
+        if not first_tick < owned[0] <= last_tick < self.stamp_times[after + 1] <= owned[1]:
+            return None
+        gap = bisect_left(self.gaps, first)
+        if bisect_right(self.gaps, last) != gap + 1 or self.rate_changed(first, last):
+            return None
+        restart = self.gaps[gap]
+        if (restart not in self.counted_restarts or not first < restart < offset
+                or (restart_offset is not None and restart != restart_offset)):
+            return None
+        intervals = self.index_clock_intervals(include_exceptions=True)
+        rate, run = intervals[after]
+        if rate is None:
+            return None
+        scale = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+        post_cycles = self.contiguous_cycles(last, self.stamp_offsets[after + 1], include_exceptions=True)
+        if (post_cycles is None or self.rate_changed(last, self.stamp_offsets[after + 1])
+                or post_cycles * scale != 4 * (self.stamp_times[after + 1] - last_tick)):
+            return None
+        owned_last = after + 1
+        while (owned_last + 1 < len(self.stamp_offsets)
+               and self.stamp_times[owned_last + 1] <= owned[1]):
+            if self.rate_changed(self.stamp_offsets[owned_last], self.stamp_offsets[owned_last + 1]):
+                return None
+            if intervals[owned_last][0] not in (None, rate):
+                return None
+            if intervals[owned_last] == (rate, run):
+                owned_last += 1
+            else:
+                break
+        tick = self.counted_restart_pa_tick(offset, rate)
+        if tick is None or not owned[0] <= tick <= owned[1]:
+            return None
+        owned_end = self.stamp_times[owned_last]
+        return tick, rate, (owned[0], last_tick), (owned[0], owned_end), (first_tick, owned_end)
+
+    def counted_handler_pa_endpoints(self, start, trap, resume, stop, rate):
+        """Verify absolute endpoints over one counted restart within a closed handler."""
+        before = bisect_left(self.stamp_offsets, start) - 1
+        after = bisect_right(self.stamp_offsets, stop)
+        if before < 0 or after == len(self.stamp_offsets):
+            return None
+        left, right = self.stamp_offsets[before], self.stamp_offsets[after]
+        gap = bisect_left(self.gaps, left)
+        if bisect_right(self.gaps, right) != gap + 1 or self.rate_changed(left, right):
+            return None
+        restart = self.gaps[gap]
+        removed = self.counted_restarts.get(restart)
+        if removed is None or not start < trap < restart < resume <= stop:
+            return None
+        points = left, start, stop, right
+        a, b, c, d = (bisect_left(self.offsets, at) for at in points)
+        if d == len(self.offsets) or (self.offsets[a], self.offsets[b], self.offsets[c], self.offsets[d]) != points:
+            return None
+        rate_quarters = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+        first, last = self.stamp_times[before], self.stamp_times[after]
+        if (self.totals[d] - self.totals[a] + removed) * rate_quarters != 4 * (last - first):
+            return None
+        since_first, lead_fraction = divmod((self.totals[b] - self.totals[a]) * rate_quarters, 4)
+        until_last, tail_fraction = divmod((self.totals[d] - self.totals[c]) * rate_quarters, 4)
+        if not (lead_fraction or tail_fraction):
+            return first + since_first, last - until_last
+        return None
+
     def index_clock_intervals(self, *, include_exceptions=False):
         if include_exceptions not in self.clock_intervals:
             intervals = []
             run_start, last_rate = 0, None
             tolerance = 4 * CPU_CLOCK_ESTIMATE_TOLERANCE
+            slow_start = None
+            phase = lo = hi = 0
+
+            def finish_222(stop):
+                if slow_start is not None and stop - slow_start >= 2:
+                    intervals[slow_start:stop] = [(CPU_CLOCK_222_HZ, slow_start)] * (stop - slow_start)
+
             for i in range(len(self.stamp_offsets) - 1):
                 elapsed = self.stamp_times[i + 1] - self.stamp_times[i]
                 begin, end = self.stamp_offsets[i:i + 2]
                 cycles = (None if self.rate_changed(begin, end) else
                           self.contiguous_cycles(begin, end, include_exceptions=include_exceptions))
                 rate = None
-                # At shorter intervals the tolerance bands for the two rates overlap.
-                if elapsed > 0 and cycles is not None and cycles > 2 * tolerance:
-                    rate = next((hz for hz, scale in CPU_CYCLE_QUARTER_PA_TICKS.items()
-                                 if abs(4 * elapsed - cycles * scale) <= tolerance), None)
+                eligible = elapsed > 0 and cycles is not None and cycles > 2 * tolerance
+                if eligible:
+                    rate = next((hz for hz in DECLARED_CPU_CLOCK_RATES
+                                 if abs(4 * elapsed - cycles * CPU_CYCLE_QUARTER_PA_TICKS[hz]) <= tolerance), None)
                 if rate != last_rate:
                     run_start, last_rate = i, rate
                 intervals.append((rate, run_start))
+                step = 4 * elapsed - cycles * CPU_CYCLE_QUARTER_PA_TICKS[CPU_CLOCK_222_HZ] if eligible else None
+                if rate is not None or step is None or abs(step) >= 4:
+                    if slow_start is not None:
+                        finish_222(i)
+                        slow_start = None
+                    continue
+                # A steady clock has one fractional PA phase. Even if each
+                # interval fits by itself, drift of one full PA tick across
+                # the run is inconsistent with quantizing those stamps.
+                if slow_start is not None:
+                    phase += step
+                    lo, hi = min(lo, phase), max(hi, phase)
+                    if hi - lo < 4:
+                        continue
+                    finish_222(i)
+                slow_start = i
+                phase, lo, hi = step, min(0, step), max(0, step)
+            finish_222(len(intervals))
             self.clock_intervals[include_exceptions] = intervals
         return self.clock_intervals[include_exceptions]
 
-    def estimate_clock(self, entry, stop, *, across_handlers=False):
+    def estimate_clock(self, entry, stop, *, across_handlers=False, allow_restarts=True):
         """Require an agreeing run of complete intervals, with one outside each endpoint."""
         left = bisect_right(self.stamp_offsets, entry) - 2
         right = bisect_left(self.stamp_offsets, stop)
@@ -1826,21 +2578,61 @@ class WaypointCycles:
         rate, run = intervals[left]
         if rate is not None and intervals[right] == (rate, run):
             return rate, (self.stamp_times[left], self.stamp_times[right + 1])
-        if across_handlers:
+        if across_handlers and allow_restarts:
             return self.estimate_around_restarts(entry, stop, left, right, intervals)
         return None
 
-    def initial_endpoint_clock(self, offset):
-        """Calibrate an endpoint inside the first complete interval of a slice."""
-        if len(self.stamp_offsets) < 4 or not self.stamp_offsets[0] < offset < self.stamp_offsets[1]:
+    def edge_clock_estimate(self, entry, stop, *, across_handlers=False):
+        """Calibrate a fully bracketed span when a slice edge removes a flank."""
+        stamps = self.stamp_offsets
+        if len(stamps) < 4 or not stamps[0] < entry <= stop < stamps[-1]:
+            return None
+        left = bisect_right(stamps, entry) - 2
+        right = bisect_left(stamps, stop) + 1
+        if left >= 0 and right < len(stamps):
+            return None
+        left, right = max(0, left), min(len(stamps) - 1, right)
+        if right - left < 3:
+            left, right = (0, 3) if left == 0 else (right - 3, right)
+        intervals = self.index_clock_intervals(include_exceptions=across_handlers)
+        rate, run = intervals[left]
+        # The entire span and its supporting intervals must agree with
+        # one measured rate. In particular we never cross a rate change.
+        if rate is not None and intervals[right - 1] == (rate, run):
+            return rate, (self.stamp_times[left], self.stamp_times[right])
+        return None
+
+    def partial_clock(self, bracket):
+        """Confirm a recovered partial stamp against the next two complete intervals."""
+        (begin, start), (end, stop) = bracket
+        first = bisect_left(self.stamp_offsets, end)
+        if first + 2 >= len(self.stamp_offsets) or self.stamp_offsets[first] != end:
             return None
         intervals = self.index_clock_intervals()
-        rate, run = intervals[0]
-        # The endpoint interval itself and both following intervals must
-        # agree, with no extrapolation before the initial recorded stamp.
-        if rate is not None and intervals[2] == (rate, run):
-            return rate, (self.stamp_times[0], self.stamp_times[3])
-        return None
+        rate, run = intervals[first]
+        if rate is None or intervals[first + 1] != (rate, run):
+            return None
+        cycles = self.contiguous_cycles(begin, end)
+        tolerance = 4 * CPU_CLOCK_ESTIMATE_TOLERANCE
+        if cycles is None or cycles <= 2 * tolerance or self.rate_changed(begin, end):
+            return None
+        scale = CPU_CYCLE_QUARTER_PA_TICKS[rate]
+        step = 4 * (stop - start) - cycles * scale
+        if abs(step) > tolerance:
+            return None
+        if rate == CPU_CLOCK_222_HZ:
+            # The partial stamp must agree with the same phase as both
+            # subsequent complete intervals.
+            phases = [0, step]
+            for i in (first, first + 1):
+                counted = self.contiguous_cycles(*self.stamp_offsets[i:i + 2])
+                if counted is None:
+                    return None
+                elapsed = self.stamp_times[i + 1] - self.stamp_times[i]
+                phases.append(phases[-1] + 4 * elapsed - counted * scale)
+            if max(phases) - min(phases) >= 4:
+                return None
+        return rate, (start, self.stamp_times[first + 2])
 
     def estimate_around_restarts(self, entry, stop, left, right, intervals):
         """Use agreeing clock samples around restarts outside active execution."""
@@ -1851,7 +2643,10 @@ class WaypointCycles:
         if before < 0 or after >= len(intervals):
             return None
         rate = intervals[before][0]
-        if rate is None or any(intervals[i][0] != rate for i in (before + 1, after - 1, after)):
+        if rate not in CPU_CYCLE_QUARTER_PA_TICKS or any(intervals[i][0] != rate for i in (before + 1, after - 1, after)):
+            return None
+        if rate == CPU_CLOCK_222_HZ and (intervals[before] != intervals[before + 1]
+                                         or intervals[after - 1] != intervals[after]):
             return None
         left, right = min(left, before), max(right, after)
         for i in range(left, right + 1):
@@ -1875,7 +2670,7 @@ class WaypointCycles:
 
     def estimate_requested_clock(self, entry, stop, rate, bounds):
         """Corroborate the requested rate within a single owned run."""
-        if self.clock_regressions:
+        if rate not in DECLARED_CPU_CLOCK_RATES or self.clock_regressions:
             return None
         intervals = self.index_clock_intervals()
         first = bisect_left(self.stamp_times, bounds[0])
@@ -1928,6 +2723,136 @@ def verify_ptm_source(data, start, end, core, path):
             epoch = sha256()
     if epoch.digest() != digest:
         raise ValueError('The raw PTM stream does not match a deframed epoch of --recorded-code')
+
+
+def captured_thumb_tail_target(images, start, end):
+    """Read a Thumb stack restore followed by an unconditional wide tail branch."""
+    if end - start < 8:
+        return None
+    address = end - 8
+    entries = iter(images)
+    for path, base, offset, size in zip(entries, entries, entries, entries):
+        delta = address - int(base)
+        if 0 <= delta <= int(size) - 8:
+            with Path(path).open('rb') as stream:
+                stream.seek(int(offset) + delta)
+                data = stream.read(8)
+            if len(data) != 8:
+                return None
+            restore, mask, first, second = struct.unpack('<4H', data)
+            if (restore == 0xe8bd and mask & 0xe000 == 0x4000 and mask & 0x1fff
+                    and first & 0xf800 == 0xf000 and second & 0xd000 == 0x9000):
+                sign = first >> 10 & 1
+                i1, i2 = (~((second >> bit) ^ sign) & 1 for bit in (13, 11))
+                immediate = sign << 24 | i1 << 23 | i2 << 22 | (first & 0x3ff) << 12 | (second & 0x7ff) << 1
+                return end + immediate - (sign << 25)
+            return None
+    return None
+
+
+def archived_irq_reentry_offsets(previous, following, prefix, leaving, arriving, syscall, irq, mismatch,
+                                  image, resume, returned, verify_syncs=None):
+    """Qualify the successor branch using two complete owned RZR slices."""
+    if (len(prefix) < 6 or prefix[0] != 8 or prefix[5] & 0x60 != 0x20
+            or 0 not in following.restarts or image[0] <= following.restarts[0] < image[1]
+            or not leaving[0] <= syscall.start <= leaving[1] < arriving[0] <= syscall.stop <= arriving[1]):
+        return None
+    left = previous.clock_bounds(irq, mismatch)
+    if left is None or not leaving[0] <= left[0] <= left[1] <= leaving[1]:
+        return None
+    start = bisect_right(previous.flow_offsets, irq)
+    if (bisect_left(previous.gaps, irq) != len(previous.gaps)
+            or any(image[0] <= pc < image[1] for pc in islice(previous.targets, start, None))):
+        return None
+    aliases = {at: pc for at, pc in previous.sync_targets.items() if at >= irq and image[0] <= pc < image[1]}
+    if aliases and (verify_syncs is None or not verify_syncs(aliases)):
+        return None
+    branches = ((at, pc) for at, pc in zip(following.flow_offsets, following.targets) if image[0] <= pc < image[1])
+    entry = next(branches, None)
+    if entry is None or entry[1] != resume:
+        return None
+    stop = next((at for at, pc in branches if pc == returned), None)
+    if stop is None:
+        return None
+    first, _ = entry
+    bounds = following.clock_bounds(first, stop)
+    if (bounds is None or not syscall.stop <= bounds[0] <= bounds[1] <= arriving[1]
+            or list(following.gaps[:bisect_right(following.gaps, stop)]) != [0]
+            or any(at <= stop and image[0] <= pc < image[1] for at, pc in following.sync_targets.items())
+            or bisect_left(following.exceptions, first) != bisect_right(following.exceptions, stop)):
+        return None
+    return first, stop
+
+
+def verify_kernel_sync_aliases(packets, clock, aliases, image):
+    """Distinguish a kernel SVC's periodic I-sync from a low user-code entry."""
+    if not aliases:
+        return True
+    traps, exits = set(), {}
+    for offset, pc in aliases.items():
+        position = bisect_left(clock.flow_offsets, offset)
+        if not 0 < position < len(clock.flow_offsets) - 1 or clock.flow_offsets[position] != offset:
+            return False
+        before, after = clock.flow_offsets[position - 1], clock.flow_offsets[position + 1]
+        target = clock.branch_target(after)
+        if before not in clock.exceptions or target is None or image[0] <= target < image[1]:
+            return False
+        traps.add(before)
+        exits[after] = pc
+
+    end = max(exits)
+    for kind, row in packets:
+        at = row[0]
+        if at > end:
+            break
+        if (kind == 'boundary' and at in traps and len(row) == 4 and row[1] == TRACE_EXCEPTION
+                and row[3] in SYSCALL_EXCEPTIONS and not image[0] <= row[2] < image[1]):
+            traps.remove(at)
+        if kind == 'range' and at in exits and row[1] == exits[at] and row[4] == 0 and row[6] == 4:
+            del exits[at]
+    return not traps and not exits
+
+
+def verify_irq_reentry_ranges(packets, image, function, resume, pc, returned, link, branch_target, tail_target=None):
+    """Require the first mapped re-entry to execute the interrupted body and return to its saved link."""
+    incoming = None
+    closed = False
+    entering_kernel = False
+    first_range = None
+    for kind, row in packets:
+        if kind == 'boundary':
+            entering_kernel = (len(row) == 4 and row[1] == TRACE_EXCEPTION and row[3] in SYSCALL_EXCEPTIONS
+                               and not image[0] <= row[2] < image[1])
+        if kind != 'range':
+            continue
+        offset, start, end, _, op, taken, size, *_ = row
+        if incoming is None and image[0] <= start < image[1]:
+            # The kernel's numerical PC can intersect a low user map.
+            # Only admit the first real return to the recorded user branch.
+            if offset < resume and entering_kernel and size == 4 and op == 0:
+                target = branch_target(offset)
+                if target is not None and not image[0] <= target < image[1]:
+                    entering_kernel = False
+                    continue
+            if offset <= resume or offset > returned or start != pc:
+                return None
+            incoming = offset
+            first_range = row
+        entering_kernel = False
+        if offset == returned:
+            if incoming is None or op != ARM_RETURN or not taken:
+                return None
+            if not function[0] <= start < end <= function[1]:
+                if (first_range is None or tail_target is None or first_range[4:7] != [0, 1, 4]
+                        or not function[0] <= first_range[1] < first_range[2] <= function[1]
+                        or tail_target(first_range[1], first_range[2]) != start or not image[0] <= start < end <= image[1]):
+                    return None
+            closed = True
+        elif offset > returned:
+            return incoming if closed and start == link else None
+        elif offset != incoming:
+            first_range = None
+    return None
 
 
 def recorded_schedule(data, start, end, core, pid):
@@ -2004,7 +2929,7 @@ class PausedCalls:
     stock_veneer_call: Optional[int] = None
 
 
-def syscall_veneer_returns(image_args, address):
+def syscall_veneer_returns(image_args, address, *, syscall_number=False):
     """Identify the two return instructions of a captured Thumb/ARM syscall veneer."""
     def read(start, length):
         images = iter(image_args)
@@ -2033,7 +2958,31 @@ def syscall_veneer_returns(image_args, address):
     movw, svc, ret = struct.unpack('<3I', stub)
     if movw & 0xfff0f000 != 0xe300c000 or svc != 0xef000000 or ret != 0xe12fff1e:
         return None
+    if syscall_number:
+        return target + 8, address + 6, (movw >> 4 & 0xf000) | (movw & 0xfff)
     return target + 8, address + 6
+
+
+def verify_raw_syscall_veneer(packets, pc, arm_return, thumb_return, irq_resume, svc):
+    """Find the exact mapped Thumb-to-ARM link immediately before SVC."""
+    relevant = []
+    for kind, values in packets:
+        offset = values[0]
+        if offset > svc:
+            break
+        if kind == 'range' or (kind == 'boundary' and values[1] == TRACE_EXCEPTION):
+            relevant.append((kind, values))
+    if [kind for kind, _ in relevant] != ['range', 'range', 'boundary']:
+        return None
+    (_, thumb), (_, arm), (_, exception) = relevant
+    if (irq_resume < thumb[0] < arm[0] < svc
+            and thumb[1:7] == [pc, thumb_return, 2, BRANCH_LINK, 1, 4]
+            and len(thumb) > 8 and thumb[8] == arm_return - 8
+            and arm[1:7] == [arm_return - 8, arm_return, 2, 0, 1, 4]
+            and exception[:3] == [svc, TRACE_EXCEPTION, arm_return]
+            and len(exception) == 4 and exception[3] in SYSCALL_EXCEPTIONS):
+        return thumb[0]
+    return None
 
 
 class ArchivedCalls:
@@ -2081,7 +3030,7 @@ class ArchivedCalls:
                         start, stop, row['entry_core'], row['exit_core']))
                 if calls.infer_clock and row['nid'] == SET_ARM_CLOCK_NID:
                     hz = row['arguments'][0] * 1_000_000
-                    if row['return_value'] != 0 or hz not in CPU_CYCLE_QUARTER_PA_TICKS:
+                    if row['return_value'] != 0 or hz not in DECLARED_CPU_CLOCK_RATES:
                         hz = None
                     calls.clock_requests.append(ClockRequest(row['pid'], start, stop, hz))
             elif row['kind'] in context_kinds and row['tid'] is not None:
@@ -2232,12 +3181,27 @@ class ArchivedCalls:
             return False
 
         # The two native returns prove the existing call's continuation.
-        # The unmapped handler still leaves the active fragments unknown.
+        # An original raw companion can independently prove the preceding
+        # IRQ/SVC handoff and the counted prefix within the earlier run.
+        raw_resume = None
+        if any(entry.handler_recovery == RAW_IRQ_SYSCALL for entry in calls.stack):
+            raw_resume = clock.return_branch(arm[0], arm[1])
         calls.unmapped = False
         calls.interrupted_pc = None
         calls.suspended_handler = None
         for entry in calls.stack:
-            entry.active_start = entry.active_prefix = None
+            if raw_resume is not None and entry.handler_recovery == RAW_IRQ_SYSCALL:
+                entry.active_start = calls.segment, raw_resume, self.resuming_syscall.stop
+            else:
+                entry.active_start = entry.active_prefix = None
+                if entry.handler_recovery == RAW_IRQ_SYSCALL:
+                    entry.handler_recovery = None
+        raw_veneer_child = None
+        wrapper = calls.stack[-1]
+        if raw_resume is not None and wrapper.raw_veneer_child_prefix is not None:
+            suffix = calls.active_fragment(wrapper, arm[0], include_prefix=False)
+            if suffix is not None and suffix.exclusive_coverage and suffix.cycles > 0:
+                raw_veneer_child = wrapper.raw_veneer_child_prefix.combine(suffix)
         self.has_range, self.prefix = True, False
         calls.feed('range', arm, follow_control=False)
         calls.feed('range', thumb, follow_control=False)
@@ -2247,7 +3211,7 @@ class ArchivedCalls:
             calls.stock_callgraph.mark_veneer_resume(self.resuming_stock_veneer,
                                                      (record.start, record.stop, record.entry_core, record.exit_core))
         calls.returned(caller[0], target, thumb[0], calls.cycle, calls.timing_generation,
-                       observed_resume=True, verified_veneer=True)
+                       observed_resume=True, verified_veneer=True, raw_veneer_child=raw_veneer_child)
         calls.feed('range', caller)
         return True
 
@@ -2267,10 +3231,8 @@ class ArchivedCalls:
             self.prefix = False
         self.calls.feed(kind, values)
 
-    def snapshot(self):
+    def interrupted_veneer_syscall(self):
         calls = self.calls
-        veneer_syscall = None
-        stock_veneer_call = None
         record = self.blocking_syscalls.get((calls.thread, self.span))
         clock = calls.cycle_index
         if record is not None and calls.unmapped and calls.interrupted_pc is not None and clock and clock.handler_entry:
@@ -2278,16 +3240,24 @@ class ArchivedCalls:
             if (exception in INTERRUPT_EXCEPTIONS
                     and bisect_left(clock.gaps, offset) == bisect_right(clock.gaps, calls.last_offset)
                     and clock.handler_continues(offset, None, calls.interrupted_pc)):
-                veneer_syscall = record
-                if calls.stock_callgraph is not None and calls.stack:
-                    wait = calls.stack[-1]
-                    begin = wait.trace_offset
-                    exceptions = clock.exceptions[bisect_left(clock.exceptions, begin):
-                                                  bisect_right(clock.exceptions, calls.last_offset)]
-                    if (wait.segment == calls.segment and begin < offset and not wait.syscalls and wait.interrupts == 1
-                            and len(exceptions) == 1 and exceptions[0] == offset
-                            and bisect_left(clock.gaps, begin) == bisect_right(clock.gaps, calls.last_offset)):
-                        stock_veneer_call = wait.call_id
+                return record
+        return None
+
+    def snapshot(self):
+        calls = self.calls
+        veneer_syscall = self.interrupted_veneer_syscall()
+        stock_veneer_call = None
+        if veneer_syscall is not None and calls.stock_callgraph is not None and calls.stack:
+            clock = calls.cycle_index
+            offset, _ = clock.handler_entry
+            wait = calls.stack[-1]
+            begin = wait.trace_offset
+            exceptions = clock.exceptions[bisect_left(clock.exceptions, begin):
+                                          bisect_right(clock.exceptions, calls.last_offset)]
+            if (wait.segment == calls.segment and begin < offset and not wait.syscalls and wait.interrupts == 1
+                    and len(exceptions) == 1 and exceptions[0] == offset
+                    and bisect_left(clock.gaps, begin) == bisect_right(clock.gaps, calls.last_offset)):
+                stock_veneer_call = wait.call_id
         return PausedCalls(self.span, calls.segment, calls.core, calls.last_offset,
                            calls.context, calls.stack, calls.pending, calls.cycle, calls.timing_generation,
                            calls.unmapped, calls.interrupted_pc, calls.fibers, calls.pending_pa,
@@ -2350,8 +3320,63 @@ class ArchivedCalls:
         self.parked_fibers.clear()
 
 
-def packet_elements(command, chunks=None, prefix_bytes=0):
+PACKED_PACKET_RECORDS = {
+    0x19: ('range', struct.Struct('<QQQQqQQqq')),
+    0x23: ('timestamp', struct.Struct('<QQq')),
+    0x33: ('boundary', struct.Struct('<QqQ')),
+    0x34: ('boundary', struct.Struct('<QqQQ')),
+    0x43: ('context', struct.Struct('<QQQ')),
+    0x51: ('cycle_waypoint', struct.Struct('<Q')),
+    0x52: ('cycle_waypoint', struct.Struct('<QQ')),
+    0x62: ('cycle_sync', struct.Struct('<QQ')),
+    0x72: ('cycle_restart', struct.Struct('<QQ')),
+    0x73: ('cycle_restart', struct.Struct('<QQQ')),
+    0x84: ('cycle', struct.Struct('<QQQq')),
+    0x91: ('cycle_gap', struct.Struct('<Q')),
+    0xa3: ('cycle_stamp', struct.Struct('<QQQ')),
+    0xa4: ('cycle_stamp', struct.Struct('<QQQQ')),
+    0xb2: ('cycle_exception', struct.Struct('<QQ')),
+}
+
+
+@lru_cache(maxsize=16)
+def bridge_has_packed_records(decoder):
+    probe = subprocess.run([decoder, '--packed-v1'], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return probe.returncode == 0 and probe.stdout == b'PTM1\n'
+
+
+def packed_packet_elements(stream, prefix_bytes, kinds):
+    """Drain the bridge's versioned binary records without per-field text parsing."""
+    tail = b''
+    while chunk := stream.read(256 * 1024):
+        data = tail + chunk if tail else chunk
+        cursor, end = 0, len(data)
+        while cursor < end:
+            record = PACKED_PACKET_RECORDS.get(data[cursor])
+            if record is None:
+                raise ValueError('Malformed packed OpenCSD record')
+            kind, layout = record
+            next_record = cursor + 1 + layout.size
+            if next_record > end:
+                break
+            if kinds is None or kind in kinds:
+                values = list(layout.unpack_from(data, cursor + 1))
+                offset = values[0] - prefix_bytes
+                values[0] = offset if offset >= 0 else 0
+                yield kind, values
+            cursor = next_record
+        tail = data[cursor:]
+    if tail:
+        raise ValueError('Truncated packed OpenCSD record')
+
+
+def packet_elements(command, chunks=None, prefix_bytes=0, *, kinds=None):
     """Feed OpenCSD while draining its output, including large saved segments."""
+    packed = (len(command) >= 6 and command[1] not in ('--packet-index', '--stock-clock-index', '--instruction-ranges')
+              and bridge_has_packed_records(command[0]))
+    if packed:
+        command = [command[0], '--packed-v1', *command[1:]]
     failures = []
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=False,
                           stdin=subprocess.PIPE if chunks is not None else None) as process:
@@ -2367,11 +3392,22 @@ def packet_elements(command, chunks=None, prefix_bytes=0):
             writer = Thread(target=write_input)
             writer.start()
         try:
-            for line in process.stdout:
-                kind, *fields = line.decode('ascii').split()
-                values = list(map(int, fields))
-                values[0] = max(0, values[0] - prefix_bytes)
-                yield kind, values
+            if packed:
+                yield from packed_packet_elements(process.stdout, prefix_bytes, kinds)
+            else:
+                decoded_kinds = {}
+                for line in process.stdout:
+                    fields = line.split()
+                    name = fields[0]
+                    kind = decoded_kinds.get(name)
+                    if kind is None:
+                        kind = decoded_kinds[name] = name.decode('ascii')
+                    if kinds is not None and kind not in kinds:
+                        continue
+                    values = list(map(int, fields[1:]))
+                    offset = values[0] - prefix_bytes
+                    values[0] = offset if offset >= 0 else 0
+                    yield kind, values
         except BaseException:
             process.terminate()
             raise
@@ -2384,9 +3420,9 @@ def packet_elements(command, chunks=None, prefix_bytes=0):
             raise failures[0]
 
 
-def decode_packets(command, feed, chunks=None, prefix_bytes=0):
+def decode_packets(command, feed, chunks=None, prefix_bytes=0, *, kinds=None):
     """Feed packet records until EOF or until the consumer has enough information."""
-    with closing(packet_elements(command, chunks, prefix_bytes)) as packets:
+    with closing(packet_elements(command, chunks, prefix_bytes, kinds=kinds)) as packets:
         for kind, values in packets:
             if feed(kind, values) is False:
                 break
@@ -2482,10 +3518,20 @@ def decode(args, output):
         require_stock_clock_index(args.decoder.resolve())
     with ExitStack() as context:
         scratch = Path(context.enter_context(TemporaryDirectory(prefix='psp2-pft-')))
+        destination = None
         if isinstance(output, Path):
-            output = context.enter_context(output.open('x'))
+            if getattr(args, 'pa_raw', None) is not None:
+                destination = output
+                output = context.enter_context((scratch / 'pft.jsonl').open('w+'))
+            else:
+                output = context.enter_context(output.open('x'))
         analyzer = decode_windows if getattr(args, 'module_map', None) is not None else decode_trace
-        return analyzer(args, output, scratch)
+        result = analyzer(args, output, scratch)
+        if destination is not None:
+            output.seek(0)
+            with destination.open('x') as stream:
+                copyfileobj(output, stream)
+        return result
 
 
 def archived_segments(args, document):
@@ -2495,6 +3541,42 @@ def archived_segments(args, document):
     if not segments:
         raise ValueError('No saved PFT segments match the requested core and segment')
     return sorted(segments, key=lambda row: (*row[1]['timebase_words'], row[0]))
+
+
+def raw_logical_counted_restart_endpoint(raw_companion, segment, archive, offset, thread, run, configuration,
+                                         decode_lane):
+    """Resolve a logical-context waypoint across a schedule-in normal counted I-sync."""
+    identity = (run.kind, *thread, run.object_id, run.start, run.stop, run.start_incident, run.stop_incident)
+    activations = raw_companion.logical_runs.get(identity, ())
+    scope = raw_companion.slices.get(segment)
+    index = bisect_left(archive.flow_offsets, offset)
+    if (scope is None or offset < 6 or len(activations) != 1 or not archive.stamp_offsets
+            or offset >= archive.stamp_offsets[0]
+            or index == len(archive.flow_offsets) or archive.flow_offsets[index] != offset):
+        return None
+    (_, core), _, _, owned = scope
+    if run.kind == 'ult' and activations[0] != (core, core):
+        return None
+    raw, _, raw_offset = raw_companion.original_lane(segment, configuration, decode_lane)
+    at = raw_offset(offset)
+    origin = raw_offset(0)
+    raw_index = bisect_left(raw.flow_offsets, at)
+    if (raw_index == len(raw.flow_offsets) or raw.flow_offsets[raw_index] != at
+            or raw.branch_target(at) != archive.branch_target(offset)):
+        return None
+    shared = archive.stamp_offsets[0]
+    raw_shared = raw_offset(shared)
+    cycles = archive.contiguous_cycles(offset, shared, include_exceptions=True)
+    if (cycles is None or cycles != raw.contiguous_cycles(at, raw_shared, include_exceptions=True)
+            or raw.stamp_at(raw_shared) != archive.stamp_times[0]):
+        return None
+    recovered = raw.cross_schedule_counted_restart_pa(at, owned, restart_offset=origin)
+    if recovered is None:
+        return None
+    tick, rate, bracket, rate_bounds, request_bounds = recovered
+    if run.start < tick < run.stop:
+        return tick, rate, bracket, rate_bounds, request_bounds
+    return None
 
 
 class WindowOutput:
@@ -2513,10 +3595,12 @@ class WindowOutput:
             if event.get(key) is not None:
                 event[key] += self.offset
                 self.largest_call = max(self.largest_call, event[key])
-        self.output.write(json.dumps(event, separators=(',', ':')) + '\n')
+        self.output.write(encode_json(event) + '\n')
 
 
 def decode_windows(args, output, scratch):
+    if getattr(args, 'pa_raw', None) is not None:
+        raise ValueError('--pa-raw requires an RZR without a module-map window')
     if args.elf or args.macho or args.recorded_code or args.runtime_code:
         raise ValueError('--module-map supplies the complete code map for each window')
     data = args.trace.read_bytes()
@@ -2596,6 +3680,7 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
     stock_query = getattr(args, 'stock_callgraph', None)
     stock_range_effects = getattr(args, 'stock_callgraph_range_effects', False)
     stock_pa = write_stock_pa or stock_query is not None
+    pa_raw = getattr(args, 'pa_raw', None)
     if stock_range_effects and stock_query is None:
         raise ValueError('Stock range effects require --stock-callgraph')
     if elapsed_pa and not (clock_markers or infer_clock):
@@ -2605,6 +3690,12 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
             archived = stream.read(4) == b'rzrA'
     else:
         archived = True
+    if pa_raw is not None and (not archived or not infer_clock or not elapsed_pa or not args.elapsed_cycles
+                               or args.max_bytes is not None or args.etmcr is not None
+                               or args.etmidr != VITA_ETMIDR or args.etmccer != VITA_ETMCCER
+                               or args.timestamp_encoding != 'gray'):
+        raise ValueError('--pa-raw requires complete Vita RZR slices, --infer-clock, '
+                         '--elapsed-cycles and --elapsed-pa')
     if stock_pa and (not archived or mapped_archive is not None or args.core is not None
                      or args.segment is not None or args.max_bytes is not None or logical_contexts
                      or args.elf or args.macho or args.recorded_code or args.runtime_code
@@ -2711,9 +3802,12 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
     etmcr = config.get('etmcr', 0x10001000) if args.etmcr is None else args.etmcr
     bridge = [str(args.decoder.resolve()), '-' if archived else str(args.trace), str((args.core or 0) + 1),
               str(etmcr), str(args.etmidr), str(args.etmccer)] + image_args
+    profile = None
+    if getattr(args, 'call_profile', False):
+        profile = CallProfile(symbols, getattr(args, 'profile_tid', None), getattr(args, 'profile_call_site', None))
     collector = Calls(output, require_thread=schedule is not None, calls_only=args.calls is not None,
                       symbols=symbols, recover_active_cycles=args.elapsed_cycles,
-                      clock_markers=clock_markers, infer_clock=infer_clock, elapsed_pa=elapsed_pa)
+                      clock_markers=clock_markers, infer_clock=infer_clock, elapsed_pa=elapsed_pa, profile=profile)
     collector.write_stock_pa = write_stock_pa
     archived_calls = ArchivedCalls(document, collector, bounded=args.max_bytes is not None,
                                    fiber_code=fiber_code, ordinary_fibers=args.fiber_contexts,
@@ -2722,6 +3816,31 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
         collector.stock_callgraph = StockCallgraph(document, stock_query, scheduler_runs=archived_calls.spans,
                                                    range_effects=stock_range_effects)
     stock_clocks = stock_pa_clocks(document, segments, args.decoder.resolve()) if stock_pa else {}
+    raw_companion = None
+    if pa_raw is not None:
+        from pft_raw_clock import RawPaCompanion
+
+        context_kinds = tuple(kind for kind, enabled in (('fiber', args.fiber_contexts), ('ult', args.ult_contexts))
+                              if enabled)
+        raw_companion = RawPaCompanion(pa_raw, document, segments, ASYNC, logical_contexts=context_kinds)
+    irq_runs, irq_physical_runs, irq_symbols = defaultdict(list), defaultdict(list), defaultdict(list)
+    detached_irqs, read_ahead_clocks = {}, {}
+    if archived and args.elapsed_cycles and archived_calls.blocking_syscalls and not stock_pa and not logical_contexts:
+        if raw_companion is None:
+            for thread, spans in archived_calls.spans.items():
+                for start, stop, core in spans:
+                    irq_physical_runs[core].append((start, stop, thread))
+        for index, info, payload in segments:
+            thread = info['pid'], info['tid']
+            owned = archived_calls.schedule_span(thread, info)
+            if owned is not None and owned[1] == info['timebase_words'][0] and not info['segment_flag']:
+                irq_runs[thread, owned[0]].append((index, info, payload, owned[1:]))
+        for _, module in document.cpu_executables():
+            for address, _, size in module['symbols']:
+                for region in module['regions']:
+                    first, last = region['address'], region['address'] + region['bytes']
+                    if size and first <= address < address + size <= last:
+                        irq_symbols[address].append(((first, last), (address, address + size)))
     attributed = ScheduledCalls(collector, schedule) if schedule is not None else None
     export_timestamps = output is not None and args.calls is None
     cores = sorted({info['source'] for _, info, _ in segments}) if archived else [args.core]
@@ -2737,6 +3856,8 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
                 header['cpu_clock_source'] = 'ptm_timestamp_estimate'
             if write_stock_pa:
                 header['stock_pa_clock_model'] = 'gprof_timestamp_drift'
+            if raw_companion is not None:
+                header['pa_raw_sha256'] = raw_companion.sha256
         output.write(json.dumps(header, separators=(',', ':')) + '\n')
 
     def feed(kind, values, clock_index):
@@ -2755,13 +3876,97 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
         bits = 64 if args.etmccer & (1 << 29) else 48
         index = WaypointCycles(args.timestamp_encoding, archived_sync, bits)
 
-        def feed_clock(kind, values):
-            if kind in ('cycle_gap', 'cycle_restart', 'cycle_stamp'):
-                index.feed(kind, values)
-
-        consumer = feed_clock if timestamps_only else index.feed
-        decode_packets([command[0], '--cycle-index', *command[1:6]], consumer, chunks, prefix)
+        # The timestamp-only pass doesn't consume branch or cycle counts.
+        kinds = {'cycle_gap', 'cycle_restart', 'cycle_stamp'} if timestamps_only else None
+        decode_packets([command[0], '--cycle-index', *command[1:6]], index.feed, chunks, prefix, kinds=kinds)
         return index
+
+    def detach_reentering_irq(index, info, bridge, clock, values, preceding_syscall):
+        thread, span = collector.thread, archived_calls.span
+        pc = collector.interrupted_pc
+        if (span is None or collector.fibers is not None or pc is None or values[1] == pc
+                or collector.pending is not None or clock.handler_entry is None):
+            return
+        irq, exception = clock.handler_entry
+        entry = collector.stack[-1]
+        if (exception not in INTERRUPT_EXCEPTIONS or entry.segment != index or entry.unmapped_entry
+                or entry.interrupts != 1 or entry.syscalls or not entry.trace_offset < irq):
+            return
+        old, next_runs = irq_runs[thread, span], irq_runs[thread, span + 1]
+        syscall = archived_calls.blocking_syscalls.get((thread, span))
+        symbols = irq_symbols.get(entry.address, ())
+        if (len(old) != 1 or old[0][0] != index or len(next_runs) != 1 or len(symbols) != 1 or syscall is None):
+            return
+        (following, next_info, payload, arriving), = next_runs
+        if (following in detached_irqs or next_info['source'] != info['source']
+                or next_info['configuration_words'] != info['configuration_words']):
+            return
+        (image, function), = symbols
+        if (not function[0] <= pc < function[1]
+                or any(not (image[0] <= frame.address < image[1] and image[0] <= frame.return_pc < image[1])
+                       for frame in collector.stack)
+                or sum(frame.return_pc == entry.return_pc for frame in collector.stack) != 1):
+            return
+        if image[0] <= values[1] < image[1]:
+            # A syscall entry can have a kernel VA inside the low user map.
+            # Its first ordinary branch must leave the aliased region.
+            edge = values[0]
+            target = clock.branch_target(edge)
+            if (preceding_syscall is None or preceding_syscall <= irq or values[4] != 0
+                    or not clock.next_flow_is(preceding_syscall, edge)
+                    or target is None or image[0] <= target < image[1]):
+                return
+        else:
+            edge, target = clock.return_branch(values[0], values[1]), values[1]
+        if edge is None or edge <= irq:
+            return
+        future_clock = None
+        if raw_companion is not None:
+            offsets = raw_companion.interrupted_reentry(
+                index, following, next_info['bytes'], irq, (edge, target), pc, entry.return_pc, image, thread, syscall,
+                bridge[3], lambda chunks: read_cycle_index(bridge, chunks, len(ASYNC)))
+        else:
+            leaving = old[0][3]
+            overlaps = [(start, stop, owner) for start, stop, owner in irq_physical_runs[info['source']]
+                        if any(start < right and left < stop for left, right in (leaving, arriving))]
+            if sorted(overlaps) != [(*leaving, thread), (*arriving, thread)]:
+                return
+            future_clock = read_ahead_clocks.get(following)
+            if future_clock is None:
+                chunks = archive_chunks(document, payload, next_info['bytes'])
+                future_clock = read_cycle_index(bridge, chunks, len(ASYNC), next_info['timebase_words'][1])
+                read_ahead_clocks[following] = future_clock
+            prefix = document.read(document.member(payload, 0, min(6, next_info['bytes'])))
+            def verify_syncs(aliases):
+                chunks = archive_chunks(document, old[0][2], info['bytes'])
+                with closing(packet_elements(bridge, chunks, len(ASYNC))) as original:
+                    return verify_kernel_sync_aliases(original, clock, aliases, image)
+
+            offsets = archived_irq_reentry_offsets(clock, future_clock, prefix, leaving, arriving, syscall,
+                                                   irq, edge, image, pc, entry.return_pc, verify_syncs)
+        if offsets is None:
+            return
+        resume, returned = offsets
+        size = min(next_info['bytes'], returned + 128)
+        if future_clock is None:
+            future_clock = read_cycle_index(bridge, archive_chunks(document, payload, size), len(ASYNC),
+                                           next_info['timebase_words'][1])
+        if future_clock.branch_target(resume) != pc or future_clock.branch_target(returned) != entry.return_pc:
+            return
+        with closing(packet_elements(bridge, archive_chunks(document, payload, size), len(ASYNC))) as future:
+            arrival = verify_irq_reentry_ranges(future, image, function, resume, pc, returned, entry.return_pc,
+                                                 future_clock.branch_target,
+                                                 lambda start, end: captured_thumb_tail_target(image_args, start, end))
+        if arrival is None:
+            return
+        prefix = collector.observed_interrupt_prefix(entry, values[0])
+        if prefix:
+            collector.raw_irq_prefixes[entry.call_id] = dict(prefix, observed_active_prefix_segment=index)
+        if entry.entry_pa is not None:
+            opening = collector.refine_irq_pa_endpoint(entry.trace_offset, entry.entry_pa)
+            collector.irq_pa_returns[entry.call_id] = (following, returned, opening)
+        detached_irqs[following] = (arrival, pc, collector.context, collector.stack)
+        collector.stack = []
 
     analyzed = []
     active_cores = set()
@@ -2795,7 +4000,35 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
         cycle_index = None
         seed = info['timebase_words'][1]
         if schedule_bounds is not None and (args.elapsed_cycles or collector.fibers is not None or rate_scope):
-            cycle_index = read_cycle_index(archived_bridge, archive_chunks(document, payload, size), len(ASYNC), seed)
+            cycle_index = read_ahead_clocks.pop(index, None)
+            if cycle_index is None:
+                cycle_index = read_cycle_index(archived_bridge, archive_chunks(document, payload, size), len(ASYNC), seed)
+            if scheduled and size == info['bytes'] and not info['segment_flag']:
+                cycle_index.native_run_start = schedule_bounds[0]
+            if raw_companion is not None:
+                def decode_original_lane(chunks):
+                    return read_cycle_index(archived_bridge, chunks, len(ASYNC))
+
+                def raw_endpoint(archive, offset):
+                    return raw_companion.endpoint(index, archive, offset, archived_bridge[3],
+                                                  decode_original_lane)
+
+                def raw_resumed_prefix(archive, resume, stop, exited):
+                    return raw_companion.resumed_prefix(index, archive, resume, stop, exited,
+                                                        archived_bridge[3], decode_original_lane)
+
+                cycle_index.raw_prefix_endpoint = raw_endpoint
+                cycle_index.raw_resumed_prefix = raw_resumed_prefix
+                if logical_contexts:
+                    def raw_logical_endpoint(archive, offset, thread, run):
+                        resolved = raw_companion.logical_endpoint(index, archive, offset, thread, run, archived_bridge[3],
+                                                                  decode_original_lane)
+                        if resolved is not None:
+                            return resolved
+                        return raw_logical_counted_restart_endpoint(
+                            raw_companion, index, archive, offset, thread, run, archived_bridge[3], decode_original_lane)
+
+                    cycle_index.raw_logical_endpoint = raw_logical_endpoint
         clock_index = cycle_index
         if export_timestamps and clock_index is None:
             clock_index = read_cycle_index(archived_bridge, archive_chunks(document, payload, size), len(ASYNC), seed,
@@ -2819,7 +4052,38 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
 
         with closing(packet_elements(archived_bridge, archive_chunks(document, payload, size),
                                      len(ASYNC))) as packets:
+            incoming = detached_irqs.pop(index, None)
+            preceding_syscall = None
+            watch_irq = irq_runs and scheduled and archived_calls.blocking_syscalls.get((collector.thread, archived_calls.span))
             for kind, values in packets:
+                if kind == 'range' and incoming is not None and values[0] >= incoming[0]:
+                    at, address, context, stack = incoming
+                    incoming = None
+                    if (values[:2] == [at, address] and collector.context == context
+                            and not collector.stack and collector.pending is None):
+                        opening = stack[-1].entry_pa
+                        for entry in stack:
+                            entry.generation = -1
+                            entry.active_start = entry.active_prefix = entry.own_timing = entry.entry_pa = None
+                            entry.child_timing_known = False
+                        # The verified return belongs to the interrupted
+                        # invocation. Its owned entry and return PA clocks
+                        # can span the gap independently of active cycles.
+                        stack[-1].entry_pa = opening
+                        collector.stack, collector.interrupted_pc = stack, address
+                        collector.unmapped = True
+                        counter = 'raw_irq_reentries' if raw_companion is not None else 'archived_irq_reentries'
+                        collector.elements[counter] += 1
+                    else:
+                        collector.discard_entries(stack, values[0], 'unobserved_irq_reentry', None)
+                if watch_irq:
+                    if kind == 'boundary':
+                        preceding_syscall = (values[0] if len(values) == 4 and values[1] == TRACE_EXCEPTION
+                                             and values[3] in SYSCALL_EXCEPTIONS else None)
+                    elif kind == 'range':
+                        if cycle_index is not None and collector.unmapped and collector.interrupted_pc is not None and collector.stack:
+                            detach_reentering_irq(index, info, archived_bridge, cycle_index, values, preceding_syscall)
+                        preceding_syscall = None
                 if (not interleave and kind == 'range'
                         and (veneer := archived_calls.veneer_candidate(values, image_args)) is not None):
                     following = list(islice(packets, 2))
@@ -2840,10 +4104,29 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
                         if target is not None and window is not None:
                             when = collector.fibers.transfer_time(target, window)
                             yield from pause((when, 2))
+            if incoming is not None:
+                collector.discard_entries(incoming[3], collector.last_offset, 'unobserved_irq_reentry', None)
         if interleave and scheduled:
             yield from pause((stop, 0))
             active_cores.remove(collector.core)
             active_threads.remove(collector.thread)
+        if raw_companion is not None and not stock_pa and scheduled and collector.stack:
+            syscall = archived_calls.interrupted_veneer_syscall()
+            pc = collector.interrupted_pc
+            veneer = syscall_veneer_returns(image_args, pc, syscall_number=True) if syscall is not None else None
+            if veneer is not None:
+                arm_return, thumb_return, number = veneer
+                irq, _ = cycle_index.handler_entry
+
+                def verify_tail(chunks, resume, svc):
+                    with closing(packet_elements(archived_bridge, chunks, len(ASYNC))) as packets:
+                        return verify_raw_syscall_veneer(packets, pc, arm_return, thumb_return, resume, svc)
+
+                proof = raw_companion.irq_syscall_tail(
+                    index, size, irq, pc, number, collector.thread, syscall, archived_bridge[3],
+                    lambda chunks: read_cycle_index(archived_bridge, chunks, len(ASYNC)), verify_tail)
+                if proof is not None:
+                    collector.suspend_in_raw_syscall_veneer(syscall, irq, *proof)
         archived_calls.end(info)
         analyzed.append(dict(info, segment=index, decoded_bytes=size))
 
@@ -2872,6 +4155,7 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
             attributed.flush(None)
         collector.boundary(collector.last_offset, 'end_of_input', 0)
     stock_report = {} if collector.stock_callgraph is None else dict(stock_callgraph=collector.stock_callgraph.report())
+    profile_report = {} if profile is None else dict(call_profile=profile.report())
     return dict(core=args.core, cores=cores, images=images, etmcr=etmcr, recorded_ptm_config=config,
                 timestamp_encoding=args.timestamp_encoding,
                 scheduled_intervals=None if schedule is None else len(schedule),
@@ -2885,7 +4169,17 @@ def decode_trace(args, output, scratch, *, mapped_archive=None):
                 threads=[dict(pid=pid, tid=tid, functions={hex(address): dict(stats)
                                    for address, stats in sorted(functions.items())})
                          for (pid, tid), functions in sorted(collector.thread_calls.items())],
-                **stock_report)
+                **stock_report, **profile_report)
+
+
+def profile_call_site(value):
+    try:
+        start, stop = (int(word, 0) for word in value.split(':'))
+        if 0 <= start < stop <= 1 << 32:
+            return start, stop
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('Expected a 32-bit address range START:END, with an exclusive end')
 
 
 def main():
@@ -2916,9 +4210,11 @@ def main():
     clock.add_argument('--clock-markers', action='store_true',
                        help='use native pft-clock:<Hz> or pft-clock-process:<Hz> markers for stable clock intervals')
     clock.add_argument('--infer-clock', action='store_true',
-                       help='estimate 333 or 444 MHz from agreeing PTM timestamp intervals within a native thread run')
+                       help='estimate 222, 333 or 444 MHz from agreeing PTM timestamp intervals within a native thread run')
     parser.add_argument('--elapsed-pa', action='store_true',
                         help='report exact or bounded elapsed PA ticks with --clock-markers or --infer-clock')
+    parser.add_argument('--pa-raw', type=Path, metavar='CAPTURE.raw',
+                        help='recover missing timing from matching original PAMP blocks with --infer-clock')
     parser.add_argument('--stock-pa-estimate', action='store_true',
                         help='add stock Razor inclusive PA estimates for clean calls and proven single exceptions')
     parser.add_argument('--stock-callgraph', metavar='NAME_OR_ADDRESS',
@@ -2927,12 +4223,22 @@ def main():
     output = parser.add_mutually_exclusive_group()
     output.add_argument('--events', type=Path, help='new JSONL file for ranges, calls and returns')
     output.add_argument('--calls', type=Path, help='new JSONL file for the invocation and return history')
+    parser.add_argument('--call-profile', action='store_true',
+                        help='aggregate calls and cycles by thread, function and call site in the JSON summary')
+    parser.add_argument('--profile-tid', type=lambda text: int(text, 0), metavar='TID',
+                        help='limit --call-profile to calls entered by this thread')
+    parser.add_argument('--profile-call-site', type=profile_call_site, metavar='START:END',
+                        help='limit --call-profile to call sites in this address range, end excluded')
     parser.add_argument('--etmcr', type=lambda text: int(text, 0),
                         help='override the recorded PTM control value or the default 0x10001000')
     parser.add_argument('--etmidr', type=lambda text: int(text, 0), default=VITA_ETMIDR)
     parser.add_argument('--etmccer', type=lambda text: int(text, 0), default=VITA_ETMCCER)
     parser.add_argument('--timestamp-encoding', choices=('gray', 'binary'), default='gray')
     args = parser.parse_args()
+    if not args.call_profile and (args.profile_tid is not None or args.profile_call_site is not None):
+        parser.error('Profile filters require --call-profile')
+    if args.profile_tid is not None and not 0 <= args.profile_tid <= 0xffffffff:
+        parser.error('--profile-tid must be a 32-bit unsigned thread ID')
     if args.elapsed_pa and not (args.clock_markers or args.infer_clock):
         parser.error('--elapsed-pa requires --clock-markers or --infer-clock')
     if args.max_bytes is not None and args.max_bytes <= 0:

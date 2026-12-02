@@ -6,16 +6,19 @@ the SDK 3.570 distribution, the shipped tools and their guides, and results
 from the 3.65 DevKit. Each inventory lists its source versions. The
 [parity checklist](../PARITY.md) records fixture results and implementation
 work that remains.
+The [remaining work audit](REMAINING.md) shows the verified scope and
+open gates for every Partial and Missing row, with counts for defined mode
+sets and corpora.
 
 | Inventory | Rows | Missing | Partial | Unverified | Blocked |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [CPU Razor, Occam and DTrace](cpu.md) | 647 | 1 | 9 | 0 | 5 |
-| [Razor GPU and Sulpha](gpu-audio.md) | 587 | 0 | 0 | 0 | 3 |
-| [Target Manager, controllers, Event Viewer and Battery Monitor](target.md) | 474 | 9 | 6 | 0 | 15 |
-| [Debugger and crash handling](debug.md) | 479 | 1 | 10 | 0 | 4 |
-| Total | 2,187 | 11 | 25 | 0 | 27 |
+| [CPU Razor, Occam and DTrace](cpu.md) | 648 | 0 | 5 | 0 | 0 |
+| [Razor GPU and Sulpha](gpu-audio.md) | 587 | 0 | 3 | 0 | 0 |
+| [Target Manager, controllers, Event Viewer and Battery Monitor](target.md) | 474 | 0 | 0 | 0 | 8 |
+| [Debugger and crash handling](debug.md) | 479 | 0 | 3 | 0 | 1 |
+| Total | 2,188 | 0 | 11 | 0 | 9 |
 
-**1,914 of 1,977 in-scope rows verified (96.81%).** Live and Offline count as verified. Blocked rows stay in the denominator. SDK limit and Excluded rows are outside it.
+**1,949 of 1,969 in-scope rows verified (98.98%).** Live and Offline count as verified. Blocked rows stay in the denominator. SDK limit and Excluded rows are outside it.
 
 Each operation is named in the table. Aliases and operations that share
 behavior and evidence can appear together. The counts describe table rows.

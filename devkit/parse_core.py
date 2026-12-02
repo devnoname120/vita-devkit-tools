@@ -27,6 +27,7 @@ Use --salvage-incomplete if an incomplete native dump has stale ELF note offsets
   devkit/parse_core.py CORE --screenshot image.png
   devkit/parse_core.py CORE --object-summary
   devkit/parse_core.py CORE --heap [MSPACE_ADDRESS]
+  devkit/parse_core.py CORE --native-identity [--salvage-incomplete]
 
 --gdb-core writes a standard ARM Linux core file (one NT_PRSTATUS and
 NT_ARM_VFP per thread, the faulting thread first, and the saved memory), so
@@ -50,7 +51,8 @@ import zlib
 from core_exceptions import select_exception_thread
 from core_gpu import gpu_activity, gpu_snapshot
 from core_libraries import decode_libraries
-from dbgp_objects import MEMORY_BLOCK, OBJECT_SUMMARY_TYPES, deadlock_cycles, format_object_summary, memory_block
+from dbgp_objects import (MEMORY_BLOCK, OBJECT_SUMMARY_TYPES, SDK_WAIT_TYPES, deadlock_cycles,
+                          extended_wait_detail, format_object_summary, memory_block)
 from dbgp import STOP_SIGNALS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'profile'))
@@ -423,7 +425,7 @@ def decode_threads(core):
 
 
 def module_version_string(version, sdk_version):
-    # PSP2DebugServer 3.60.1.2 formats module bytes as decimal and the
+    # The reference debugger formats module bytes as decimal and the
     # SDK version word as hexadecimal (major byte and next three nibbles).
     sdk = f'{sdk_version >> 24:x}.{(sdk_version >> 12) & 0xfff:03x}' if sdk_version else 'Unavailable'
     return f'{version >> 8}.{version & 0xff} (SDK {sdk})'
@@ -727,6 +729,35 @@ def decode_process(data):
     return {**process, 'words': words(data[8:])}
 
 
+NATIVE_CORE_FILENAME = re.compile(
+    r'psp2core-(?P<epoch>[0-9]{10})-(?:0x(?P<pid>[0-9a-f]{10})-'
+    r'(?P<program>[^/\\:]*)|(?P<gpu>GPUCRASH))\.psp2dmp(?P<temporary>\.tmp)?'
+)
+
+
+def native_dump_identity(core, basename):
+    """Report original plain dump filename fields separately from saved notes."""
+    filename = None
+    match = NATIVE_CORE_FILENAME.fullmatch(basename)
+    if match:
+        epoch = int(match['epoch'])
+        pid = int(match['pid'], 16) if match['pid'] is not None else None
+        if epoch <= 0xffffffff and (pid is None or pid <= 0xffffffff):
+            filename = dict(kind='gpu-crash' if match['gpu'] else 'process', epoch=epoch,
+                            pid=pid, program=match['program'], temporary=bool(match['temporary']))
+    note = core.note('PROCESS_INFO')
+    process = None
+    match_process = None
+    if note is not None:
+        saved = decode_process(note)
+        program = re.split(r'[/\\:]', saved['path'])[-1]
+        process = dict(pid=saved['pid'], path=saved['path'], program=program)
+        if filename is not None and filename['kind'] == 'process':
+            match_process = filename['pid'] == process['pid'] and filename['program'] == program
+    return dict(basename=basename, native_filename=filename, process=process,
+                filename_matches_process=match_process, salvage=core.salvage)
+
+
 def note_path(data, start, size):
     end = start + ((size + 3) & ~3)
     if end > len(data):
@@ -811,16 +842,23 @@ def app_list(data):
     return rows
 
 
+DEVICE_OWNER_FIELDS = (
+    ('exclusive_sound_pid', 'pid'), ('main_audio_pid', 'pid'), ('background_audio_pid', 'pid'),
+    ('voice_audio_pid', 'pid'), ('audio_input_pid', 'pid'), ('back_port_owner_pid', 'pid'),
+    ('input_owner_pid', 'pid'), ('bluetooth_remote_controller_app_id', 'app_id'),
+    ('shell_pid', 'pid'), ('active_app_id', 'app_id'), ('display_owner_0', 'pid'),
+    ('display_owner_1', 'pid'), ('system_chat_app_id', 'app_id'), ('background_render_app_id', 'app_id'),
+)
+DEVICE_OWNER_PID_LISTS = ('rendering_pids', 'touch_pids')
+
+
 def device_info(data):
     if len(data) < 72 or u32(data, 0) != 6:
         raise ValueError('Unsupported DEVICE_INFO layout')
-    tags = ('exclusive_sound_pid', 'main_audio_pid', 'background_audio_pid', 'voice_audio_pid',
-            'audio_input_pid', 'back_port_owner_pid', 'input_owner_pid', 'bluetooth_remote_controller_app_id',
-            'shell_pid', 'active_app_id', 'display_owner_0', 'display_owner_1', 'system_chat_app_id',
-            'background_render_app_id')
+    tags = (name for name, _ in DEVICE_OWNER_FIELDS)
     result = dict(zip(tags, struct.unpack_from('<14I', data, 8)))
     at = 64
-    for name in ('rendering_pids', 'touch_pids'):
+    for name in DEVICE_OWNER_PID_LISTS:
         if at + 4 > len(data):
             raise ValueError('Device process list header exceeds its saved note')
         count = u32(data, at)
@@ -830,6 +868,64 @@ def device_info(data):
         result[name] = list(struct.unpack_from(f'<{count}I', data, at))
         at += count * 4
     return result
+
+
+def saved_device_owners(decoded):
+    """Resolve recorded device owner IDs through the captured metadata tables."""
+    note_types = {'DEVICE_INFO': dict, 'PROCESS_INFO': dict, 'EXTNL_PROC_INFO': list,
+                  'APP_LIST_INFO': list, 'BUDGET_INFO': list}
+    sources, notes = {}, {}
+    for name, shape in note_types.items():
+        value = decoded.get(name)
+        if name not in decoded:
+            notes[name] = 'missing'
+        elif isinstance(value, shape) and not (shape is dict and 'error' in value):
+            notes[name] = 'recorded'
+            sources[name] = value
+        else:
+            notes[name] = 'unreadable'
+    if 'DEVICE_INFO' not in sources:
+        raise ValueError('The dump did not save readable DEVICE_INFO')
+
+    budget_matches = {}
+    for row in sources.get('BUDGET_INFO', ()):
+        budget_matches.setdefault(row['uid'], []).append(dict(uid=row['uid'], name=row['name']))
+
+    def identity(row, note):
+        result = dict(note=note, pid=row['pid'], name=row['name'], path=row['path'])
+        if 'budget_id' in row:
+            result['budget_id'] = row['budget_id']
+            result['budgets'] = budget_matches.get(row['budget_id'], [])
+        return result
+
+    by_pid = {}
+    process = sources.get('PROCESS_INFO')
+    if process is not None:
+        by_pid[process['pid']] = [identity(process, 'PROCESS_INFO')]
+    for row in sources.get('EXTNL_PROC_INFO', ()):
+        by_pid.setdefault(row['pid'], []).append(identity(row, 'EXTNL_PROC_INFO'))
+
+    app_by_id, app_by_pid = {}, {}
+    for row in sources.get('APP_LIST_INFO', ()):
+        info = dict(identity(row, 'APP_LIST_INFO'), app_id=row['app_id'])
+        app_by_id.setdefault(row['app_id'], []).append(info)
+        app_by_pid.setdefault(row['pid'], []).append(info)
+
+    def owner(kind, identifier):
+        if kind == 'pid':
+            apps = app_by_pid.get(identifier, [])
+            processes = by_pid.get(identifier, [])
+        else:
+            apps = app_by_id.get(identifier, [])
+            processes = [item for pid in dict.fromkeys(app['pid'] for app in apps)
+                         for item in by_pid.get(pid, ())]
+        return {kind: identifier, 'applications': apps, 'processes': processes}
+
+    device = sources['DEVICE_INFO']
+    owners = {name: owner(kind, device[name]) for name, kind in DEVICE_OWNER_FIELDS}
+    for name in DEVICE_OWNER_PID_LISTS:
+        owners[name] = [owner('pid', pid) for pid in device[name]]
+    return dict(note_status=notes, owners=owners)
 
 
 def budget_info(data):
@@ -997,6 +1093,42 @@ def saved_deadlocks(decoded):
             objects.append(dict(kind=kind, id=row['uid'], name=row['name'], owner_tid=row['owner']))
     return dict(pid=pid, missing_notes=missing, invalid_notes=invalid,
                 owner_unavailable=owner_unavailable, **deadlock_cycles(pid, threads, objects))
+
+
+def saved_thread_waits(decoded):
+    """Present saved kernel-thread waits and recorded object memberships."""
+    pid = decoded.get('PROCESS_INFO', {}).get('pid')
+    links = {}
+    captured, unreadable = [], []
+    for collection, note in SAVED_OBJECT_COLLECTIONS.items():
+        if collection.startswith('Ult') or note not in decoded:
+            continue
+        objects = decoded[note]
+        if not isinstance(objects, list):
+            unreadable.append(note)
+            continue
+        captured.append(note)
+        if pid is None:
+            continue
+        for obj in objects:
+            for waiter in obj.get('waiters', ()):
+                if waiter.get('process', pid) == pid:
+                    links.setdefault(waiter['thread'], []).append(
+                        dict(collection=collection, note=note, uid=obj['uid'], name=obj['name'],
+                             waiter=waiter))
+
+    rows = []
+    for thread in decoded['threads']:
+        tid = thread['uid']
+        kind, target = thread['wait_type'], thread['wait_id']
+        words = thread.get('wait_detail')
+        memberships = [dict(link, matches_wait_target=link['uid'] == target)
+                       for link in links.get(tid, ())]
+        rows.append(dict(thread_id=tid, name=thread['name'], wait_type=kind, wait_target=target,
+                         sdk_wait_state=SDK_WAIT_TYPES.get(kind), wait_timeout=thread.get('wait_timeout'),
+                         wait_details=words, extended_wait=extended_wait_detail(kind, words) if words else None,
+                         object_links=memberships))
+    return dict(pid=pid, captured_object_notes=captured, unreadable_object_notes=unreadable, threads=rows)
 
 
 def ult_objects(data, kind):
@@ -1337,7 +1469,7 @@ def prpsinfo(name):
     return struct.pack('<4cIHH4I16s80s', b'R', b'R', b'\0', b'\0', 0, 0, 0, 0, 0, 0, 0, name.encode()[:15], name.encode()[:79])
 
 
-def write_gdb_core(core, decoded, path):
+def write_gdb_core(core, decoded, path, *, unwind_code=()):
     """An ARM Linux core: faulting thread first (gdb's selected thread)."""
     fault = select_exception_thread(decoded['threads'])
     threads = [t for t in decoded['threads'] if t['registers']]
@@ -1348,6 +1480,8 @@ def write_gdb_core(core, decoded, path):
         notes += note_bytes('CORE', 1, prstatus(thread, STOP_SIGNALS.get(thread['stop_reason'], 0)))
         notes += note_bytes('LINUX', 0x400, vfp(thread))
     segments = list(core.unique_segments())
+    if len(segments) + len(unwind_code) < 0xfffe:
+        segments.extend(unwind_code)
     count = 1 + len(segments)
     offset = 52 + 32 * count
     headers = [struct.pack('<8I', 4, offset, 0, 0, len(notes), 0, 4, 4)]
@@ -1369,12 +1503,13 @@ def write_gdb_core(core, decoded, path):
     return threads
 
 
-def load_command(elf, symbols):
+def load_command(elf, symbols, *, additional=False):
     """gdb's command to load the ELF where the dumped module sits: each section by its segment's slide."""
     quoted = '"' + str(elf).replace('\\', '\\\\').replace('"', '\\"') + '"'
     slides = {bias for _, _, bias in symbols.ranges} if symbols else set()
     if not slides or slides == {0}:
-        return 'file %s' % quoted
+        command = 'add-symbol-file' if additional else 'file'
+        return f'{command} {quoted}'
     raw = Path(elf).read_bytes()
     shoff, = struct.unpack_from('<I', raw, 32)
     shentsize, shnum, shstrndx = struct.unpack_from('<HHH', raw, 46)
@@ -1539,6 +1674,8 @@ def main(argv=None):
     parser.add_argument('--screenshot', type=Path, help='export the saved framebuffer as PNG, BMP or JPEG')
     parser.add_argument('--salvage-incomplete', action='store_true',
                         help='recover saved notes preceding stale offsets in an incomplete native dump')
+    parser.add_argument('--native-identity', action='store_true',
+                        help='report the native filename fields and saved process identity as JSON')
     parser.add_argument('--details', action='store_true', help='run the format-specific CPU or GPU crash analysis')
     parser.add_argument('--kind', choices=('auto', 'cpu', 'gpu'), default='auto',
                         help='override dump format detection for --details')
@@ -1582,6 +1719,10 @@ def main(argv=None):
         parser.error('saved note extraction and --details select different operations')
     if args.details and args.salvage_incomplete:
         parser.error('--salvage-incomplete is only available in the native dump reader')
+    if args.native_identity and (args.details or args.heap is not None or args.object_summary
+                                 or args.extract_userdata or args.screenshot or args.gdb_core
+                                 or args.elf or args.backtrace or args.all_objects or args.all_threads):
+        parser.error('--native-identity selects the saved dump identity report')
     if not args.details and (args.kind != 'auto' or args.image or args.gpu_dump or args.gpu_dump_dir):
         parser.error('--kind, --image, --gpu-dump and --gpu-dump-dir require --details')
     if args.details:
@@ -1600,14 +1741,27 @@ def main(argv=None):
         if not args.gdb_core and not args.backtrace:
             return 0
     try:
-        core = Core(Path(args.core).read_bytes(), salvage_incomplete=args.salvage_incomplete)
+        path = Path(args.core)
+        core = Core(path.read_bytes(), salvage_incomplete=args.salvage_incomplete)
     except (OSError, ValueError) as error:
         parser.exit(2, f'{error}\n')
+    if args.native_identity:
+        try:
+            result = json.dumps(native_dump_identity(core, path.name), indent=2) + '\n'
+            if args.json:
+                with Path(args.json).open('x') as output:
+                    output.write(result)
+            else:
+                print(result, end='')
+        except (OSError, ValueError, struct.error) as error:
+            parser.exit(2, f'{error}\n')
+        return 0
     if args.heap is not None:
-        from core_heap import heap_report, mspace_address
+        from core_heap import heap_report, mspace_address, stock_mspace_address
 
         try:
-            address = mspace_address(args.heap, allow_zero=args.heap_sdk_text is not None) if args.heap else None
+            parse_address = stock_mspace_address if args.heap_sdk_text else mspace_address
+            address = parse_address(args.heap) if args.heap else None
             library_note = core.note('LIBRARY_INFO') if address is None else None
             libraries = decode_libraries(library_note) if library_note is not None else None
             if args.heap_sdk_text:

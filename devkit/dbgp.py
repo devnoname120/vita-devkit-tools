@@ -404,11 +404,21 @@ class DebugPort:
         if not 0 < size <= 0xffffffff or size % 0x100000:
             raise ValueError('DBGP data allocation size must be a positive multiple of 1 MiB')
         data = self.request(PROCESS, 0x32, struct.pack('<I', size))
+        return self._allocated_page_address(data, size, 'data')
+
+    def allocate_executable_page(self, size):
+        """Request a native read/execute tool-memory block in the attached process."""
+        if not 0 <= size <= 0xffffffff:
+            raise ValueError('DBGP executable allocation size must fit in 32 bits')
+        data = self.request(PROCESS, 0x30, struct.pack('<I', size))
+        return self._allocated_page_address(data, size, 'executable')
+
+    def _allocated_page_address(self, data, size, kind):
         if len(data) != 8:
-            raise ValueError('Invalid DBGP data allocation response')
+            raise ValueError(f'Invalid DBGP {kind} allocation response')
         pid, address = struct.unpack('<II', data)
         if pid != self.pid or not 0 < address <= (1 << 32) - size:
-            raise ValueError('Invalid DBGP data allocation address or process')
+            raise ValueError(f'Invalid DBGP {kind} allocation address or process')
         return address
 
     def stack_usage(self):

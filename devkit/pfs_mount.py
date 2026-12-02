@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import select
 import stat
+import subprocess
 import sys
+from tempfile import TemporaryFile
 import time
 
 from app_data import (AppData, CREATE, EXCLUSIVE, OWNER_READ_WRITE, RDRFP, READ_LIMIT, RdrfpError,
@@ -501,6 +503,44 @@ def mount(filesystem, mountpoint, read_only, backend='auto'):
         mount_nfs(filesystem, mountpoint, read_only)
     else:
         mount_fuse(filesystem, mountpoint, read_only)
+
+
+def start_mount(arguments, mountpoint, timeout=30, *, pass_fds=()):
+    """Start a background PFS frontend and wait for the host mount."""
+    with TemporaryFile() as log:
+        process = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), *arguments],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True, pass_fds=pass_fds)
+        deadline = time.monotonic() + timeout
+        try:
+            while process.poll() is None:
+                if os.path.ismount(mountpoint):
+                    return process
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'PFS did not mount at {mountpoint} in time')
+                time.sleep(.05)
+            log.seek(0)
+            detail = log.read().decode('utf-8', 'replace').strip()
+            raise ValueError(detail or f'PFS exited before mounting at {mountpoint}')
+        except BaseException:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5)
+            raise
+
+
+def unmount(mountpoint):
+    command = ['/sbin/umount'] if sys.platform == 'darwin' else ['fusermount3', '-u', '--']
+    if not os.path.ismount(mountpoint):
+        return
+    try:
+        result = subprocess.run([*command, os.fspath(mountpoint)], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(f'Unmount timed out at {mountpoint}') from error
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or result.stdout.strip() or f'Could not unmount {mountpoint}')
 
 
 def main():

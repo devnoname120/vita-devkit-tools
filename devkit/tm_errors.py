@@ -1,21 +1,449 @@
-"""Describe Target Manager HRESULTs using SDK enum names or a provided DLL."""
+"""Describe Target Manager results and report the local interface metadata."""
 from functools import lru_cache
-from hashlib import sha256
 import json
-import os
 from pathlib import Path
-import struct
-
-from a9_sdk import RETURN, STACK, map_pe_image
 
 
-SDK_SHA256 = '86d084cd74d3f17194c50c509f334a70a75113defe08f06d384eb491a8221928'
-SERVER_SHA256 = 'a561b86e37ed56750cf3c28a7f2bc9273e10d6a0b56010d51602a43673cdb2e7'
-SDK_VERSION = (3, 60, 0, 2)
-SDK_REVISION = 18
-SDK_FEATURE = 32
-SDK_LOOKUP = {'english': 0x1800a8ff0, 'japanese': 0x1800abf80}
-SDK_ASSIGN_LITERAL = (0x180014e70, 0x18005f5c0)
+INTERFACE_REVISION = 18
+FEATURE_NUMBER = 32
+LANGUAGE_INDEX = {'english': 0, 'japanese': 1}
+ERROR_MESSAGES = {
+    0: ('The operation completed successfully.', '操作が完了しました。'),
+    0x80040200: ('This value marks the start of the error-code range.', 'エラーコード範囲の先頭を示す値です。'),
+    0x80040201: ('The operation failed for an unknown reason.', '不明な理由で操作に失敗しました。'),
+    0x80040202: ('Connect to the target before issuing this request.', 'ターゲットに接続されていません。'),
+    0x80040203: ('The requested target could not be found.', '指定したターゲットが見つかりません。'),
+    0x80040204: ('The request could not be sent.', '要求を送信できませんでした。'),
+    0x80040205: ('The write operation failed.', '書き込みに失敗しました。'),
+    0x80040206: ('Waiting for the operation failed.', '操作の完了を待機できませんでした。'),
+    0x80040207: ('The connection to the server failed.', 'サーバーとの接続に失敗しました。'),
+    0x80040208: ('The server could not initialize.', 'サーバーを初期化できませんでした。'),
+    0x80040209: ('The operation timed out.', '操作がタイムアウトしました。'),
+    0x8004020a: ('A connection could not be established.', '接続を確立できませんでした。'),
+    0x8004020b: ('The reply type is invalid for this request.', 'この要求に対する応答の種類が無効です。'),
+    0x8004020c: ('The entry is already registered.', '項目はすでに登録されています。'),
+    0x8004020d: ('The server encountered an exception.', 'サーバーで例外が発生しました。'),
+    0x8004020e: ('The server has no implementation for this operation.', 'この操作はサーバーに実装されていません。'),
+    0x8004020f: ('The server rejected the selected target.', '選択したターゲットをサーバーが拒否しました。'),
+    0x80040210: ('The server detected an invalid response.', 'サーバーが無効な応答を検出しました。'),
+    0x80040211: ('The server rejected the request as invalid.', '要求が無効なため、サーバーが拒否しました。'),
+    0x80040212: ('The server rejected a command argument.', 'サーバーがコマンドの引数を拒否しました。'),
+    0x80040213: ('The server reached its target limit.', 'サーバーのターゲット数が上限に達しました。'),
+    0x80040214: ('A read on the server failed.', 'サーバーでの読み取りに失敗しました。'),
+    0x80040215: ('A write on the server failed.', 'サーバーでの書き込みに失敗しました。'),
+    0x80040216: ('An open operation on the server failed.', 'サーバーでのオープン操作に失敗しました。'),
+    0x80040217: ('The server failed to establish a connection.', 'サーバーが接続を確立できませんでした。'),
+    0x80040218: ('The server needs an active connection.', 'サーバーに有効な接続が必要です。'),
+    0x80040219: ('The server rejected an invalid path.', 'パスが無効なため、サーバーが拒否しました。'),
+    0x8004021b: ('Communication failed for an unknown reason.', '不明な理由で通信に失敗しました。'),
+    0x8004021c: ('There are too few resources to complete the communication request.',
+                 '通信要求を完了するためのリソースが不足しています。'),
+    0x8004021d: ('The requested entry could not be found.', '指定した項目が見つかりません。'),
+    0x8004021e: ('An entry with that identity already exists.', '同じ識別子の項目がすでに存在します。'),
+    0x8004021f: ('The communications endpoint is busy.', '通信先は処理中です。'),
+    0x80040220: ('The current policy blocks this operation.', '現在のポリシーにより、この操作は拒否されました。'),
+    0x80040221: ('The requested value is outside the allowed range.', '指定した値が許容範囲外です。'),
+    0x80040222: ('A parameter has an invalid value.', 'パラメーターの値が無効です。'),
+    0x80040223: ('The communications endpoint has no implementation for this operation.',
+                 '通信先にこの操作は実装されていません。'),
+    0x80040224: ('The packet format is invalid.', 'パケットの形式が無効です。'),
+    0x80040225: ('The packet exceeds the maximum permitted size.', 'パケットのサイズが上限を超えています。'),
+    0x80040226: ('This operation requires an established connection.', 'この操作には接続の確立が必要です。'),
+    0x80040227: ('A connection is already established.', '接続はすでに確立されています。'),
+    0x80040228: ('The requested communications protocol is invalid.', '指定した通信プロトコルが無効です。'),
+    0x80040229: ('The target is powered off.', 'ターゲットの電源が切れています。'),
+    0x8004022a: ('This operation requires a DECI connection.', 'この操作には DECI 接続が必要です。'),
+    0x8004022b: ('The requested protocol registration does not exist.', '指定したプロトコルの登録が見つかりません。'),
+    0x8004022c: ('The protocol is already registered.', 'プロトコルはすでに登録されています。'),
+    0x8004022d: ('Select a tool before issuing this request.', 'この要求を実行する前にツールを選択してください。'),
+    0x8004022e: ('No target matches the communication request.', '通信要求に一致するターゲットが見つかりません。'),
+    0x8004022f: ('The target is already selected.', 'ターゲットはすでに選択されています。'),
+    0x80040230: ('A different target is already selected.', '別のターゲットがすでに選択されています。'),
+    0x80040231: ('Select a target before issuing this request.', 'この要求を実行する前にターゲットを選択してください。'),
+    0x80040232: ('The request refers to a target number that is not selected.',
+                 '要求で指定したターゲット番号は選択されていません。'),
+    0x80040233: ('The target note is too long.', 'ターゲットのメモが長すぎます。'),
+    0x80040234: ('The requested state change is invalid.', '要求された状態遷移は無効です。'),
+    0x80040235: ('The file transfer failed.', 'ファイル転送に失敗しました。'),
+    0x80040236: ('The CP is in a state that prevents an update.', 'CP が更新できない状態です。'),
+    0x80040237: ('The CP update package is invalid.', 'CP 更新パッケージが無効です。'),
+    0x80040238: ('The CP update command failed.', 'CP の更新コマンドに失敗しました。'),
+    0x80040239: ('The debug service reported an error.', 'デバッグサービスでエラーが発生しました。'),
+    0x8004023a: ('The process ID is invalid.', 'プロセス ID が無効です。'),
+    0x8004023b: ('The thread ID is invalid.', 'スレッド ID が無効です。'),
+    0x8004023c: ('The register index is invalid.', 'レジスターの番号が無効です。'),
+    0x8004023d: ('The requested register mode is invalid.', '指定したレジスターモードが無効です。'),
+    0x8004023e: ('The requested register access is invalid.', '指定したレジスターへのアクセスが無効です。'),
+    0x8004023f: ('The requested address is invalid.', '指定したアドレスが無効です。'),
+    0x80040240: ('The requested alignment is invalid.', '指定したアラインメントが無効です。'),
+    0x80040241: ('The hardware watchpoint ID is invalid.', 'ハードウェアウォッチポイントの ID が無効です。'),
+    0x80040242: ('All hardware watchpoint slots are occupied.', 'ハードウェアウォッチポイントの空きがありません。'),
+    0x80040243: ('The software watchpoint ID is invalid.', 'ソフトウェアウォッチポイントの ID が無効です。'),
+    0x80040244: ('All software watchpoint slots are occupied.', 'ソフトウェアウォッチポイントの空きがありません。'),
+    0x80040245: ('The hardware breakpoint ID is invalid.', 'ハードウェアブレークポイントの ID が無効です。'),
+    0x80040246: ('All hardware breakpoint slots are occupied.', 'ハードウェアブレークポイントの空きがありません。'),
+    0x80040247: ('The software breakpoint ID is invalid.', 'ソフトウェアブレークポイントの ID が無効です。'),
+    0x80040248: ('All software breakpoint slots are occupied.', 'ソフトウェアブレークポイントの空きがありません。'),
+    0x80040249: ('The process is in a state that prevents this request.', 'プロセスがこの要求を処理できない状態です。'),
+    0x8004024a: ('The debugger must attach before issuing this request.', 'この要求を実行する前にデバッガーを接続してください。'),
+    0x8004024b: ('A debugger is already attached.', 'デバッガーはすでに接続されています。'),
+    0x8004024c: ('The requested process cannot be debugged.', '指定したプロセスはデバッグできません。'),
+    0x8004024d: ('The request lacks the required authorization.', '要求を実行するための権限がありません。'),
+    0x8004024e: ('The requested page size is invalid.', '指定したページサイズが無効です。'),
+    0x8004024f: ('The process is already suspended.', 'プロセスはすでに中断されています。'),
+    0x80040250: ('The thread is in a state that prevents this request.', 'スレッドがこの要求を処理できない状態です。'),
+    0x80040251: ('The thread is already suspended.', 'スレッドはすでに中断されています。'),
+    0x80040252: ('An overflow occurred while processing the communication request.',
+                 '通信要求の処理中にオーバーフローが発生しました。'),
+    0x80040253: ('The target reported a batch script failure.', 'ターゲットでバッチスクリプトの実行に失敗しました。'),
+    0x80040254: ('The target’s DIF interpreter reported an error.', 'ターゲットの DIF インタープリターでエラーが発生しました。'),
+    0x80040255: ('The requested resource is already open.', '指定したリソースはすでに開かれています。'),
+    0x80040256: ('The requested resource must be opened first.', '先に指定したリソースを開いてください。'),
+    0x80040257: ('The requested operation is already started.', '指定した操作はすでに開始されています。'),
+    0x80040258: ('The requested operation must be started first.', '先に指定した操作を開始してください。'),
+    0x80040259: ('The current state prevents the request from completing.', '現在の状態では要求を完了できません。'),
+    0x8004025a: ('The buffer ID does not match the request.', 'バッファー ID が要求と一致しません。'),
+    0x8004025b: ('The buffer type does not match the request.', 'バッファーの種類が要求と一致しません。'),
+    0x8004025c: ('The capture type does not match the request.', 'キャプチャの種類が要求と一致しません。'),
+    0x8004025d: ('The trace-buffer range does not match the request.', 'トレースバッファーの範囲が要求と一致しません。'),
+    0x8004025e: ('No trace buffer is available.', '利用できるトレースバッファーがありません。'),
+    0x8004025f: ('The data does not meet the required alignment.', 'データが必要なアラインメント条件を満たしていません。'),
+    0x80040260: ('The target is still transferring trace data.', 'ターゲットはトレースデータを送信中です。'),
+    0x80040261: ('This operation is unavailable on ES1 hardware.', 'ES1 ハードウェアではこの操作を利用できません。'),
+    0x80040262: ('The performance analyzer reported a fatal fault.', 'パフォーマンスアナライザーで致命的な障害が発生しました。'),
+    0x80040263: ('The performance analyzer reported an unknown error.', 'パフォーマンスアナライザーで不明なエラーが発生しました。'),
+    0x80040264: ('Wait until the target is ready.', 'ターゲットの準備が完了するまで待ってください。'),
+    0x80040265: ('The target rejected an invalid payload.', 'ペイロードが無効なため、ターゲットが拒否しました。'),
+    0x80040266: ('The target rejected an invalid command ID.', 'コマンド ID が無効なため、ターゲットが拒否しました。'),
+    0x80040267: ('The packet has an invalid size.', 'パケットのサイズが無効です。'),
+    0x80040268: ('The requested thread priority is invalid.', '指定したスレッドの優先度が無効です。'),
+    0x80040269: ('The requested thread stack size is invalid.', '指定したスレッドのスタックサイズが無効です。'),
+    0x8004026a: ('There is insufficient memory for this request.', 'この要求を処理するためのメモリーが不足しています。'),
+    0x8004026b: ('The request should be retried.', '要求を再試行してください。'),
+    0x8004026c: ('The requested entry does not exist.', '指定した項目が存在しません。'),
+    0x8004026d: ('The target rejected the SELF during authorization.', 'ターゲットが認証時に SELF を拒否しました。'),
+    0x8004026e: ('The request could not be executed.', '要求を実行できませんでした。'),
+    0x8004026f: ('The executable’s build version is newer than the target supports.',
+                 '実行ファイルのビルドバージョンがターゲットで対応するバージョンより新しいです。'),
+    0x80040270: ('The file count reached its limit.', 'ファイル数が上限に達しました。'),
+    0x80040271: ('The path refers to a directory.', 'パスはディレクトリを指しています。'),
+    0x80040272: ('The name exceeds the permitted length.', '名前が許容される長さを超えています。'),
+    0x80040273: ('The request needs a mounted filesystem.', 'この要求にはファイルシステムのマウントが必要です。'),
+    0x80040274: ('The requested process could not be found.', '指定したプロセスが見つかりません。'),
+    0x80040275: ('The current context is exiting.', '現在の処理は終了中です。'),
+    0x80040276: ('The requested PRX module could not be found.', '指定した PRX モジュールが見つかりません。'),
+    0x80040277: ('The requested item is already running.', '指定した項目はすでに実行中です。'),
+    0x80040278: ('The requested item is stopped.', '指定した項目は停止しています。'),
+    0x80040279: ('Stop the requested item before issuing this request.', 'この要求を実行する前に指定した項目を停止してください。'),
+    0x8004027a: ('The target reported a link failure.', 'ターゲットでリンクに失敗しました。'),
+    0x8004027b: ('The loader reported an unknown failure.', 'ローダーで不明な障害が発生しました。'),
+    0x8004027c: ('The communications layer reported a general error.', '通信処理でエラーが発生しました。'),
+    0x8004027d: ('The target is absent from its last known host.', '前回確認したホストにターゲットが見つかりません。'),
+    0x8004027e: ('The target is currently in use.', 'ターゲットは現在使用中です。'),
+    0x8004027f: ('A communication argument is invalid.', '通信要求の引数が無効です。'),
+    0x80040280: ('The communication operation was interrupted.', '通信操作が中断されました。'),
+    0x80040281: ('The communication endpoint needs a connection.', '通信先への接続が必要です。'),
+    0x80040282: ('The communication data could not be decoded.', '通信データをデコードできませんでした。'),
+    0x80040283: ('The communications service is shutting down.', '通信サービスは終了処理中です。'),
+    0x80040284: ('The supplied path is invalid.', '指定したパスが無効です。'),
+    0x80040285: ('The file ended before the remaining data could be read.', '必要なデータを読み終える前にファイルが終了しました。'),
+    0x80040286: ('The system update package is invalid.', 'システム更新パッケージが無効です。'),
+    0x80040287: ('The system update package lacks the requested segment.', 'システム更新パッケージに指定したセグメントがありません。'),
+    0x80040288: ('This operation does not support the target board type.', 'この操作はターゲットの基板の種類に対応していません。'),
+    0x80040289: ('The updater returned an error.', 'アップデーターがエラーを返しました。'),
+    0x8004028a: ('The target list is empty.', 'ターゲット一覧が空です。'),
+    0x80040296: ('The returned setting has an unexpected data type.', '応答の設定値のデータ型が想定と異なります。'),
+    0x80040297: ('The requested power operation failed.', '指定した電源操作に失敗しました。'),
+    0x80040298: ('The communication header is invalid.', '通信ヘッダーが無効です。'),
+    0x80040299: ('The communication endpoint is disconnected.', '通信先に接続されていません。'),
+    0x8004029a: ('The requested protocol is unavailable.', '指定したプロトコルを使用できません。'),
+    0x8004029b: ('There is insufficient space for the operation.', '操作に必要な空き容量が不足しています。'),
+    0x8004029c: ('The supplied hardware ID is invalid.', '指定したハードウェア ID が無効です。'),
+    0x8004029d: ('The UID has an invalid size.', 'UID のサイズが無効です。'),
+    0x8004029e: ('The server version differs from the required version.', 'サーバーのバージョンが必要なバージョンと一致しません。'),
+    0x8004029f: ('The client interface is incompatible.', 'クライアントインターフェースに互換性がありません。'),
+    0x800402a0: (
+        'The requested interface revision is older than the supported revision.',
+        '要求されたインターフェースのリビジョンは、対応するリビジョンより古いです。',
+    ),
+    0x800402a1: (
+        'The requested interface revision is newer than the supported revision.',
+        '要求されたインターフェースのリビジョンは、対応するリビジョンより新しいです。',
+    ),
+    0x800402a2: ('The supplied protocol identifier is invalid.', '指定したプロトコル識別子が無効です。'),
+    0x800402a4: ('The performance monitor does not support this command.',
+                 'パフォーマンスモニターはこのコマンドに対応していません。'),
+    0x800402a5: ('The target is in an invalid power state for this request.',
+                 'ターゲットの電源状態がこの要求に適していません。'),
+    0x800402a6: ('The target has no usable activation code.', 'ターゲットで使用できるアクティベーションコードがありません。'),
+    0x800402a7: ('The supplied file has expired.', '指定したファイルの有効期限が切れています。'),
+    0x800402a8: ('The supplied file is unsuitable for this operation.', '指定したファイルはこの操作に適していません。'),
+    0x800402a9: ('Validation failed.', '検証に失敗しました。'),
+    0x800402aa: ('The CP’s real-time clock could not be read.', 'CP のリアルタイムクロックを読み取れませんでした。'),
+    0x800402ab: ('The debugger could not complete the step.', 'デバッガーがステップ実行を完了できませんでした。'),
+    0x800402ac: ('The server rejected the target type.', 'ターゲットの種類をサーバーが拒否しました。'),
+    0x800402ad: ('The server has insufficient memory.', 'サーバーのメモリーが不足しています。'),
+    0x800402ae: ('The target’s activation has expired.', 'ターゲットのアクティベーションの有効期限が切れています。'),
+    0x800402af: ('Preloading failed.', '事前読み込みに失敗しました。'),
+    0x800402b0: ('The supplied core dump is invalid.', '指定したコアダンプが無効です。'),
+    0x800402b1: ('The target settings have not been synchronized.', 'ターゲットの設定が同期されていません。'),
+    0x800402b2: ('The target is in Release Check mode.', 'ターゲットはリリースチェックモードです。'),
+    0x800402b3: ('Connect the target’s power cable before retrying.', '再試行する前にターゲットの電源ケーブルを接続してください。'),
+    0x800402b4: ('The application is already suspended.', 'アプリケーションはすでに一時停止しています。'),
+    0x800402b5: ('The application is in a state that prevents this request.',
+                 'アプリケーションがこの要求を処理できない状態です。'),
+    0x800402b6: ('The requested application is suspended.', '指定したアプリケーションは一時停止しています。'),
+    0x800402b7: ('The operation encountered a suspended context.', '操作対象が一時停止しています。'),
+    0x800402b8: ('The application could not be suspended.', 'アプリケーションを一時停止できませんでした。'),
+    0x800402b9: ('The mapping file could not be found.', 'マッピングファイルが見つかりません。'),
+    0x800402ba: ('The mapping file is invalid.', 'マッピングファイルが無効です。'),
+    0x800402bb: ('The working directory is invalid.', '作業ディレクトリが無効です。'),
+    0x800402bc: ('The supplied passcode is invalid.', '指定したパスコードが無効です。'),
+    0x800402bd: ('The supplied module ID is invalid.', '指定したモジュール ID が無効です。'),
+    0x800402bf: ('The network debugging driver is unavailable.', 'ネットワークデバッグ用ドライバーを使用できません。'),
+    0x800402c0: ('The requested network interface is unavailable.', '指定したネットワークインターフェースを使用できません。'),
+    0x800402c1: ('Activate the DevKit before issuing this request.', 'この要求を実行する前に開発機をアクティベートしてください。'),
+    0x800402c2: ('The target is using a volatile registry.', 'ターゲットは揮発性レジストリを使用しています。'),
+    0x800402c3: ('The supplied core dump ID is invalid.', '指定したコアダンプ ID が無効です。'),
+    0x800402c4: ('The requested file could not be opened.', '指定したファイルを開けませんでした。'),
+    0x800402c5: ('The core dump request was canceled.', 'コアダンプの要求がキャンセルされました。'),
+    0x800402c7: ('Turn on the target before issuing this request.', 'この要求を実行する前にターゲットの電源を入れてください。'),
+    0x800402c8: ('The requested program cannot be debugged.', '指定したプログラムはデバッグできません。'),
+    0x800402c9: ('Wait for target startup to complete.', 'ターゲットの起動が完了するまで待ってください。'),
+    0x800402ca: ('The supplied SELF executable is invalid.', '指定した SELF 実行ファイルが無効です。'),
+    0x800402cb: ('The request encountered an authentication error.', '要求の処理中に認証エラーが発生しました。'),
+    0x800402cc: ('The target’s revocation check rejected the executable or module.',
+                 'ターゲットの失効チェックで実行ファイルまたはモジュールが拒否されました。'),
+    0x800402cd: ('The storage medium is invalid for this operation.', '記録メディアがこの操作に適していません。'),
+    0x800402ce: ('The controller service must be started first.', '先にコントローラーサービスを開始してください。'),
+    0x800402cf: ('The performance monitor requires a power supply.', 'パフォーマンスモニターには電源供給が必要です。'),
+    0x800402d0: ('The host filesystem service could not initialize.', 'ホストのファイルシステムサービスを初期化できませんでした。'),
+    0x800402d1: ('The core dump does not contain the requested data.', 'コアダンプに指定したデータが含まれていません。'),
+    0x800402d2: ('The request contains invalid data.', '要求に無効なデータが含まれています。'),
+    0x800402d3: ('The requested data is not ready yet.', '指定したデータの準備ができていません。'),
+    0x800402d4: ('The C library could not be preloaded.', 'C ライブラリを事前に読み込めませんでした。'),
+    0x800402d5: ('The FIOS2 library could not be preloaded.', 'FIOS2 ライブラリを事前に読み込めませんでした。'),
+    0x800402d6: ('The image format is unknown.', '画像の形式が不明です。'),
+    0x800402d7: ('The packet is too large for this operation.', 'パケットがこの操作で扱えるサイズを超えています。'),
+    0x800402d8: ('A power-state lock is preventing the operation.', '電源状態がロックされているため、操作できません。'),
+    0x800402ea: ('The target is entering suspend.', 'ターゲットはサスペンドへの移行中です。'),
+    0x800402eb: ('The target is resuming from suspend.', 'ターゲットはサスペンドからの復帰中です。'),
+    0x800402ec: ('The requested file is invalid.', '指定したファイルが無効です。'),
+    0x800402ed: ('The supplied version is invalid.', '指定したバージョンが無効です。'),
+    0x800402ee: ('The requested file could not be found.', '指定したファイルが見つかりません。'),
+    0x800402ef: ('The filesystem rejected the supplied passcode.', '指定したパスコードをファイルシステムが拒否しました。'),
+    0x800402f0: ('The host filesystem service is stopped.', 'ホストのファイルシステムサービスは停止しています。'),
+    0x800402f1: ('The supplied keystone data is invalid.', '指定したキーストーンデータが無効です。'),
+    0x800402f2: ('The required system file is invalid.', '必要なシステムファイルが無効です。'),
+    0x800402f3: ('There is insufficient storage for the save data.', 'セーブデータ用の空き容量が不足しています。'),
+    0x800402f4: ('The application is accessing host files that conflict with this request.',
+                 'アプリケーションがこの要求と競合するホストファイルにアクセスしています。'),
+    0x800402f5: ('The save data exceeds its permitted size.', 'セーブデータが許容されるサイズを超えています。'),
+    0x800402f6: ('The selected title is invalid.', '選択したタイトルが無効です。'),
+    0x800402f7: ('The loader returned an undefined result.', 'ローダーが未定義の結果を返しました。'),
+    0x800402f8: ('A suspended process already exists.', '一時停止中のプロセスがすでに存在します。'),
+    0x800402f9: ('The CP does not support this operation.', 'CP はこの操作に対応していません。'),
+    0x800402fa: ('The core dump uses an older unsupported format.', 'コアダンプが対応していない古い形式で保存されています。'),
+    0x800402fb: ('The core dump format is newer than this reader supports.',
+                 'コアダンプの形式はこのリーダーが対応する形式より新しいです。'),
+    0x800402fc: ('Shutdown is in progress.', 'シャットダウン処理中です。'),
+    0x800402fd: ('The target battery charge is too low.', 'ターゲットのバッテリー残量が不足しています。'),
+    0x800402fe: ('The host filesystem root points into the projected target filesystem.',
+                 'ホストのファイルシステムルートがマウント済みのターゲットファイルシステムを指しています。'),
+    0x800402ff: ('The requested process is entering suspend.', '指定したプロセスは一時停止への移行中です。'),
+    0x80040300: ('The selected module is not the process’s main module.',
+                 '選択したモジュールはプロセスのメインモジュールではありません。'),
+    0x80040301: ('The process parameters are invalid.', 'プロセスのパラメーターが無効です。'),
+    0x80040302: ('The reply contains an unexpected title ID.', '応答に想定外のタイトル ID が含まれています。'),
+    0x80040303: ('The requested process is suspended.', '指定したプロセスは一時停止しています。'),
+    0x80040304: ('The requested application is suspended.', '指定したアプリケーションは一時停止しています。'),
+    0x80040305: ('The performance monitor does not support this operation in the current mode.',
+                 'パフォーマンスモニターは現在のモードでこの操作に対応していません。'),
+    0x80040306: ('The controller data format differs from the expected format.',
+                 'コントローラーデータの形式が想定と異なります。'),
+    0x80040307: ('The controller service does not support this operation in the current mode.',
+                 'コントローラーサービスは現在のモードでこの操作に対応していません。'),
+    0x80040308: ('The controller Bluetooth operation timed out.', 'コントローラーの Bluetooth 操作がタイムアウトしました。'),
+    0x80040309: ('The controller operation failed for an unknown reason.',
+                 '不明な理由でコントローラーの操作に失敗しました。'),
+    0x8004030a: ('The controller is already registered.', 'コントローラーはすでに登録されています。'),
+    0x8004030b: ('The controller service reached its device limit.', '登録できるコントローラーの台数が上限に達しました。'),
+    0x8004030c: ('The controller is already paired.', 'コントローラーはすでにペアリングされています。'),
+    0x8004030d: ('Register the controller before issuing this request.',
+                 'この要求を実行する前にコントローラーを登録してください。'),
+    0x8004030e: ('The gamepad subsystem reported a fatal fault.', 'ゲームパッドサブシステムで致命的な障害が発生しました。'),
+    0x8004030f: ('The gamepad request contains an invalid parameter.', 'ゲームパッド要求に無効なパラメーターが含まれています。'),
+    0x80040310: ('The gamepad subsystem is already initialized.', 'ゲームパッドサブシステムはすでに初期化されています。'),
+    0x80040311: ('Initialize the gamepad subsystem before issuing this request.',
+                 'この要求を実行する前にゲームパッドサブシステムを初期化してください。'),
+    0x80040312: ('The gamepad subsystem could not allocate the required resources.',
+                 'ゲームパッドサブシステムが必要なリソースを確保できませんでした。'),
+    0x80040313: ('The gamepad data could not be read.', 'ゲームパッドのデータを読み取れませんでした。'),
+    0x80040314: ('The requested gamepad device is unavailable.', '指定したゲームパッドを使用できません。'),
+    0x80040315: ('This type of gamepad is unsupported.', 'この種類のゲームパッドには対応していません。'),
+    0x80040316: ('The gamepad subsystem reached its device limit.', 'ゲームパッドのデバイス数が上限に達しました。'),
+    0x80040317: ('The gamepad resource is busy.', 'ゲームパッドのリソースは使用中です。'),
+    0x80040318: ('Connect a gamepad before issuing this request.', 'この要求を実行する前にゲームパッドを接続してください。'),
+    0x80040319: ('The gamepad is in a state that prevents this operation.',
+                 'ゲームパッドがこの操作を処理できない状態です。'),
+    0x8004031a: ('The number of connected gamepads exceeds the supported limit.',
+                 '接続済みのゲームパッドの台数が対応する上限を超えています。'),
+    0x8004031b: ('The requested filesystem mount location is invalid.',
+                 '指定したファイルシステムのマウント先が無効です。'),
+    0x8004031c: ('The main filesystem service has stopped.', 'メインのファイルシステムサービスは停止しています。'),
+    0x8004031d: ('Starting the host filesystem service timed out.', 'ホストのファイルシステムサービスの起動がタイムアウトしました。'),
+    0x8004031e: ('The server is busy.', 'サーバーは処理中です。'),
+    0x8004031f: ('The request was canceled.', '要求がキャンセルされました。'),
+    0x80040320: ('The socket subsystem could not initialize.', 'ソケットサブシステムを初期化できませんでした。'),
+    0x80040321: ('The gamepad library could not be loaded.', 'ゲームパッドライブラリを読み込めませんでした。'),
+    0x80040322: ('The supplied file cannot be executed.', '指定したファイルは実行できません。'),
+    0x80040323: ('The underlying system reported an unrecognized error.', '基盤システムで識別できないエラーが発生しました。'),
+    0x80040372: ('The communication operation is unavailable in the current mode.',
+                 '現在のモードではこの通信操作を利用できません。'),
+    0x80040373: ('Bluetooth is disabled.', 'Bluetooth は無効になっています。'),
+    0x80040374: ('The Bluetooth subsystem reached its device limit.', 'Bluetooth デバイスの台数が上限に達しました。'),
+    0x80040375: ('The Bluetooth operation timed out.', 'Bluetooth 操作がタイムアウトしました。'),
+    0x80040376: ('The target version is too old for this request.', 'ターゲットのバージョンがこの要求に対応するには古すぎます。'),
+    0x80040377: ('The requested controller is unavailable.', '指定したコントローラーを使用できません。'),
+    0x80040378: ('The controller type differs from the expected type.', 'コントローラーの種類が想定と異なります。'),
+    0x80040379: ('The requested save data could not be found.', '指定したセーブデータが見つかりません。'),
+    0x8004037a: ('The save data format is invalid.', 'セーブデータの形式が無効です。'),
+    0x8004037b: ('The save data belongs to a different account.', 'セーブデータは別のアカウントのものです。'),
+    0x8004037c: ('The save data title ID differs from the requested title ID.',
+                 'セーブデータのタイトル ID が指定したタイトル ID と一致しません。'),
+    0x8004037d: ('No application uses the specified save data.', '指定したセーブデータを使用するアプリケーションがありません。'),
+    0x8004037e: ('There is insufficient space to write the save data.', 'セーブデータを書き込むための空き容量が不足しています。'),
+    0x8004037f: ('A process ownership transfer is already in progress.',
+                 'プロセス所有権の移譲はすでに進行中です。'),
+    0x80040380: ('There is no active process ownership transfer.', '進行中のプロセス所有権の移譲がありません。'),
+    0x80040381: ('The request to transfer process ownership was denied.', 'プロセス所有権の移譲要求が拒否されました。'),
+    0x80040382: ('This request requires ownership of the process.', 'この要求にはプロセスの所有権が必要です。'),
+    0x80040383: ('The requester already owns the process.', '要求元はすでにこのプロセスの所有権を持っています。'),
+    0x80040384: ('The server initialization check failed.', 'サーバーの初期化チェックに失敗しました。'),
+    0x80041001: ('This value marks the start of the communication timeout range.', '通信タイムアウト範囲の先頭を示す値です。'),
+    0x80041002: ('Communication with the target timed out.', 'ターゲットとの通信がタイムアウトしました。'),
+    0x8004100f: ('This value marks the end of the communication timeout range.', '通信タイムアウト範囲の末尾を示す値です。'),
+    0x80041010: ('This value marks the end of the error-code range.', 'エラーコード範囲の末尾を示す値です。'),
+}
+
+# Both the filesystem and system error blocks carry symbolic errno names.
+# Resolve those names independently of the host's errno numbers and locale.
+ERRNO_MESSAGES = {
+    'E2BIG': ('The argument list is too large.', '引数の一覧が大きすぎます。'),
+    'EACCES': ('Access to the requested resource was denied.', '指定したリソースへのアクセスが拒否されました。'),
+    'EADDRINUSE': ('The requested address is already in use.', '指定したアドレスはすでに使用されています。'),
+    'EADDRNOTAVAIL': ('The requested address is unavailable.', '指定したアドレスを使用できません。'),
+    'EAFNOSUPPORT': ('The address family is unsupported.', 'このアドレスファミリーには対応していません。'),
+    'EAGAIN': ('The resource is temporarily unavailable.', 'リソースは一時的に使用できません。'),
+    'EALREADY': ('The requested operation is already in progress.', '指定した操作はすでに進行中です。'),
+    'EBADF': ('The file descriptor is invalid.', 'ファイルディスクリプターが無効です。'),
+    'EBADMSG': ('The received message is invalid.', '受信したメッセージが無効です。'),
+    'EBUSY': ('The requested resource is busy.', '指定したリソースは使用中です。'),
+    'ECANCELED': ('The operation was canceled.', '操作がキャンセルされました。'),
+    'ECHILD': ('No matching child process exists.', '該当する子プロセスが存在しません。'),
+    'ECONNABORTED': ('The connection was aborted.', '接続が中止されました。'),
+    'ECONNREFUSED': ('The remote endpoint refused the connection.', '接続先が接続を拒否しました。'),
+    'ECONNRESET': ('The peer reset the connection.', '接続先によって接続がリセットされました。'),
+    'EDEADLK': ('The requested operation would cause a deadlock.', '指定した操作を行うとデッドロックが発生します。'),
+    'EDESTADDRREQ': ('The operation requires a destination address.', 'この操作には宛先アドレスが必要です。'),
+    'EDOM': ('A mathematical input is outside the function’s domain.', '数学関数の入力値が定義域外です。'),
+    'EEXIST': ('The requested file or entry already exists.', '指定したファイルまたは項目はすでに存在します。'),
+    'EFAULT': ('The operation encountered an invalid memory address.', '操作中に無効なメモリーアドレスが検出されました。'),
+    'EFBIG': ('The file size exceeds the permitted limit.', 'ファイルのサイズが上限を超えています。'),
+    'EHOSTUNREACH': ('The destination host is unreachable.', '宛先ホストに到達できません。'),
+    'EIDRM': ('The IPC identifier was removed.', 'プロセス間通信の識別子が削除されました。'),
+    'EILSEQ': ('The encoded byte sequence is invalid.', 'エンコードされたバイト列が無効です。'),
+    'EINPROGRESS': ('The operation is still in progress.', '操作はまだ進行中です。'),
+    'EINTR': ('The operation was interrupted.', '操作が中断されました。'),
+    'EINVAL': ('An argument to the operation is invalid.', '操作の引数が無効です。'),
+    'EIO': ('An input or output operation failed.', '入出力操作に失敗しました。'),
+    'EISCONN': ('The socket is already connected.', 'ソケットはすでに接続されています。'),
+    'EISDIR': ('The path refers to a directory.', 'パスはディレクトリを指しています。'),
+    'ELOOP': ('Path resolution followed too many symbolic links.', 'パスの解決でたどったシンボリックリンクが多すぎます。'),
+    'EMFILE': ('The process reached its open-file limit.', 'プロセスが開けるファイル数の上限に達しました。'),
+    'EMLINK': ('The file reached its permitted link count.', 'ファイルのリンク数が上限に達しました。'),
+    'EMSGSIZE': ('The message size exceeds the permitted limit.', 'メッセージのサイズが上限を超えています。'),
+    'ENAMETOOLONG': ('The path or filename is too long.', 'パスまたはファイル名が長すぎます。'),
+    'ENETDOWN': ('The network is down.', 'ネットワークが停止しています。'),
+    'ENETRESET': ('A network reset interrupted the connection.', 'ネットワークのリセットにより接続が中断されました。'),
+    'ENETUNREACH': ('The destination network is unreachable.', '宛先ネットワークに到達できません。'),
+    'ENFILE': ('The system reached its open-file limit.', 'システムが開けるファイル数の上限に達しました。'),
+    'ENOBUFS': ('There is insufficient buffer space.', 'バッファー容量が不足しています。'),
+    'ENODATA': ('No data is available for this request.', 'この要求で利用できるデータがありません。'),
+    'ENODEV': ('The requested device is unavailable.', '指定したデバイスを使用できません。'),
+    'ENOENT': ('The file or directory could not be found.', 'ファイルまたはディレクトリが見つかりません。'),
+    'ENOEXEC': ('The executable file format is invalid.', '実行ファイルの形式が無効です。'),
+    'ENOLCK': ('No additional locks are available.', '追加のロックを取得できません。'),
+    'ENOLINK': ('The communications link was severed.', '通信リンクが切断されました。'),
+    'ENOMEM': ('The operation ran out of memory.', '操作に必要なメモリーが不足しています。'),
+    'ENOMSG': ('No message of the requested type is available.', '指定した種類のメッセージがありません。'),
+    'ENOPROTOOPT': ('The requested protocol option is unavailable.',
+                    '指定したプロトコルオプションを使用できません。'),
+    'ENOSPC': ('There is insufficient storage space.', 'ストレージの空き容量が不足しています。'),
+    'ENOSR': ('The STREAMS subsystem ran out of resources.', 'STREAMS サブシステムのリソースが不足しています。'),
+    'ENOSTR': ('The file descriptor does not refer to a STREAMS stream.',
+                'ファイルディスクリプターが STREAMS のストリームを指していません。'),
+    'ENOSYS': ('The system has no implementation for this operation.', 'この操作はシステムに実装されていません。'),
+    'ENOTCONN': ('The socket needs an established connection.', 'ソケットには確立済みの接続が必要です。'),
+    'ENOTDIR': ('A path component requires a directory.', 'パスの構成要素にディレクトリが必要です。'),
+    'ENOTEMPTY': ('The directory contains entries.', 'ディレクトリに項目が残っています。'),
+    'ENOTRECOVERABLE': ('The synchronization state cannot be recovered.', '同期状態を復旧できません。'),
+    'ENOTSOCK': ('The descriptor does not identify a socket.', 'ディスクリプターはソケットを指していません。'),
+    'ENOTSUP': ('The requested operation is unsupported.', '指定した操作には対応していません。'),
+    'ENOTTY': ('The device does not support the requested control operation.',
+                'デバイスは指定した制御操作に対応していません。'),
+    'ENXIO': ('The device or address is unavailable.', 'デバイスまたはアドレスを使用できません。'),
+    'EOPNOTSUPP': ('The selected object does not support this operation.', '選択したオブジェクトはこの操作に対応していません。'),
+    'EOVERFLOW': ('The value exceeds the representable range.', '値が表現可能な範囲を超えています。'),
+    'EOWNERDEAD': ('The previous owner terminated while holding the lock.', '前の所有者がロックを保持したまま終了しました。'),
+    'EPERM': ('The caller lacks permission for this operation.', '呼び出し元にこの操作を行う権限がありません。'),
+    'EPIPE': ('The receiving end of the pipe or stream is closed.', 'パイプまたはストリームの受信側が閉じられています。'),
+    'EPROTO': ('The operation encountered a protocol error.', '操作中にプロトコルエラーが発生しました。'),
+    'EPROTONOSUPPORT': ('The requested protocol is unsupported.', '指定したプロトコルには対応していません。'),
+    'EPROTOTYPE': ('The protocol type is incompatible with the socket.', 'プロトコルの種類がソケットと互換性がありません。'),
+    'ERANGE': ('The result is outside the supported numeric range.', '結果が対応する数値の範囲外です。'),
+    'EROFS': ('The filesystem is read-only.', 'ファイルシステムは読み取り専用です。'),
+    'ESPIPE': ('The object does not support seeking.', 'このオブジェクトはシーク操作に対応していません。'),
+    'ESRCH': ('The requested process could not be found.', '指定したプロセスが見つかりません。'),
+    'ETIME': ('The timer expired.', 'タイマーが満了しました。'),
+    'ETIMEDOUT': ('The operation timed out.', '操作がタイムアウトしました。'),
+    'ETXTBSY': ('The executable file is in use.', '実行ファイルは使用中です。'),
+    'EWOULDBLOCK': ('The nonblocking operation would need to wait.', 'ノンブロッキング操作に待機が必要です。'),
+    'EXDEV': ('The operation cannot cross filesystem boundaries.',
+              'ファイルシステムをまたいでこの操作を行うことはできません。'),
+}
+
+INVALID_REPLY_FIELDS = {
+    0x8004028b: ('process ID', 'プロセス ID'),
+    0x8004028c: ('thread ID', 'スレッド ID'),
+    0x8004028d: ('breakpoint ID', 'ブレークポイント ID'),
+    0x8004028e: ('watchpoint ID', 'ウォッチポイント ID'),
+    0x8004028f: ('module ID', 'モジュール ID'),
+    0x80040290: ('count', '個数'),
+    0x80040291: ('address', 'アドレス'),
+    0x80040292: ('byte count', 'バイト数'),
+    0x80040293: ('sequence number', 'シーケンス番号'),
+    0x80040294: ('result code', '結果コード'),
+    0x80040295: ('key', 'キー'),
+    0x800402a3: ('protocol identifier', 'プロトコル識別子'),
+    0x800402be: ('interface', 'インターフェース'),
+    0x800402c6: ('core dump ID', 'コアダンプ ID'),
+}
+
+TIMEOUT_SERVICES = {
+    0x80041003: ('debug service', 'デバッグサービス'),
+    0x80041004: ('console output service', 'コンソール出力サービス'),
+    0x80041005: ('loader', 'ローダー'),
+    0x80041006: ('network manager', 'ネットワーク管理サービス'),
+    0x80041007: ('controller service', 'コントローラーサービス'),
+    0x80041008: ('tool manager', 'ツール管理サービス'),
+    0x80041009: ('update manager', '更新管理サービス'),
+    0x8004100a: ('performance manager', 'パフォーマンス管理サービス'),
+    0x8004100b: ('power monitor', '電源モニター'),
+    0x8004100c: ('filesystem service', 'ファイルシステムサービス'),
+    0x8004100d: ('DECI service', 'DECI サービス'),
+    0x8004100e: ('Bluetooth service', 'Bluetooth サービス'),
+}
 
 
 @lru_cache(maxsize=1)
@@ -23,87 +451,50 @@ def error_symbols():
     return json.loads(Path(__file__).with_name('tm_error_codes.json').read_text(encoding='utf-8'))
 
 
-def read_sdk_image(path, expected_hash, name):
-    data = Path(path).read_bytes()
-    if sha256(data).hexdigest() != expected_hash:
-        raise ValueError(f'Expected the audited {name} version 3.60.0.2')
-    return data
+def portable_message(result, names):
+    if messages := ERROR_MESSAGES.get(result):
+        return messages
+    if fields := INVALID_REPLY_FIELDS.get(result):
+        return f'The reply contains an invalid {fields[0]}.', f'応答に含まれる{fields[1]}が無効です。'
+    if services := TIMEOUT_SERVICES.get(result):
+        return f'The {services[0]} did not respond in time.', f'{services[1]}からの応答がタイムアウトしました。'
+    if names:
+        family, _, name = names[0].rpartition('_')
+        if family in ('TMAPI_ERR_FS', 'TMAPI_SYSTEM_ERRNO'):
+            return ERRNO_MESSAGES.get(name)
+    return None
 
 
-def sdk_info(library, server=None, expected_revision=None):
-    read_sdk_image(library, SDK_SHA256, 'psp2tmapi_x64.dll')
-    report = dict(automation_version=SDK_VERSION, feature_number=SDK_FEATURE, compatibility_revision=SDK_REVISION)
-    if server is not None:
-        read_sdk_image(server, SERVER_SHA256, 'psp2tm.exe')
-        report['server_version'] = SDK_VERSION
-    if expected_revision is not None:
-        if not 0 <= expected_revision < 1 << 32:
-            raise ValueError('Expected an unsigned 32-bit SDK interface revision')
-        result = (0x800402a0 if expected_revision < SDK_REVISION
-                  else 0x800402a1 if expected_revision > SDK_REVISION else 0)
-        report['compatibility_check'] = dict(expected=expected_revision, compatible=result == 0,
-                                             **error_description(result))
-    return report
-
-
-class SDKErrorDescriptions:
-    def __init__(self, path, language='english'):
-        image = read_sdk_image(path, SDK_SHA256, 'psp2tmapi_x64.dll')
-        try:
-            from unicorn import Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64
-            from unicorn import x86_const
-        except ImportError as error:
-            raise ValueError('Stock error descriptions require the Unicorn Python package') from error
-        self.entry = SDK_LOOKUP[language]
-        self.registers, self.emulation_error = x86_const, UcError
-        self.uc = Uc(UC_ARCH_X86, UC_MODE_64)
-        map_pe_image(self.uc, image)
-        self.uc.mem_map(STACK, 0x100000)
-        for address in SDK_ASSIGN_LITERAL:
-            self.uc.hook_add(UC_HOOK_CODE, self.capture, begin=address, end=address)
-
-    def capture(self, uc, _address, _size, _user_data):
-        # Both lookup functions pass the text to a std::wstring initializer.
-        # Stop before the initializer so the Windows runtime is unnecessary.
-        self.literal = uc.reg_read(self.registers.UC_X86_REG_RDX)
-        uc.emu_stop()
-
-    def describe(self, code):
-        regs = self.registers
-        stack = STACK + 0xefff8
-        self.literal = None
-        self.uc.mem_write(stack, struct.pack('<Q', RETURN) + bytes(32))
-        self.uc.reg_write(regs.UC_X86_REG_RSP, stack)
-        self.uc.reg_write(regs.UC_X86_REG_RCX, STACK)
-        self.uc.reg_write(regs.UC_X86_REG_RDX, code)
-        try:
-            self.uc.emu_start(self.entry, RETURN, count=10000)
-            if self.literal is None:
-                raise ValueError('The SDK did not return a Target Manager error description')
-            text = bytearray()
-            for offset in range(0, 8192, 2):
-                char = self.uc.mem_read(self.literal + offset, 2)
-                if char == bytes(2):
-                    description = text.decode('utf-16le')
-                    sdk_dir = os.environ.get('SCE_PSP2_SDK_DIR')
-                    return description.replace('%SCE_PSP2_SDK_DIR%', sdk_dir) if sdk_dir else description
-                text.extend(char)
-        except self.emulation_error as error:
-            raise ValueError(f'SDK error description lookup failed: {error}') from error
-        raise ValueError('Expected a NUL-terminated SDK error description')
-
-
-def error_description(result, sdk=None):
+def error_description(result, *, language='english'):
     if not -(1 << 31) <= result < 1 << 32:
         raise ValueError('Expected a signed or unsigned 32-bit result')
+    locale = LANGUAGE_INDEX.get(language)
+    if locale is None:
+        raise ValueError(f'Unknown description language: {language!r}')
     result &= 0xffffffff
     text_code = f'{result:#010x}'
     names = error_symbols().get(text_code, [])
-    if sdk is not None:
-        description = sdk.describe(result)
+    if (messages := portable_message(result, names)) is not None:
+        description = messages[locale]
+        source = 'portable'
     elif names:
         description = names[0].removeprefix('TMAPI_').replace('_', ' ').capitalize()
+        source, language = 'enum', 'english'
     else:
         description = '<unknown>'
+        source, language = 'unknown', None
     return dict(result=result, hex=text_code, symbols=names, description=description,
-                description_source='sdk' if sdk is not None else 'enum')
+                description_source=source, description_language=language)
+
+
+def interface_info(expected_revision=None):
+    report = dict(implementation='vita-devkit-tools', feature_number=FEATURE_NUMBER,
+                  compatibility_revision=INTERFACE_REVISION)
+    if expected_revision is not None:
+        if not 0 <= expected_revision < 1 << 32:
+            raise ValueError('Expected an unsigned 32-bit interface revision')
+        result = (0x800402a0 if expected_revision < INTERFACE_REVISION
+                  else 0x800402a1 if expected_revision > INTERFACE_REVISION else 0)
+        report['compatibility_check'] = dict(expected=expected_revision, compatible=result == 0,
+                                             **error_description(result))
+    return report

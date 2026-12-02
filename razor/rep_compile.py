@@ -1,22 +1,32 @@
 """Prepare a native REP image from the recorded commands and addresses in SGX."""
 from bisect import bisect_right
-from itertools import groupby
+from dataclasses import replace
 import math
 import struct
 
-from rep import NO_HANDLE, NULL_ADDRESS, ReplayImage
-from sgx_capture import Capture, Memory, MissingMemory
+from rep import NO_HANDLE, NULL_ADDRESS, PATCHES, ReplayImage
+from sgx_capture import Capture, Memory, MissingMemory, native_frame, select_native_frame
 from sgx_memory_feed import capture_scenes
 from sgx_pds import (HALT, MTE_COPY, MTE_FIELDS, dependent_texture_words, depth_storage, describe_texture,
-                     fragment_pds_bindings, movs_slot, read_program, usse_launch_slot)
-from usse import INSTRUCTION, captured_shader, is_phase, phase_target
+                     doutt_slots, fragment_pds_bindings, movs_slot, read_program, usse_launch_slot)
+from usse import INSTRUCTION, captured_shader, is_absolute_branch, is_phase, phase_target
 from vertex_replay import PROGRAM_TRAILER, VERTEX_TRAILER, instrument_vertex_draw
 
 
-SCENE_SECTIONS = {'usse_bases_raw', 'render_target', 'render_target_tiles_raw', 'aux_surface_raw',
-                  'scene_clip', 'surface_state_raw', 'scene_surface_raw', 'color_surface_binding', 'color_surface'}
+REQUIRED_SCENE_SECTIONS = {
+    'usse_bases_raw': 'USSE program bases',
+    'render_target': 'render target',
+    'render_target_tiles_raw': 'render target tiles',
+    'aux_surface_raw': 'depth/stencil surface descriptor',
+    'surface_state_raw': 'surface state',
+    'scene_clip': 'scene clip',
+}
+SCENE_SECTIONS = REQUIRED_SCENE_SECTIONS.keys() | {
+    'render_target_flags', 'scene_surface_raw', 'color_surface_binding', 'color_surface',
+}
 BLEND_TRAILER = 0xa50c0002
 USSE_HEAP_BLOCK_BYTES = 0x4000
+USER_UNIFORM_BINDINGS = range(0x100, 0x10e)
 
 def words(record):
     return [int(word, 16) for word in record['raw_words']]
@@ -28,10 +38,41 @@ def sections_for(document, scene):
         record = document['sections'][index]
         kind = record['kind']
         if kind in SCENE_SECTIONS:
-            if kind in sections and words(sections[kind]) != words(record):
-                raise ValueError(f'Conflicting {kind} within one replay scene')
+            if kind in sections:
+                previous, current = words(sections[kind]), words(record)
+                if kind == 'render_target_flags' and previous and current:
+                    previous, current = [previous[0] & 0x10], [current[0] & 0x10]
+                if previous != current:
+                    raise ValueError(f'Conflicting {kind} within one replay scene')
             sections[kind] = record
     return sections
+
+
+def macrotile_counts(target, tiles, flags):
+    """Reproduce the native REP target's explicit and legacy macrotile modes."""
+    width, height, samples = target[:3]
+    x, y = tiles[1], tiles[4]
+    if flags is not None:
+        if not flags:
+            raise ValueError('Missing native render target flag word')
+        if not flags[0] & 0x10:
+            return None
+        x, y = x & 0xffff, y & 0xffff
+        if not x:
+            return 0, 0
+        if not y:
+            raise ValueError('Invalid replay macrotile height')
+        return width // (32 * x), height // (32 * y)
+
+    # Older captures omit the flag record. The stock exporter only infers a
+    # custom grid for single-sampled targets with exact, aligned divisors.
+    if samples != 0x10001 or not x or not y or (x | y) & 3:
+        return None
+    columns, remainder_x = divmod((width + 31) // 32, x)
+    rows, remainder_y = divmod((height + 31) // 32, y)
+    if remainder_x or remainder_y or columns <= 1 or rows <= 1:
+        return None
+    return columns, rows
 
 
 def depth_layout(depth, background, store):
@@ -69,6 +110,9 @@ class ReplayScene:
         self.image = image
         self.memory = Memory(capture.data, scene)
         self.sections = sections_for(capture.document, scene)
+        missing = [label for kind, label in REQUIRED_SCENE_SECTIONS.items() if kind not in self.sections]
+        if missing:
+            raise ValueError(f"Missing required SGX scene metadata for {', '.join(missing)}")
         self.streams = scene['vdm']
         self.index = scene['index']
         self.vertex_draw = vertex_draw
@@ -81,14 +125,18 @@ class ReplayScene:
         self.pds_programs = {}
         self.fragment_bindings_seen = set()
         self.usse_programs = {}
+        self.usse_ranges = {}
+        self.pending_usse_branches = []
+        self.merged_usse_handles = set()
         self.program_allocations = {}
         self.page_bases = words(self.sections['usse_bases_raw'])
         self.buffer_bindings = {}
         for resource in scene['resources']:
-            if resource['kind'] == 'buffer_binding' and resource['bytes']:
+            if (resource['kind'] == 'buffer_binding' and
+                    (resource['bytes'] or resource['binding_kind'] in USER_UNIFORM_BINDINGS)):
                 self.buffer_bindings.setdefault(int(resource['pds_address'], 16), []).append(resource)
 
-    def locate(self, address, length, memory_type=0):
+    def locate(self, address, length, memory_type=0, *, allow_split=False):
         cpu = self.memory.cpu_address(address, length)
         if memory_type == 0:
             shared = self.shared.locate(cpu, length)
@@ -98,10 +146,16 @@ class ReplayScene:
         if index < 0:
             raise MissingMemory(f'No data for replay address {address:#010x}')
         start, end, _ = self.memory.ranges[index]
+        if cpu >= end:
+            raise MissingMemory(f'No data for replay address {address:#010x}')
         if cpu + length > end:
-            raise MissingMemory(f'Incomplete bytes for replay address {address:#010x}')
+            if not allow_split:
+                raise MissingMemory(f'Incomplete bytes for replay address {address:#010x}')
+            # Some captured resources can span adjacent SGX memory records.
+            # read_cpu verifies the full range before it becomes a REP allocation.
+            end = cpu + length
         if memory_type in (2, 3):
-            # replay2500's UsseProgramHeap::AllocateAndMap uses 16 KiB blocks.
+            # the native loader’s UsseProgramHeap::AllocateAndMap uses 16 KiB blocks.
             if length > USSE_HEAP_BLOCK_BYTES:
                 raise ValueError(f'USSE program exceeds a native allocation at {address:#010x}')
             start += (cpu - start) // USSE_HEAP_BLOCK_BYTES * USSE_HEAP_BLOCK_BYTES
@@ -130,7 +184,8 @@ class ReplayScene:
 
     def fixup(self, destination, offset, kind, address, size, memory_type=0):
         handle, start = destination
-        source, source_offset = self.locate(address, size, memory_type)
+        allow_split = kind in ('pds_doutt_bitmap', 'pds_doutt_palette')
+        source, source_offset = self.locate(address, size, memory_type, allow_split=allow_split)
         self.image.fixup(handle, start + offset, kind, source, source_offset)
 
     def texture(self, tex, bitmap, palette):
@@ -168,25 +223,118 @@ class ReplayScene:
         address, start, program, trailer = captured_shader(self.memory, self.page_bases, launch)
         # Preserve native trailer metadata so the replay can itself be
         # captured or inspected, even when the trailer crosses a block edge.
-        handle, base = self.locate(start, len(program) + (16 if trailer is not None else 0), memory_type)
+        extent = len(program) + (16 if trailer is not None else 0)
+        handle, base = self.locate(start, extent, memory_type)
         page = self.page_bases[launch & 15]
+        end = start + len(program)
+        self.usse_ranges.setdefault((page, memory_type), []).append((start, end, handle, base, extent))
         for index, (low, high) in enumerate(INSTRUCTION.iter_unpack(program)):
-            if not is_phase(high):
-                continue
             offset = index * INSTRUCTION.size
             cursor = start + offset
-            if not high & 0x40000:
-                raise ValueError(f'Indirect USSE phase at {cursor:#010x}')
-            phase = phase_target(low, high)
-            if phase is None:
+            if is_phase(high):
+                if not high & 0x40000:
+                    raise ValueError(f'Indirect USSE phase at {cursor:#010x}')
+                word = phase_target(low, high)
+                if word is None:
+                    continue
+                target = page + word * INSTRUCTION.size
+                if not cursor < target < end:
+                    raise ValueError(f'Unresolved USSE phase at {cursor:#010x}')
+            elif is_absolute_branch(high):
+                target = page + (low & 0xfffff) * INSTRUCTION.size
+                if not start <= target < end:
+                    self.pending_usse_branches.append((page, handle, base + offset, cursor, target))
+                    continue
+            else:
                 continue
-            target = page + phase * INSTRUCTION.size
-            if not cursor < target < start + len(program):
-                raise ValueError(f'Unresolved USSE phase at {cursor:#010x}')
+            # REP kind 10 writes the page-relative word address. PHAS
+            # and BA use that same low-20-bit field.
             self.image.fixup(handle, base + offset, 'usse_phas', handle, base + target - start)
         origin = handle, base + address - start
         self.usse_programs[key] = origin
         return origin
+
+    def relocate_usse_branches(self):
+        # A later PDS launch can establish a target outside the current program.
+        groups = {}
+        for page, handle, offset, cursor, target in self.pending_usse_branches:
+            kind = self.image.allocations[handle].memory_type
+            matches = {(target_handle, base + target - start)
+                       for start, end, target_handle, base, _ in self.usse_ranges[page, kind]
+                       if start <= target < end}
+            local = {match for match in matches if match[0] == handle}
+            if len(local or matches) != 1:
+                raise ValueError(f'Unresolved USSE absolute branch at {cursor:#010x} to {target:#010x}')
+            target_handle, target_offset = (local or matches).pop()
+            self.image.fixup(handle, offset, 'usse_phas', target_handle, target_offset)
+            if target_handle != handle:
+                group = groups.setdefault(handle, {handle})
+                other = groups.setdefault(target_handle, {target_handle})
+                if group is not other:
+                    group.update(other)
+                    for member in other:
+                        groups[member] = group
+        merged = set()
+        for handle, group in groups.items():
+            if handle not in merged:
+                self.merge_usse_group(min(group), group)
+                merged.update(group)
+
+    def merge_usse_group(self, destination, group):
+        captured = {}
+        for ranges in self.usse_ranges.values():
+            for _, _, handle, start, extent in ranges:
+                if handle in group:
+                    captured.setdefault(handle, []).append((start, start + extent))
+        code = bytearray()
+        offsets = {}
+        alignment = 0
+        for handle, ranges in sorted(captured.items()):
+            windows = []
+            for first, stop in sorted(ranges):
+                if windows and first <= windows[-1][1]:
+                    windows[-1] = windows[-1][0], max(windows[-1][1], stop)
+                else:
+                    windows.append((first, stop))
+            block = self.image.allocations[handle]
+            alignment = max(alignment, block.alignment)
+            offsets[handle] = []
+            for first, stop in windows:
+                code.extend(bytes((first - len(code)) % block.alignment))
+                offsets[handle].append((first, stop, len(code) - first))
+                code.extend(block.data[first:stop])
+        if len(code) > USSE_HEAP_BLOCK_BYTES:
+            raise ValueError('Linked USSE programs exceed one native replay allocation')
+        # The absolute branch address only selects a word in the current page.
+        # Keep the linked programs in one block, including their original
+        # internal relative branches and GXP trailers.
+        block = self.image.allocations[destination]
+        self.image.allocations[destination] = replace(block, data=bytes(code), size=len(code), alignment=alignment)
+        self.merged_usse_handles.update(group - {destination})
+
+        def relocate(handle, off):
+            return next((off + delta for first, stop, delta in offsets[handle] if first <= off < stop), None)
+
+        moved = []
+        for key, value in list(self.image.patches.items()):
+            dest, off, patch = key
+            source, source_off = value
+            if dest not in group and source not in group:
+                continue
+            del self.image.patches[key]
+            if dest in group:
+                off = relocate(dest, off)
+                if off is None:
+                    continue  # Trailer outside all retained programs in this block.
+                dest = destination
+            if source in group:
+                source_off = relocate(source, source_off)
+                if source_off is None:
+                    raise ValueError('USSE relocation refers to code outside the linked programs')
+                source = destination
+            moved.append((dest, off, PATCHES[patch], source, source_off))
+        for patch in moved:
+            self.image.fixup(*patch)
 
     def vertex_dma_source(self, attribute):
         base = int(attribute['gpu_address'], 16)
@@ -211,7 +359,17 @@ class ReplayScene:
                     pointer, = struct.unpack('<I', self.memory.read_gpu(dma + 4 * word, 4))
                     if pointer != (buffer + bias) & 0xffffffff:
                         raise ValueError(f'Captured PDS buffer pointer differs at secondary register {register}')
-                    source, start = self.locate(buffer, binding['bytes'])
+                    extent = binding['bytes']
+                    user_uniform = binding['binding_kind'] in USER_UNIFORM_BINDINGS
+                    if user_uniform:
+                        # Firmware writes the declared extent in the binding,
+                        # but marks only bytes inside the mapped user buffer.
+                        # Zero-byte bindings can still carry a live address.
+                        cpu, mapped = self.memory.gpu_mapping(buffer)
+                        if cpu != int(binding['buffer_cpu_address'], 16):
+                            raise ValueError(f'Captured user uniform has a different CPU address at {buffer:#010x}')
+                        extent = min(max(extent, 1), mapped)
+                    source, start = self.locate(buffer, extent, allow_split=user_uniform)
                     self.image.fixup(dest, offset + 4 * word, 'pds_buffer', source, start + bias)
                     break
                 else:
@@ -259,13 +417,10 @@ class ReplayScene:
                 source, source_offset = self.usse(constants[slot], stage)
                 self.image.fixup(dest[0], dest[1] + slot * 4, 'pds_doutu', source, source_offset)
             elif operation == 0x07000004:
-                bank, other = (word >> 12) & 63, (word >> 18) & 63
-                slot = bank * 4
-                if bank != other or slot + 4 > len(constants):
-                    raise ValueError('Unsupported PDS texture operands for replay')
-                tex = describe_texture(constants[slot:slot + 4])
-                self.texture(tex, (dest[0], dest[1] + (slot + 2) * 4),
-                             (dest[0], dest[1] + (slot + 3) * 4))
+                slots = doutt_slots(word, len(constants))
+                tex = describe_texture(tuple(constants[slot] for slot in slots))
+                self.texture(tex, (dest[0], dest[1] + slots[2] * 4),
+                             (dest[0], dest[1] + slots[3] * 4))
             # Index/stride multiplies and their 32-bit combine operations have no address operands.
             elif (operation not in (0x07000002, 0x07000006) and
                   word & ~0x21e00 not in (0x67800070, 0x67810030) and
@@ -357,7 +512,13 @@ class ReplayScene:
             # Its terminal model entries are outside the submitted VDM range.
             return first, first
         ordinal = first
+        end = first + len(stream['draws'])
         for command in stream['commands']:
+            if ordinal == end:
+                # SDK exports keep closing commands at the exclusive job
+                # end. Native replay never submits them, so omit them from
+                # the compact draw table.
+                break
             kind = command['kind']
             if kind in ('link', 'terminate'):
                 continue
@@ -371,10 +532,10 @@ class ReplayScene:
                 raise ValueError('Unsupported VDM draw program')
             raw = [int(word, 16) for word in command['words']]
             emit = command.get('mte_emit', False)
-            is_fence = kind == 'vertex_fence'
-            is_state = is_fence or kind == 'pds_state'
-            if is_state and not is_fence and not emit and not command.get('secondary'):
-                raise ValueError('Unsupported VDM state update')
+            # Ungrouped vertex-processing state has the same native VDM
+            # relocation as secondary state and fences. Its PDS operands
+            # still need the usual independent validation below.
+            is_state = kind in ('vertex_fence', 'pds_state')
             if 'vertex_texture_error' in command:
                 raise ValueError(f"Replay cannot resolve a vertex texture: {command['vertex_texture_error']}")
             for binding in command.get('vertex_textures', ()):
@@ -394,12 +555,7 @@ class ReplayScene:
                 index_address = int(command['index_gpu_address'], 16)
                 index_length = command['index_buffer_count'] * command['index_bits'] // 8
                 self.fixup((block, 0), 0, 'vdm_index_to_buffer', index_address, max(index_length, 1))
-            if ordinal == first + len(stream['draws']):
-                # State emitted after the final draw is visible on the last draw step.
-                draw = ordinal - 1
-            else:
-                draw = ordinal
-            self.image.draws.append((block, draw << 3 | is_state))
+            self.image.draws.append((block, ordinal << 3 | is_state))
             if not is_state:
                 ordinal += 1
         if ordinal == first:
@@ -415,6 +571,9 @@ class ReplayScene:
         if (depth[1:4] != target[:3] or not all(0 < dimension <= 4096 for dimension in target[:2]) or
                 (target[2] >> 16) not in (1, 2) or (target[2] & 0xffff) not in (1, 2)):
             raise ValueError('Invalid replay render target dimensions or sampling')
+        # The player halves the saved count for GXM's uint16_t scenesPerFrame.
+        if not 1 <= target[7] // 2 <= 0xffff:
+            raise ValueError('Invalid replay render target scene capacity')
         clip = words(self.sections['scene_clip'])
         state = words(self.sections['surface_state_raw'])
         descriptor, address, extent, pixel_bytes = self.color()
@@ -422,7 +581,10 @@ class ReplayScene:
         store, load, allocations = self.depth()
         depth_surfaces = [value for start, length in allocations
                           for value in (self.surface(start, length) if start else (NO_HANDLE, 0))]
-        rt = [0, *target[:9], *tiles[1:7], 0, 0, 0, 0]
+        flag_record = self.sections.get('render_target_flags')
+        grid = macrotile_counts(target, tiles, words(flag_record) if flag_record is not None else None)
+        grid_word = (grid[0] | grid[1] << 8) if grid is not None else 0
+        rt = [int(grid is not None), *target[:9], *tiles[1:7], grid_word, 0, 0, 0]
         if rt not in self.image.targets:
             self.image.targets.append(rt)
         target_id = self.image.targets.index(rt)
@@ -441,6 +603,7 @@ class ReplayScene:
             record = job[:]
             record[2:4] = first, end
             self.image.jobs.append(record)
+        self.relocate_usse_branches()
         self.image.scenes.append(scene)
 
 
@@ -493,30 +656,12 @@ class SurfaceAllocations:
         return self.handles[index], address - start
 
 
-def native_frame(scene):
-    streams = scene['streams']
-    return streams[0]['frame'] if streams else scene['frame']
-
-
 def replay_scenes(capture, frame, all_frames):
     if frame is None:
         return capture_scenes(capture, first_frame_only=all_frames is False)
     if all_frames:
         raise ValueError('Select a native frame or all frames')
-    if not isinstance(frame, int) or not 0 <= frame <= 0xffffffff:
-        raise ValueError('Native frame must fit an unsigned 32-bit field')
-    available = []
-    selected = None
-    for identifier, scenes in groupby(capture.document['scenes'], native_frame):
-        available.append(identifier)
-        if identifier == frame:
-            if selected is not None:
-                raise ValueError(f'Native frame {frame} occurs in multiple frame groups')
-            selected = list(scenes)
-    if selected is None:
-        values = ', '.join(str(identifier) for identifier in dict.fromkeys(available))
-        raise ValueError(f'Native frame {frame} is not captured (available: {values or "none"})')
-    return selected
+    return select_native_frame(capture.document['scenes'], frame)
 
 
 def build_replay(data, vertex_draw=None, *, frame=None, all_frames=None):
@@ -529,9 +674,21 @@ def build_replay(data, vertex_draw=None, *, frame=None, all_frames=None):
     if data[:4] == b'rzrA':
         from rzr import Document
         data = Document(data).sgx()
-    capture = Capture(data)
+    capture = Capture(data, allow_missing_file_footer=True)
     selected = replay_scenes(capture, frame, all_frames)
     image = ReplayImage()
+    warnings = []
+    if capture.missing_file_footer:
+        boundary = 'memory end' if capture.document['sections'][-1]['kind'] == 'memory_end' else 'scene end'
+        warnings.append(f'SGX ended at {boundary} before the file footer. Later scenes may be missing.')
+    unfinished = [str(scene['index']) for scene in selected if scene.get('missing_footer')]
+    if unfinished:
+        warnings.append(f"SGX scene footers absent for scenes {', '.join(unfinished)}. Memory-end markers are present.")
+    unattributed = capture.document.get('unattributed_jobs', ())
+    if unattributed:
+        noun = 'group' if len(unattributed) == 1 else 'groups'
+        warnings.append(f'SGX contains {len(unattributed)} retained memory {noun} without scene headers.')
+    image.source_warning = ' '.join(warnings) or None
     image.source_scenes = [dict(scene=index, capture_scene=scene['index'], frame=native_frame(scene))
                            for index, scene in enumerate(selected)]
     scenes = []
@@ -552,6 +709,7 @@ def build_replay(data, vertex_draw=None, *, frame=None, all_frames=None):
             raise ValueError(f'Replay scene {replay.index} cannot be relocated: {error}') from error
     if vertex_draw is not None and image.vertex_output is None:
         raise ValueError(f'Vertex output draw {vertex_draw} is outside the replay')
+    image.remove_unused_allocations(set().union(*(replay.merged_usse_handles for replay in scenes)))
     return image
 
 

@@ -742,6 +742,11 @@ def ds3_usb():
                 device.attach_kernel_driver(0)
 
 
+def pair_ds3(socket):
+    with ds3_usb() as device, Pipe(socket, PROTOCOL, timeout=5) as pipe:
+        return Controller(pipe).pair_ds3(device)
+
+
 def live_command(args):
     with Pipe(args.socket, PROTOCOL) as pipe:
         controller = Controller(pipe)
@@ -814,7 +819,7 @@ def record_capture(args, options, stdout):
                 os.link(output.name, args.capture)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     inspect = commands.add_parser('inspect', help='read SDK CTRL versions 1 through 3')
@@ -886,10 +891,9 @@ def main():
     pair.add_argument('--socket', type=Path, required=True)
     for command in (ports, panel, pad, rapid, clear):
         command.add_argument('--socket', type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == 'pair-ds3':
-        with ds3_usb() as device, Pipe(args.socket, PROTOCOL, timeout=5) as pipe:
-            print(json.dumps(Controller(pipe).pair_ds3(device)))
+        print(json.dumps(pair_ds3(args.socket)))
         return
     if args.command == 'touch':
         if not 1 <= args.seconds * 1_000_000 < (1 << 64):

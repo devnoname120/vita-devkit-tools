@@ -240,7 +240,7 @@ class SceneMemoryFeed:
                             vertex_secondary_textures = self.textures[texture_start:]
                             record_textures(command, 'vertex_secondary', vertex_secondary_textures)
                     elif record_textures is not None and len(self.textures) != texture_start:
-                        raise ValueError('Native texture references in an ungrouped PDS are unresolved')
+                        record_textures(command, 'other', self.textures[texture_start:])
             elif kind == 'indexed_draw':
                 vertex_primary = self.indexed_draw(command)
                 dependent_start = len(self.textures)

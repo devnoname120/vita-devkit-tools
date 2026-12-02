@@ -11,6 +11,25 @@ FILETIME_EPOCH = 116444736000000000
 SCREENSHOT_BGRA, SCREENSHOT_RGBA = 1, 2
 EMPTY_SCREENSHOT = (SCREENSHOT_BGRA, 0, 0, b'')
 SCREENSHOT_HEADER = struct.Struct('<4sIIQQI')
+ARM_TRACE_FIELDS = ('etmcr', 'mode', 'timestamp_period', 'counter_period')
+ARM_TRACE_DEFAULTS = {'pft': (0x10001000, 5, 0xffff, 0), 'pc-sample': (0, 6, 0, 1000)}
+
+
+def arm_configuration(value):
+    control, timestamp_period, counter_period = (int(part, 0) for part in value.split(':'))
+    if not 0 <= control <= 0xffffffff:
+        raise ValueError('ARM control must fit an unsigned 32-bit word')
+    if not all(0 <= period <= 0xffff for period in (timestamp_period, counter_period)):
+        raise ValueError('ARM trace periods must fit unsigned 16-bit words')
+    return control, timestamp_period, counter_period
+
+
+def arm_trace_configuration(mode, settings=None):
+    default = ARM_TRACE_DEFAULTS[mode]
+    if settings is None:
+        return dict(zip(ARM_TRACE_FIELDS, default))
+    control, timestamp_period, counter_period = settings
+    return dict(zip(ARM_TRACE_FIELDS, (control, default[1], timestamp_period, counter_period)))
 
 
 def sampling_time_metadata(timebase, span, source):

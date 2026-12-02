@@ -5,7 +5,7 @@ from functools import cmp_to_key
 def sort_pmon_rows(rows, key):
     """Match the SDK's initial-list sort, including its ordering of tied keys.
 
-    PSP2Razor.dll 0x10208f50 sorts draw rows and 0x10209260 sorts shader
+    the reference GPU analyzer 0x10208f50 sorts draw rows and 0x10209260 sorts shader
     rows with the same STL algorithm. The input order matters for ties.
     """
     entries = [(key(row), row) for row in rows]
@@ -138,6 +138,6 @@ def sort_pmon_scene_draws(rows):
         left_ticks, right_ticks = left[field] or 0, right[field] or 0
         return (left_ticks < right_ticks) - (left_ticks > right_ticks)
 
-    # PSP2Razor.dll 0x10209090 uses no secondary comparison between
+    # the reference GPU analyzer 0x10209090 uses no secondary comparison between
     # different scenes of equal duration.
     sort_pmon_rows(rows, cmp_to_key(compare))

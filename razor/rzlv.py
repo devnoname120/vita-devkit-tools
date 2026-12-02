@@ -444,7 +444,7 @@ def gpu_frame_overview(jobs, pa_mhz, pid=None):
         ordered = sorted(boundaries.items(), key=lambda item: item[1])
         last_frame, last_start = ordered[-1]
         epoch_jobs = jobs_by_epoch[epoch]
-        # PSP2Razor.dll 0x10202fcb closes the last bracket at the first
+        # the reference GPU analyzer 0x10202fcb closes the last bracket at the first
         # native fragment kick for this PID with frame ID last + 1.
         final_stop = next((job['start_ticks'] for job in epoch_jobs
                            if job['start_ticks'] > last_start and job['stage'] == '3D'

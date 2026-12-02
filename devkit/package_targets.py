@@ -64,13 +64,14 @@ def execute_plan(plan, paths, timeout):
     return dict(plan, **execute_requests(plan['operation'], requests, timeout, quiet=plan['quiet']))
 
 
-def execute_requests(operation, requests, timeout, *, quiet=False):
+def execute_requests(operation, requests, timeout, *, quiet=False, operation_runner=None):
     outcomes = {}
     success = True
+    run = run_operation if operation_runner is None else operation_runner
     for identity, path, operand in requests:
         request = 'title-operation ' + json.dumps([operation, operand])
         try:
-            result = run_operation(path, request, None, timeout, False, quiet=quiet)
+            result = run(path, request, None, timeout, False, quiet=quiet)
         except (OSError, ValueError) as error:
             result = dict(success=False, error=str(error))
         outcomes[identity] = dict(socket=str(path), result=result)
@@ -106,7 +107,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.execute != bool(args.socket):
         parser.error('Use --execute with one explicit --socket per selected DevKit')
-    timeout = args.timeout if args.timeout is not None else (180 if args.operation == 'install' else 30)
+    timeout = args.timeout if args.timeout is not None else 180
     if not math.isfinite(timeout) or timeout <= 0:
         parser.error('--timeout must be positive and finite')
     plan = package_plan(args.registry, args.operation, args.operand, args.selectors,

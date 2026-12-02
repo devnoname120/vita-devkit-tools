@@ -1,11 +1,272 @@
-"""Read-only GDB pipe for a suspended fiber in a saved Vita core."""
+"""Read-only GDB contexts and unwind information from a saved Vita core."""
 
+from bisect import bisect_right
 from hashlib import sha256
 from pathlib import Path
 import struct
 import sys
 
 from gdb_bridge import MAX_PACKET, REGISTERS, Remote, target_description
+
+
+def prel31(address, word):
+    offset = word & 0x7fffffff
+    return address + offset - (0x80000000 if offset & 0x40000000 else 0)
+
+
+def contains_code(module, start, end):
+    return any(segment['attributes'] & 1 and segment['start'] <= start < end
+               <= segment['start'] + segment['size'] for segment in module['segments'])
+
+
+def saved_ehabi_entries(core, module, addresses):
+    unwind = module.get('unwind', {})
+    exidx_start, exidx_end = unwind.get('exidx_start', 0), unwind.get('exidx_end', 0)
+    extab_start, extab_end = unwind.get('extab_start', 0), unwind.get('extab_end', 0)
+    if not 0 < exidx_start < exidx_end <= 1 << 32:
+        return None
+    if exidx_start % 4 or (exidx_end - exidx_start) % 8:
+        return None
+    data = core.read(exidx_start, exidx_end - exidx_start)
+    if data is None:
+        return None
+    entries = [(prel31(exidx_start + i * 8, offset), opcode)
+               for i, (offset, opcode) in enumerate(struct.iter_unpack('<II', data))]
+    starts = [start & ~1 for start, _ in entries]
+    if any(a >= b for a, b in zip(starts, starts[1:])):
+        return None
+    matched = []
+    for address in addresses:
+        index = bisect_right(starts, address) - 1
+        if not 0 <= index < len(entries) - 1:
+            return None
+        if not contains_code(module, starts[index], starts[index + 1]):
+            return None
+        start, opcode = entries[index]
+        if opcode & 0x80000000:
+            # An inline recipe needs only the captured EXIDX entry.
+            encoding = opcode.to_bytes(4, 'big')
+        elif opcode not in (0, 1):
+            if extab_start % 4 or not 0 < extab_start < extab_end <= 1 << 32:
+                return None
+            extab = prel31(exidx_start + index * 8 + 4, opcode)
+            if extab % 4 or not extab_start <= extab < extab + 8 <= extab_end:
+                return None
+            words = core.read(extab, 8)
+            if words is None:
+                return None
+            encoding = struct.pack('>II', *struct.unpack('<II', words))
+        else:
+            return None
+        matched.append((start, encoding))
+    return matched
+
+
+def saved_caller_pop(encoding, sp, r7):
+    # The short contiguous-pop form consumes saved registers directly at SP.
+    if len(encoding) == 4 and encoding[0] == 0x80 and encoding[1] & 0xf8 == 0xa8:
+        if encoding[2:] == b'\xb0\xb0' and not sp & 3:
+            return sp, tuple(f'r{i}' for i in range(4, 5 + (encoding[1] & 7))) + ('lr',)
+        return None
+    # The other supported forms adjust VSP before restoring an integer mask.
+    if len(encoding) == 8 and encoding[:3] == b'\x81\x01\x97' and encoding[6:] == b'\xb0\xb0':
+        base = r7
+        adjustment, bank, mask = encoding[3:6]
+    elif len(encoding) == 4 and encoding[0] == 0x80:
+        base = sp
+        adjustment, bank, mask = encoding[1:]
+    else:
+        return None
+    if base & 3 or base < sp or adjustment >= 0x40:
+        return None
+    if bank != 0x84:
+        if len(encoding) != 4 or bank & 0xf8 != 0xa8 or mask != 0xb0:
+            return None
+        mask = (1 << ((bank & 7) + 1)) - 1
+    names = tuple(f'r{i + 4}' for i in range(8) if mask & 1 << i) + ('lr',)
+    return base + 4 * (adjustment + 1), names
+
+
+def read_saved_register_pop(core, sp, stack_end, saved):
+    if saved is None:
+        return None
+    pop, names = saved
+    cfa = pop + len(names) * 4
+    if not sp <= pop < cfa <= stack_end:
+        return None
+    words = core.read(pop, cfa - pop)
+    if words is None:
+        return None
+    restored = dict(zip(names, struct.unpack('<' + 'I' * len(names), words)))
+    return cfa, restored
+
+
+def saved_caller_rule(core, module, pc, sp, stack_end, r7):
+    entries = saved_ehabi_entries(core, module, (pc,))
+    if entries is None:
+        return None
+    _, encoding = entries[0]
+    saved = saved_caller_pop(encoding, sp, r7)
+    popped = read_saved_register_pop(core, sp, stack_end, saved)
+    if popped is None:
+        return None
+    cfa, restored = popped
+    return pc, sp, cfa, cfa, restored
+
+
+def has_terminal_exidx_entry(core, module, pc):
+    unwind = module.get('unwind', {})
+    start, end = unwind.get('exidx_start', 0), unwind.get('exidx_end', 0)
+    extab_start = unwind.get('extab_start')
+    if (not 0 < start < end <= 1 << 32 or start & 3 or end - start != 8
+            or extab_start is None or extab_start != unwind.get('extab_end')):
+        return False
+    entry = core.read(start, 8)
+    if entry is None:
+        return False
+    offset, opcode = struct.unpack('<II', entry)
+    return opcode == 1 and contains_code(module, pc, prel31(start, offset) & ~1)
+
+
+def saved_wait_unwind_rules(core, modules, thread):
+    """Recover a captured wait wrapper and its caller's DWARF frame base."""
+    registers = thread.get('registers')
+    if not registers or len(registers['r']) != 16:
+        return None
+    sp, link, pc = registers['r'][13:16]
+    stack_base, stack_size = thread.get('stack_base', 0), thread.get('stack_size', 0)
+    stack_end = stack_base + stack_size
+    if not link & 1 or sp & 3 or not 0 < stack_base <= sp < sp + 8 <= stack_end <= 1 << 32:
+        return None
+
+    def executable_module(address):
+        instruction = address & ~1
+        width = 2 if address & 1 else 4
+        if not instruction or instruction % width:
+            return None
+        matches = [module for module in modules if contains_code(module, instruction, instruction + width)]
+        return matches[0] if len(matches) == 1 else None
+
+    current_pc, link_pc = pc & ~1, link & ~1
+    wait = executable_module(current_pc | bool(registers['cpsr'] & 32))
+    if wait is None or executable_module(link) is not wait:
+        return None
+    entries = saved_ehabi_entries(core, wait, (current_pc, link_pc))
+    if entries is None:
+        return None
+    (current, entering), (resumed, leaving) = entries
+    # The initial finish preserves SP and LR. The Thumb wrapper either
+    # restores low integer registers and LR or adjusts SP and restores a
+    # contiguous register range.
+    if current == resumed or entering != bytes.fromhex('80 b0 b0 b0') or not resumed & 1:
+        return None
+    r7 = registers['r'][7]
+    if leaving[:3] == b'\x81\x01\xb1' and leaving[4:] == b'\x84\x00\xb0\xb0':
+        mask = leaving[3]
+        if not 0 < mask < 16:
+            return None
+        saved = sp, tuple(f'r{i}' for i in range(4) if mask & 1 << i) + ('lr',)
+    elif len(leaving) == 4 and leaving[0] == 0x80 and leaving[2] & 0xf8 == 0xa8:
+        saved = saved_caller_pop(leaving, sp, r7)
+    else:
+        return None
+    wrapper = read_saved_register_pop(core, sp, stack_end, saved)
+    if wrapper is None:
+        return None
+    caller_sp, wrapper_registers = wrapper
+    caller = wrapper_registers['lr']
+    caller_pc = caller & ~1
+    caller_module = executable_module(caller)
+    if caller_module is None or caller_pc in (current_pc, link_pc):
+        return None
+    # A symbol file can name a function whose instructions were omitted from
+    # the dump. In that case GDB's prologue heuristic can compute incorrect
+    # variable addresses. Require the caller's recorded CFA recipe as well.
+    r7 = wrapper_registers.get('r7', r7)
+    first = saved_caller_rule(core, caller_module, caller_pc, caller_sp, stack_end, r7)
+    wrapper_rule = (link_pc, sp, sp, caller_sp, wrapper_registers)
+    if first is None:
+        # A complete terminal-only EXIDX table can coexist with linked
+        # DWARF frame data. Recover the wrapper, with no guessed caller CFA.
+        if core.read(link_pc, 2) is None and has_terminal_exidx_entry(core, caller_module, caller_pc):
+            return (wrapper_rule,)
+        return None
+    _, _, cfa, _, restored = first
+    older = restored['lr']
+    older_pc = older & ~1
+    older_module = executable_module(older)
+    seen = (current_pc, link_pc, caller_pc)
+    if older_module is None or older_pc in seen:
+        return None
+    rules = (wrapper_rule, first)
+    # A nested runtime wrapper can also be missing its instruction bytes.
+    # Use its captured recipe before returning control to the GDB unwinder.
+    continuation = saved_caller_rule(core, older_module, older_pc, cfa, stack_end, restored.get('r7', r7))
+    if continuation is not None:
+        next_link = continuation[-1]['lr']
+        if (next_link & ~1) not in (*seen, older_pc) and executable_module(next_link) is not None:
+            rules += (continuation,)
+    return rules
+
+
+SAVED_WAIT_UNWINDER = r'''
+try:
+    import gdb.unwinder
+except ImportError:
+    pass
+else:
+    class SavedWaitFrameId:
+        def __init__(self, sp, pc):
+            self.sp, self.pc = sp, pc
+
+    class SavedWaitUnwinder(gdb.unwinder.Unwinder):
+        def __init__(self):
+            super().__init__('captured-wait-unwind')
+
+        def __call__(self, frame):
+            pc = frame.read_register('pc')
+            sp = frame.read_register('sp')
+            rule = saved_wait_rules.get((int(pc) & ~1, int(sp)))
+            if rule is None:
+                return None
+            frame_base, caller_sp, registers = rule
+            caller = registers['lr']
+            info = frame.create_unwind_info(SavedWaitFrameId(gdb.Value(frame_base).cast(sp.type), pc))
+            for name in preserved_registers:
+                try:
+                    saved = frame.read_register(name)
+                    if name in registers:
+                        saved = gdb.Value(registers[name]).cast(saved.type)
+                    elif name == 'cpsr':
+                        saved = gdb.Value((int(saved) & ~32) | ((caller & 1) << 5)).cast(saved.type)
+                    info.add_saved_register(name, saved)
+                except (gdb.error, ValueError):
+                    pass
+            info.add_saved_register('sp', gdb.Value(caller_sp).cast(sp.type))
+            info.add_saved_register('pc', gdb.Value(caller & ~1).cast(pc.type))
+            info.add_saved_register('lr', gdb.Value(caller).cast(frame.read_register('lr').type))
+            return info
+
+    gdb.unwinder.register_unwinder(None, SavedWaitUnwinder(), replace=True)
+'''
+
+
+def saved_wait_unwind_command(core, modules, thread, unwind_code=()):
+    rules = saved_wait_unwind_rules(core, modules, thread)
+    if rules is None:
+        return None
+    if len(rules) == 1:
+        # GDB needs the caller's instruction probe to select its DWARF
+        # unwinder. The private view contains only exact approved ELF bytes.
+        pc = rules[0][-1]['lr'] & ~1
+        if not all(core.read(address, 1) is not None or any(
+                part.address <= address < part.address + len(part.data) for part in unwind_code)
+                   for address in range(pc, pc + 4)):
+            return None
+    rules_by_frame = {(pc, sp): (base, caller_sp, saved) for pc, sp, base, caller_sp, saved in rules}
+    registers = [name for name, *_ in REGISTERS if name not in ('pc', 'sp', 'lr')]
+    script = f'saved_wait_rules = {rules_by_frame!r}\npreserved_registers = {registers!r}\n' + SAVED_WAIT_UNWINDER
+    return f'python exec({script!r})'
 
 
 def saved_registers(fiber):

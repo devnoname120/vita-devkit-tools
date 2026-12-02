@@ -1,0 +1,469 @@
+diff --git a/libdtrace/dt_as.c b/libdtrace/dt_as.c
+index 577f0fe..8ef6b68 100644
+--- a/libdtrace/dt_as.c
++++ b/libdtrace/dt_as.c
+@@ -172,8 +172,10 @@ dt_as_undef(const dt_ident_t *idp, uint_t offset)
+ 
+ 	if (idp->di_flags & DT_IDFLG_USER)
+ 		kind = "user";
++	else if (idp->di_flags & DT_IDFLG_PRIM)
++		kind = "primary kernel";
+ 	else
+-		kind = "kernel";
++		kind = "loadable kernel";
+ 
+ 	yylineno = idp->di_lineno;
+ 
+@@ -203,6 +205,7 @@ dt_as(dt_pcb_t *pcb)
+ 	 * symbol should have a relocation entry generated in the loop below.
+ 	 *
+ 	 * DT_LINK_KERNEL = kernel symbols static, user symbols dynamic
++	 * DT_LINK_PRIMARY = primary kernel symbols static, others dynamic
+ 	 * DT_LINK_DYNAMIC = all symbols dynamic
+ 	 * DT_LINK_STATIC = all symbols static
+ 	 *
+@@ -217,6 +220,12 @@ dt_as(dt_pcb_t *pcb)
+ 		umask = DT_IDFLG_USER;
+ 		ubits = DT_IDFLG_USER;
+ 		break;
++	case DT_LINK_PRIMARY:
++		kmask = DT_IDFLG_USER | DT_IDFLG_PRIM;
++		kbits = 0;
++		umask = DT_IDFLG_USER;
++		ubits = DT_IDFLG_USER;
++		break;
+ 	case DT_LINK_DYNAMIC:
+ 		kmask = DT_IDFLG_USER;
+ 		kbits = 0;
+diff --git a/libdtrace/dt_ident.h b/libdtrace/dt_ident.h
+index 9e14026..6eeaaf9 100644
+--- a/libdtrace/dt_ident.h
++++ b/libdtrace/dt_ident.h
+@@ -90,6 +90,7 @@ typedef struct dt_ident {
+ #define	DT_IDFLG_USER	0x0200	/* variable is associated with userland */
+ #define	DT_IDFLG_DECL	0x0400	/* variable is associated with explicit decl */
+ #define	DT_IDFLG_ORPHAN	0x0800	/* variable is in a dt_node and not dt_idhash */
++#define	DT_IDFLG_PRIM	0x1000	/* variable is associated with primary object */
+ 
+ typedef struct dt_idhash {
+ 	dt_list_t dh_list;	/* list prev/next pointers for dt_idstack */
+diff --git a/libdtrace/dt_impl.h b/libdtrace/dt_impl.h
+index 86a7162..fa9f005 100644
+--- a/libdtrace/dt_impl.h
++++ b/libdtrace/dt_impl.h
+@@ -153,6 +153,7 @@ typedef struct dt_kern_path {
+ #define DT_DM_SHARED	0x8	/* module is linked into shared_ctf.ko */
+ #define DT_DM_CTF_ARCHIVED  0x10 /* module found in a CTF archive */
+ #define DT_DM_KERN_UNLOADED 0x20 /* module not loaded into the kernel */
++#define DT_DM_PRIMARY	0x40	/* module is a primary kernel object */
+ 
+ typedef struct dt_provmod {
+ 	char *dp_name;				/* name of provider module */
+@@ -328,6 +329,7 @@ struct dtrace_hdl {
+ 	dt_list_t dt_lib_dep_sorted;	/* dependency sorted library list */
+ 	dt_global_pcap_t dt_pcap; /* global tshark/pcap state */
+ 	char *dt_freopen_filename; /* filename for freopen() action */
++	char *dt_primary_mods;	/* comma/colon-separated primary kernel modules */
+ };
+ 
+ /*
+@@ -341,8 +343,9 @@ struct dtrace_hdl {
+  * processing external symbol references.  User can set using -xlink=<mode>.
+  */
+ #define	DT_LINK_KERNEL	0	/* kernel syms static, user syms dynamic */
+-#define	DT_LINK_DYNAMIC	1	/* all symbols dynamic */
+-#define	DT_LINK_STATIC	2	/* all symbols static */
++#define	DT_LINK_PRIMARY	1	/* primary kernel syms static, others dynamic */
++#define	DT_LINK_DYNAMIC	2	/* all symbols dynamic */
++#define	DT_LINK_STATIC	3	/* all symbols static */
+ 
+ /*
+  * Values for the dt_linktype property, which is used by dtrace_program_link()
+diff --git a/libdtrace/dt_module.c b/libdtrace/dt_module.c
+index 250f129..d6523c9 100644
+--- a/libdtrace/dt_module.c
++++ b/libdtrace/dt_module.c
+@@ -837,6 +837,72 @@ sym_type_to_info(char info)
+ 
+ 	return GELF_ST_INFO(binding, type);
+ }
++
++static int
++dt_module_is_primary_name(const char *list, const char *name)
++{
++	size_t namelen = strlen(name);
++	const char *p = list;
++
++	if (namelen == 0)
++		return (0);
++
++	while (*p != '\0') {
++		const char *end = p;
++
++		while (*end != '\0' && *end != ',' && *end != ':')
++			end++;
++
++		if ((size_t)(end - p) == namelen &&
++		    strncmp(p, name, namelen) == 0)
++			return (1);
++
++		p = (*end != '\0') ? end + 1 : end;
++	}
++
++	return (0);
++}
++
++static void
++dt_module_apply_primary(dtrace_hdl_t *dtp, dt_module_t *dmp)
++{
++	if (!(dmp->dm_flags & DT_DM_KERNEL)) {
++		dmp->dm_flags &= ~DT_DM_PRIMARY;
++		return;
++	}
++
++	if (dtp->dt_primary_mods != NULL) {
++		if (dt_module_is_primary_name(dtp->dt_primary_mods,
++		    dmp->dm_name))
++			dmp->dm_flags |= DT_DM_PRIMARY;
++		else
++			dmp->dm_flags &= ~DT_DM_PRIMARY;
++	} else if (strcmp(dmp->dm_name, "vmlinux") == 0) {
++		dmp->dm_flags |= DT_DM_PRIMARY;
++	} else {
++		dmp->dm_flags &= ~DT_DM_PRIMARY;
++	}
++}
++
++int
++dt_module_set_primary_mods(dtrace_hdl_t *dtp, const char *mods)
++{
++	char *copy = NULL;
++	dt_module_t *dmp;
++
++	if (mods != NULL && (copy = strdup(mods)) == NULL)
++		return (dt_set_errno(dtp, EDT_NOMEM));
++
++	free(dtp->dt_primary_mods);
++	dtp->dt_primary_mods = copy;
++
++	for (dmp = dt_list_next(&dtp->dt_modlist); dmp != NULL;
++	    dmp = dt_list_next(dmp))
++		dt_module_apply_primary(dtp, dmp);
++
++	return (0);
++}
++
+ /*
+  * Do all necessary post-creation initialization of a module of type
+  * DT_DM_KERNEL.
+@@ -852,6 +918,7 @@ dt_kern_module_init(dtrace_hdl_t *dtp, dt_module_t *dmp)
+  	dmp->dm_text_addrs_size = 0;
+ 	dmp->dm_data_addrs_size = 0;
+ 	dmp->dm_flags |= DT_DM_KERNEL;
++	dt_module_apply_primary(dtp, dmp);
+ 
+ 	return 0;
+ }
+@@ -931,6 +998,8 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
+ 				ctf_arc_close(dtp->dt_ctfa);
+ 				dtp->dt_ctfa = NULL;
+ 			} else {
++				(void) ctf_setmodel(dtp->dt_shared_ctf,
++				    dtp->dt_conf.dtc_ctfmodel);
+ 				dt_dprintf("Loaded shared CTF from archive %s.\n",
+ 				    ctfa_name);
+ 			}
+@@ -968,6 +1037,7 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
+ 		 * associated kernel module in any case.
+ 		 */
+ 		dmp->dm_flags |= DT_DM_CTF_ARCHIVED;
++		(void) ctf_setmodel(dmp->dm_ctfp, dtp->dt_conf.dtc_ctfmodel);
+ 		ctf_setspecific(dmp->dm_ctfp, dmp);
+ 
+ 		if ((parent = ctf_parent_name(dmp->dm_ctfp)) != NULL) {
+@@ -1066,13 +1136,15 @@ dt_kern_module_find_ctf(dtrace_hdl_t *dtp, dt_module_t *dmp)
+  * probably due to module unloading during read.  Perhaps this case should
+  * trigger a retry.
+  */
+-static int
+-dt_modsym_update(dtrace_hdl_t *dtp, const char *line)
+-{
+-	static int kernel_flag = 1;
+-	static dt_module_t *last_dmp = NULL;
+-	static int last_sym_text = -1;
++typedef struct dt_modsym_state {
++	int kernel_flag;
++	dt_module_t *last_dmp;
++	int last_sym_text;
++} dt_modsym_state_t;
+ 
++static int
++dt_modsym_update(dtrace_hdl_t *dtp, const char *line, dt_modsym_state_t *state)
++{
+ 	GElf_Addr sym_addr;
+ 	long long unsigned sym_size;
+ 	char sym_type;
+@@ -1124,9 +1196,9 @@ dt_modsym_update(dtrace_hdl_t *dtp, const char *line)
+ 
+ 	if ((strcmp(sym_name, "_end") == 0) ||
+ 	    (strcmp(sym_name, "__brk_limit") == 0))
+-		kernel_flag = 0;
+-	else if (kernel_flag == 0)
+-		kernel_flag = -1;
++		state->kernel_flag = 0;
++	else if (state->kernel_flag == 0)
++		state->kernel_flag = -1;
+ 
+ 	/*
+ 	 * Special case: rename the 'ctf' module to 'shared_ctf': the
+@@ -1208,12 +1280,12 @@ dt_modsym_update(dtrace_hdl_t *dtp, const char *line)
+ 	if (sym_size == 0)
+ 		return 0;
+ 
+-	if (kernel_flag >= 0) {
++	if (state->kernel_flag >= 0) {
+ 		/*
+ 		 * The kernel and built-in modules are in address order
+ 		 * in /proc/kallmodsyms.
+ 		 */
+-		if (dmp == last_dmp && sym_text == last_sym_text) {
++		if (dmp == state->last_dmp && sym_text == state->last_sym_text) {
+ 			if (sym_text)
+ 				range = &dmp->dm_text_addrs
+ 				    [dmp->dm_text_addrs_size - 1];
+@@ -1222,8 +1294,8 @@ dt_modsym_update(dtrace_hdl_t *dtp, const char *line)
+ 				    [dmp->dm_data_addrs_size - 1];
+ 			range->dar_size = sym_addr + sym_size - range->dar_va;
+ 		} else {
+-			last_dmp = dmp;
+-			last_sym_text = sym_text;
++			state->last_dmp = dmp;
++			state->last_sym_text = sym_text;
+ 		}
+ 	} else {
+ 		/*
+@@ -1270,22 +1342,31 @@ int
+ dtrace_update(dtrace_hdl_t *dtp)
+ {
+ 	dt_module_t *dmp;
++	const char *kallmodsyms;
+ 	FILE *fd;
+ 
+ 	for (dmp = dt_list_next(&dtp->dt_modlist);
+-	    dmp != NULL; dmp = dt_list_next(dmp))
++	    dmp != NULL; dmp = dt_list_next(dmp)) {
++		if (dmp == dtp->dt_cdefs || dmp == dtp->dt_ddefs)
++			continue;
+ 		dt_module_unload(dtp, dmp);
++	}
+ 
+ 	/*
+ 	 * Note all the symbols currently loaded into the kernel's address
+ 	 * space and construct modules with appropriate address ranges from
+ 	 * each.
+ 	 */
+-	if ((fd = fopen("/proc/kallmodsyms", "r")) != NULL) {
++	kallmodsyms = getenv("DTRACE_KALLMODSYMS");
++	if (kallmodsyms == NULL || *kallmodsyms == '\0')
++		kallmodsyms = "/proc/kallmodsyms";
++
++	if ((fd = fopen(kallmodsyms, "r")) != NULL) {
++		dt_modsym_state_t state = { 1, NULL, -1 };
+ 		char *line = NULL;
+ 		size_t line_n = 0;
+ 		while ((getline(&line, &line_n, fd)) > 0)
+-			if (dt_modsym_update(dtp, line) != 0) {
++			if (dt_modsym_update(dtp, line, &state) != 0) {
+ 				/* TODO: waiting on a warning infrastructure */
+ 				dt_dprintf("warning: module CTF loading "
+ 				    "failed on kallmodsyms line %s\n", line);
+@@ -1300,6 +1381,7 @@ dtrace_update(dtrace_hdl_t *dtp)
+ 
+ 		for (dmp = dt_list_next(&dtp->dt_modlist); dmp != NULL;
+ 		    dmp = dt_list_next(dmp)) {
++			dt_module_apply_primary(dtp, dmp);
+ 			if (dmp->dm_kernsyms != NULL) {
+ 				dt_symtab_sort(dmp->dm_kernsyms);
+ 				dt_symtab_purge(dmp->dm_kernsyms);
+@@ -1755,6 +1837,8 @@ dt_module_info(const dt_module_t *dmp, dtrace_objinfo_t *dto)
+ 
+ 	if (dmp->dm_flags & DT_DM_KERNEL)
+ 		dto->dto_flags |= DTRACE_OBJ_F_KERNEL;
++	if (dmp->dm_flags & DT_DM_PRIMARY)
++		dto->dto_flags |= DTRACE_OBJ_F_PRIMARY;
+ 
+ 	dto->dto_text_addrs = dmp->dm_text_addrs;
+ 	dto->dto_text_addrs_size = dmp->dm_text_addrs_size;
+diff --git a/libdtrace/dt_module.h b/libdtrace/dt_module.h
+index b5f2fc2..2464396 100644
+--- a/libdtrace/dt_module.h
++++ b/libdtrace/dt_module.h
+@@ -25,6 +25,7 @@ extern dt_ident_t *dt_module_extern(dtrace_hdl_t *, dt_module_t *,
+     const char *, const dtrace_typeinfo_t *);
+ 
+ extern const char *dt_module_modelname(dt_module_t *);
++extern int dt_module_set_primary_mods(dtrace_hdl_t *, const char *);
+ 
+ #ifdef	__cplusplus
+ }
+diff --git a/libdtrace/dt_open.c b/libdtrace/dt_open.c
+index e574da6..9506ec5 100644
+--- a/libdtrace/dt_open.c
++++ b/libdtrace/dt_open.c
+@@ -767,6 +767,7 @@ dt_vopen(int version, int flags, int *errp,
+ 	const dt_intrinsic_t *dinp;
+ 	const dt_typedef_t *dtyp;
+ 	const dt_ident_t *idp;
++	const char *primary;
+ 
+ 	dtrace_typeinfo_t dtt;
+ 	ctf_funcinfo_t ctc;
+@@ -1022,6 +1023,14 @@ alloc:
+ 			return (set_open_errno(dtp, errp, EDT_NOMEM));
+ 	}
+ 
++	/*
++	 * Load optional caller-specified primary kernel module list before
++	 * scanning kernel modules in dtrace_update().
++	 */
++	if ((primary = getenv("DTRACE_PRIMARY_MODULES")) != NULL &&
++	    (dtp->dt_primary_mods = strdup(primary)) == NULL)
++		return (set_open_errno(dtp, errp, EDT_NOMEM));
++
+ 	/*
+ 	 * Update the module list and load the values for the macro variable
+ 	 * definitions according to the current process.
+@@ -1378,6 +1387,7 @@ dtrace_close(dtrace_hdl_t *dtp)
+ 	free(dtp->dt_sysslice);
+ 
+ 	free(dtp->dt_freopen_filename);
++	free(dtp->dt_primary_mods);
+ 	free(dtp->dt_sprintf_buf);
+ 	pthread_mutex_destroy(&dtp->dt_sprintf_lock);
+ 
+diff --git a/libdtrace/dt_options.c b/libdtrace/dt_options.c
+index 4dc1a7b..13f2b13 100644
+--- a/libdtrace/dt_options.c
++++ b/libdtrace/dt_options.c
+@@ -20,6 +20,7 @@
+ #include <ctype.h>
+ 
+ #include <dt_impl.h>
++#include <dt_module.h>
+ #include <dt_pcap.h>
+ #include <dt_string.h>
+ #include <libproc.h>
+@@ -349,6 +350,8 @@ dt_opt_linkmode(dtrace_hdl_t *dtp, const char *arg, uintptr_t option)
+ 
+ 	if (strcmp(arg, "kernel") == 0)
+ 		dtp->dt_linkmode = DT_LINK_KERNEL;
++	else if (strcmp(arg, "primary") == 0)
++		dtp->dt_linkmode = DT_LINK_PRIMARY;
+ 	else if (strcmp(arg, "dynamic") == 0)
+ 		dtp->dt_linkmode = DT_LINK_DYNAMIC;
+ 	else if (strcmp(arg, "static") == 0)
+@@ -431,6 +434,19 @@ dt_opt_pgmax(dtrace_hdl_t *dtp, const char *arg, uintptr_t option)
+ 	return (0);
+ }
+ 
++/*ARGSUSED*/
++static int
++dt_opt_primary_mods(dtrace_hdl_t *dtp, const char *arg, uintptr_t option)
++{
++	if (arg == NULL)
++		return (dt_set_errno(dtp, EDT_BADOPTVAL));
++
++	if (dtp->dt_pcb != NULL)
++		return (dt_set_errno(dtp, EDT_BADOPTCTX));
++
++	return (dt_module_set_primary_mods(dtp, arg));
++}
++
+ /*ARGSUSED*/
+ static int
+ dt_opt_procfs_path(dtrace_hdl_t *dtp, const char *arg, uintptr_t option)
+@@ -1054,6 +1070,7 @@ static const dt_option_t _dtrace_ctoptions[] = {
+ 	{ "nolibs", dt_opt_cflags, DTRACE_C_NOLIBS },
+ 	{ "pgmax", dt_opt_pgmax },
+ 	{ "preallocate", dt_opt_preallocate },
++	{ "primarymods", dt_opt_primary_mods },
+ 	{ "procfspath", dt_opt_procfs_path },
+ 	{ "pspec", dt_opt_cflags, DTRACE_C_PSPEC },
+ 	{ "stdc", dt_opt_stdc },
+diff --git a/libdtrace/dt_parser.c b/libdtrace/dt_parser.c
+index 10b5a57..be59dd5 100644
+--- a/libdtrace/dt_parser.c
++++ b/libdtrace/dt_parser.c
+@@ -2303,7 +2303,7 @@ dt_node_inline(dt_node_t *expr)
+ 
+ 	if (rdp != NULL) {
+ 		idp->di_flags |= (rdp->di_flags &
+-		    (DT_IDFLG_WRITE | DT_IDFLG_USER));
++		    (DT_IDFLG_WRITE | DT_IDFLG_USER | DT_IDFLG_PRIM));
+ 	}
+ 
+ 	idp->di_attr = dt_attr_min(_dtrace_defattr, expr->dn_attr);
+@@ -2685,6 +2685,9 @@ dt_xcook_ident(dt_node_t *dnp, dt_idhash_t *dhp, uint_t idkind, int create)
+ 		if (idp == NULL)
+ 			longjmp(yypcb->pcb_jmpbuf, EDT_NOMEM);
+ 
++		if (mp->dm_flags & DT_DM_PRIMARY)
++			idp->di_flags |= DT_IDFLG_PRIM;
++
+ 		idp->di_next = dtp->dt_externs;
+ 		dtp->dt_externs = idp;
+ 
+diff --git a/libdtrace/dt_symtab.c b/libdtrace/dt_symtab.c
+index ad94717..100930e 100644
+--- a/libdtrace/dt_symtab.c
++++ b/libdtrace/dt_symtab.c
+@@ -578,16 +578,9 @@ dt_symbol_name(dt_symtab_t *symtab _dt_unused_, dt_symbol_t *symbol)
+ void
+ dt_symbol_to_elfsym64(dtrace_hdl_t *dtp, dt_symbol_t *symbol, Elf64_Sym *elf_symp)
+ {
++	elf_symp->st_name = 0;
+ 	elf_symp->st_info = symbol->dts_info;
+-	elf_symp->st_value = symbol->dts_addr;
+-	elf_symp->st_size = symbol->dts_size;
+-	elf_symp->st_shndx = 1; /* 'not SHN_UNDEF' is all we guarantee */
+-}
+-
+-void
+-dt_symbol_to_elfsym32(dtrace_hdl_t *dtp, dt_symbol_t *symbol, Elf32_Sym *elf_symp)
+-{
+-	elf_symp->st_info = symbol->dts_info;
++	elf_symp->st_other = 0;
+ 	elf_symp->st_value = symbol->dts_addr;
+ 	elf_symp->st_size = symbol->dts_size;
+ 	elf_symp->st_shndx = 1; /* 'not SHN_UNDEF' is all we guarantee */
+@@ -597,9 +590,16 @@ void
+ dt_symbol_to_elfsym(dtrace_hdl_t *dtp, dt_symbol_t *symbol, GElf_Sym *elf_symp)
+ {
+ 	switch (dtp->dt_conf.dtc_ctfmodel) {
+-	case CTF_MODEL_LP64: dt_symbol_to_elfsym64(dtp, symbol, (Elf64_Sym *) elf_symp);
++	case CTF_MODEL_LP64:
++		dt_symbol_to_elfsym64(dtp, symbol, (Elf64_Sym *)elf_symp);
+ 		break;
+-	case CTF_MODEL_ILP32: dt_symbol_to_elfsym32(dtp, symbol, (Elf32_Sym *)elf_symp);
++	case CTF_MODEL_ILP32:
++		elf_symp->st_name = 0;
++		elf_symp->st_info = symbol->dts_info;
++		elf_symp->st_other = 0;
++		elf_symp->st_value = (Elf32_Addr)symbol->dts_addr;
++		elf_symp->st_size = (Elf32_Word)symbol->dts_size;
++		elf_symp->st_shndx = 1; /* 'not SHN_UNDEF' is all we guarantee */
+ 		break;
+ 	default:;
+ 		/* unknown model, fall out with nothing changed */
+diff --git a/libdtrace/dtrace.h b/libdtrace/dtrace.h
+index 1f1f5ef..85690f9 100644
+--- a/libdtrace/dtrace.h
++++ b/libdtrace/dtrace.h
+@@ -497,6 +497,7 @@ typedef struct dtrace_objinfo {
+ } dtrace_objinfo_t;
+ 
+ #define	DTRACE_OBJ_F_KERNEL	0x1		/* object is a kernel module */
++#define	DTRACE_OBJ_F_PRIMARY	0x2		/* object is a primary module */
+ 
+ typedef int dtrace_obj_f(dtrace_hdl_t *dtp, const dtrace_objinfo_t *modinfo,
+     void *data);

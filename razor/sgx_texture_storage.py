@@ -3,7 +3,7 @@
 from sgx_pds import align
 
 
-# Native texture layout records in PSP2Razor.dll, indexed by the descriptor's
+# Native texture layout records in the reference GPU analyzer, indexed by the descriptor's
 # extended format bit and five-bit format code. The regular format table has
 # minimum 1×1 planes. The extended records carry physical mip minima and may
 # use the separate planar or palette storage paths.

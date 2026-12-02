@@ -52,6 +52,7 @@ class ReplayImage:
         self.draws = []
         self.results = []
         self.source_scenes = []
+        self.source_warning = None
         self.vertex_output = None
 
     def allocation(self, data, alignment, memory_type, *, original=0):
@@ -92,6 +93,27 @@ class ReplayImage:
         if self.patches.setdefault(key, value) != value:
             raise ValueError(f'Conflicting native replay relocation {patch}')
 
+    def remove_unused_allocations(self, removed):
+        """Compact handles after callers have moved all references to the removed blocks."""
+        if not removed:
+            return
+        blocks = []
+        handles = {NO_HANDLE: NO_HANDLE, NULL_ADDRESS: NULL_ADDRESS}
+        for handle, allocation in enumerate(self.allocations):
+            if handle not in removed:
+                handles[handle] = len(blocks)
+                blocks.append(allocation)
+        self.patches = {(handles[dest], off, patch): (handles[source], source_off)
+                        for (dest, off, patch), (source, source_off) in self.patches.items()}
+        for job in self.jobs:
+            for index in JOB_HANDLE_WORDS:
+                job[index] = handles[job[index]]
+        self.draws = [(handles[handle], flags) for handle, flags in self.draws]
+        self.results = [(handles[handle], kind) for handle, kind in self.results]
+        if self.vertex_output is not None:
+            self.vertex_output['handle'] = handles[self.vertex_output['handle']]
+        self.allocations = blocks
+
     def base_allocation_count(self, base):
         """Find slot 1's first handle and check the SDK's shared render-control layout."""
         handles, jobs, scenes = [], [], []
@@ -110,8 +132,10 @@ class ReplayImage:
         return len(handles)
 
     def encode(self, *, first_handle=0):
-        if not self.jobs or not self.draws or not self.scenes or not self.targets:
-            raise ValueError('Replay requires jobs, draw commands, scenes and render targets')
+        if not self.jobs or not self.scenes or not self.targets:
+            raise ValueError('Replay requires jobs, scenes and render targets')
+        if not self.draws and any(job[2] != job[3] for job in self.jobs):
+            raise ValueError('Replay jobs with draws require a command table')
         if (len(self.targets) > 64 or len(self.scenes) > 128 or len(self.jobs) > 512 or
                 len(self.draws) >= 0x32000 // 8 or len(self.patches) >= 0x1f4000 // 20):
             raise ValueError('Replay exceeds the SDK section capacities')
@@ -154,7 +178,7 @@ class ReplayImage:
 
 
 def read_rep(data):
-    """Read records according to replay2500.self's ReadReplayFile (81005810)."""
+    """Read records according to the native replay loader’s ReadReplayFile (81005810)."""
     offset = 0
     data = memoryview(data)
     if not data:
@@ -314,6 +338,8 @@ def main():
                   sections=sections)
     if args.compile:
         report['source_scenes'] = compiled.source_scenes
+        if compiled.source_warning is not None:
+            report['source_warning'] = compiled.source_warning
     if vertex_output is not None:
         report['vertex_output'] = vertex_output
     print(json.dumps(report, indent=2))

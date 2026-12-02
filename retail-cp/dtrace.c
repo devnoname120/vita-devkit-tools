@@ -34,7 +34,7 @@ int threadmgr_patch(void)
  * DTRACEP_PMEP, off. Every DTrace open registers this second DfMgr port (protocol 0x4000;
  * dtracep FUN_81003eec) and starts SceDeci4pDtracepPmep (0x1e, core 3), which asks for a host
  * message and waits for it on event flag bit 1 with no timeout. Sony's host tools send one
- * (a table of names and values for D variables 0x208-0x20f); psp2-tooling's never does. Close
+ * (a table of names and values for D variables 0x208-0x20f); vita-devkit-tools's never does. Close
  * (FUN_81003fbc) sets bit 2, which that wait ignores, waits 2 s for the thread, fails to
  * delete it, and deletes the event flag under it. The orphan then runs its state machine on
  * dead objects: either it spins at 0x1e on core 3, where SceShell, IoFileMgr and most of the

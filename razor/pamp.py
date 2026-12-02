@@ -23,7 +23,8 @@ from error_names import describe
 from deci4p_client import Pipe
 from pamp_wire import HEADER, NOTICE_NAMES, PROTOCOL, STARTED, STOPPED, TRACE_DATA, trace_notice, unpack_packet
 from vcp_capture import SocketVcp, frame
-from cpu_archive import EMPTY_SCREENSHOT, SCREENSHOT_RGBA, pack_screenshots
+from cpu_archive import (ARM_TRACE_DEFAULTS, EMPTY_SCREENSHOT, SCREENSHOT_RGBA, arm_configuration,
+                         arm_trace_configuration, pack_screenshots)
 from cpu_control import CaptureControl
 from cpu_markers import FIBER_CHANNEL, USER_CHANNEL
 from cpu_trace import KERNEL_PID, UINT32
@@ -198,10 +199,11 @@ class Pamp:
             bookmark_config = BookmarkConfig(user_mask, user_mask if event_size else 0,
                                              kernel_mask, kernel_mask if event_size else 0)
         self.set_bookmarks(bookmark_config)
-        if mode in ('pft', 'pc-sample'):
+        if mode in ARM_TRACE_DEFAULTS:
             # Stock timestamped cycle-accurate PFT and 2WAR Function Sampling.
-            native = (0x10001000, 0xffff, 0) if mode == 'pft' else (0, 0, 1000)
-            self.create_arm_trace(pid, 5 if mode == 'pft' else 6, *(native if arm_config is None else arm_config))
+            native = arm_trace_configuration(mode, arm_config)
+            self.create_arm_trace(pid, native['mode'], native['etmcr'], native['timestamp_period'],
+                                  native['counter_period'])
         return size
 
     def create_arm_trace(self, pid, mode, control, timestamp_period, counter_period):
@@ -488,6 +490,7 @@ def capture(args, *, startup=None, stopped_title=None, record_mask=0x1f, bookmar
                 pamp.download(events, event_size, unit=1, compressed=compressed)
         work.flush()
         if maps is not None:
+            manifest['ptm_config'] = arm_trace_configuration(args.mode, getattr(args, 'arm_config', None))
             bind_capture(maps, manifest, work)
         publish = publish_maps(maps, args.runtime_maps) if maps is not None else nullcontext()
         with publish:
@@ -542,13 +545,6 @@ def byte_extent(value):
     if not 0 < size <= UINT32 or size % BLOCK_BYTES:
         raise argparse.ArgumentTypeError(f'expected a positive byte count aligned to {BLOCK_BYTES}')
     return size
-
-
-def arm_configuration(value):
-    control, timestamp_period, counter_period = (int(part, 0) for part in value.split(':'))
-    require_width((control,), UINT32, 'ARM control')
-    require_width((timestamp_period, counter_period), 0xffff, 'ARM trace periods')
-    return control, timestamp_period, counter_period
 
 
 def inspect(argv):

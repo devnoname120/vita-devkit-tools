@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from contextlib import closing, nullcontext
 import csv
 import hashlib
+import importlib.util
 import json
 import mmap
 import os
@@ -20,7 +21,8 @@ import xml.etree.ElementTree as ET
 
 from cpu_archive import sampling_time_metadata
 from cpu_summary import DEFAULT_UTILIZATION_THRESHOLD, evaluate_warnings, warning_definitions
-from cpu_trace import CPU_CYCLE_QUARTER_PA_TICKS, KERNEL_PID, PA_CLOCK_HZ
+from cpu_trace import (CPU_CYCLE_QUARTER_PA_TICKS, DECLARED_CPU_CLOCK_RATES, KERNEL_PID, PA_CLOCK_HZ,
+                       valid_pa_quarter_ticks)
 from occam_cli import (command_parser, diagnostic, parse_presentation, pause_before_exit, phase_time, presentation,
                        show_version, trace_parameters)
 from occam_views import VIEWS, VIEW_TABLES, write_views
@@ -426,6 +428,24 @@ def stock_thread_projection(tables):
                            unscheduled_threads_with_records=len(unscheduled & referenced))
 
 
+def stock_fiber_label_projection(tables):
+    """Preserve explicitly empty native Fiber labels as in stock Occam exports."""
+    empty_fibers = {row['ProcessFiberId'] for row in tables.get('Fiber', ()) if row.get('SavedFiberName') == ''}
+    if not empty_fibers:
+        return tables
+    projected = dict(tables)
+    projected['Fiber'] = [
+        dict(row, FiberName='') if row['ProcessFiberId'] in empty_fibers else row
+        for row in tables['Fiber']
+    ]
+    if 'ScheduledObject' in tables:
+        projected['ScheduledObject'] = [
+            dict(row, ObjectName='') if row.get('ObjectTypeId') == 4 and row['ObjectId'] in empty_fibers else row
+            for row in tables['ScheduledObject']
+        ]
+    return projected
+
+
 def indexed_types(prefix, values):
     return [{prefix + 'Id': index, prefix + 'Name': name} for index, name in enumerate(values)]
 
@@ -435,7 +455,10 @@ def thread_incident_types():
         dict(ThreadIncidentId=255, ThreadIncidentName='Unknown')]
 
 
-def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=False, selection=None,
+# Occam SQLite/XML FunctionRecord tables store scalar integer ticks, not
+# uncertainty intervals, so occam.py defaults to estimated/projected clock
+# timing while pft.py retains strict measured bounds in its own JSON/JSONL.
+def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=True, selection=None,
                     range_anchors=None, module_history=None, anchored_calls=None):
     names = {row['ProcessId']: row['ProcessName'] for row in tables.get('Process', [])}
     threads = {row['ProcessThreadId']: row for row in tables.get('Thread', [])}
@@ -446,13 +469,24 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
     selected_nodes = set()
     locate = selection is not None or range_anchors is not None or anchored_calls is not None
     anchors, timeline, function_plot = anchored_calls or (None, None, None)
+    if anchors is not None:
+        from cpu_timeline import ult_migration_carrier_spans
+
+        logical_runs = anchors.logical_bars[2] if anchors.logical_bars is not None else {}
+        ult_runs = {identity: ([a for _, a, _ in runs], runs) for (kind, identity), runs in logical_runs.items() if kind == 5}
     if function_plot is not None:
-        from cpu_timeline import function_plot_child_spans, interrupted_plot_details, interrupted_plot_runs
+        from cpu_timeline import (function_plot_child_spans, interrupted_fiber_plot_details, interrupted_plot_details,
+                                  interrupted_plot_runs, logical_function_plot_details, recovered_irq_elapsed_plot,
+                                  ult_migration_plot_details, ult_same_run_active_span)
         from pft import TRACE_ADDR_NACC, TRACE_EXCEPTION, TRACE_EXCEPTION_RET, TRACE_ON
 
-        context_edges = defaultdict(set)
-        for context in (*tables.get('FiberBar', ()), *tables.get('UltBar', ())):
-            context_edges[context.get('ProcessThreadId')].update((context['Start'], context['Stop']))
+        context_edges, plot_contexts = defaultdict(set), defaultdict(list)
+        for kind, name in ((4, 'Fiber'), (5, 'Ult')):
+            for context in tables.get(name + 'Bar', ()):
+                carrier = context.get('ProcessThreadId')
+                context_edges[carrier].update((context['Start'], context['Stop']))
+                plot_contexts[3, carrier].append(context)
+                plot_contexts[kind, context[f'Process{name}Id']].append(context)
         context_edges = {owner: sorted(ticks) for owner, ticks in context_edges.items()}
         thread_runs = defaultdict(list)
         for row in tables.get('ThreadBar', ()):
@@ -506,7 +540,9 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
                 elif estimate_time and clock_source == 'ptm_timestamp_estimate':
                     rate_field = 'estimated_cpu_clock_hz'
                 per_call_rate |= rate_field is not None
-            quarter_prefix = 'estimated_' if rate_field == 'estimated_cpu_clock_hz' else ''
+            inferred_rate = rate_field == 'estimated_cpu_clock_hz'
+            quarter_prefix = 'estimated_' if inferred_rate else ''
+            allowed_rates = CPU_CYCLE_QUARTER_PA_TICKS if inferred_rate else DECLARED_CPU_CLOCK_RATES
             inclusive_field = f'{quarter_prefix}inclusive_pa_quarter_ticks'
             exclusive_field = f'{quarter_prefix}exclusive_pa_quarter_ticks'
             active = {}
@@ -540,7 +576,7 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
                         plot_parent = plot_frames.get(event['parent_call_id'])
                         if plot_parent is not None:
                             plot_parent[1][call] = None
-                            if track_mixed_rate_children:
+                            if track_mixed_rate_children or event.get('fiber_id') is not None or event.get('ult_id') is not None:
                                 plot_parent[2][call] = None
                         plot_frames[call] = plot_epoch, {}, {}
                     if 'pid' not in event or 'tid' not in event or event.get('fiber_context_unknown'):
@@ -616,15 +652,16 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
                         range_anchors.observe(entry, event)
                     if anchors is not None:
                         endpoints = anchors.endpoints(entry, event)
-                        if plot_frame is not None and track_mixed_rate_children:
+                        kind_id = record['ScheduledObjectTypeId']
+                        if plot_frame is not None and (kind_id == 4 or track_mixed_rate_children and kind_id == 3):
                             plot_parent = plot_frames.get(entry['parent_call_id'])
                             core = entry.get('core')
-                            if (plot_parent is not None and entry.get('symbol') and record['ScheduledObjectTypeId'] == 3
+                            if (plot_parent is not None and entry.get('symbol')
                                     and (entry.get('pid'), entry.get('tid')) == (event.get('pid'), event.get('tid'))
                                     and core in range(4) and core == event.get('core')
                                     and entry.get('context_id') == event.get('context_id')
                                     and event['target'] == entry['return_address'] and not event.get('before_interrupt')
-                                    and not event.get('matched_resume_address')):
+                                    and not event.get('matched_resume_address') and not event.get('fiber_context_unknown')):
                                 ticks = tuple(t - anchors.base for t in endpoints) if endpoints is not None else None
                                 plot_parent[2][call] = dict(ticks=ticks, core=core, cycles=event.get('cycles'),
                                                             source=event.get('cycle_source'))
@@ -643,26 +680,54 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
                                        ReturnThreadId=event.get('tid'), CallId=call,
                                        ParentCallId=entry['parent_call_id'], ActiveCycleCount=event.get('cycles'),
                                        ExclusiveCycleCount=event.get('exclusive_cycles'))
+                            if 'elapsed_pa_raw_companion_edges' in event:
+                                bar['RawPaCompanionEdges'] = event['elapsed_pa_raw_companion_edges']
+                            migration = None
+                            if kind_id == 5:
+                                migration = ult_migration_carrier_spans(bar, entry, event, anchors,
+                                                                        ult_runs.get(bar['ScheduledObjectId']))
                             if timeline is not None:
-                                timeline.append(bar)
+                                timeline.append(dict(bar, PftCarrierSpans=migration[0]) if migration is not None else bar)
                             plot_details = None
-                            if plot_frame is not None and plot_frame[0] == plot_epoch:
-                                owner = bar['ScheduledObjectId']
-                                spans = function_plot_child_spans(bar, entry, event, plot_frame[1].values(),
-                                                                 context_edges.get(owner, ()))
-                                if spans is not None:
-                                    plot_details = dict(ChildSpans=spans)
                             first_segment = entry.get('source_segment', entry['segment'])
-                            if plot_frame is not None and first_segment != event['segment']:
+                            if plot_frame is not None:
                                 scope = bar['ProcessId'], bar['ThreadId']
-                                if max(plot_cuts.get(scope, 0), plot_cuts.get(None, 0)) <= plot_frame[0]:
-                                    owner = bar['ScheduledObjectId']
-                                    runs = interrupted_plot_runs(bar, entry, event, anchors, thread_runs.get(owner, ()),
-                                                                context_edges.get(owner, ()), plotted_segments)
-                                    if runs is not None:
-                                        plot_details = interrupted_plot_details(bar, entry, event, plot_frame[1].values(),
-                                                                                runs, syscall_bars.get(owner, ()),
-                                                                                child_witnesses=plot_frame[2].values())
+                                owner = bar['ScheduledObjectId']
+                                no_cut = max(plot_cuts.get(scope, 0), plot_cuts.get(None, 0)) <= plot_frame[0]
+                                counted_irq = no_cut and event.get('cycle_source') == 'ptm_exception_boundaries'
+                                if plot_frame[0] == plot_epoch or counted_irq:
+                                    if record['ScheduledObjectTypeId'] == 3:
+                                        spans = function_plot_child_spans(bar, entry, event, plot_frame[1].values(),
+                                                                         context_edges.get(owner, ()))
+                                        if spans is not None:
+                                            plot_details = dict(ChildSpans=spans)
+                                    else:
+                                        plot_details = logical_function_plot_details(bar, entry, event, plot_frame[1], anchors)
+                                if no_cut and first_segment != event['segment']:
+                                    if bar['ScheduledObjectTypeId'] == 3:
+                                        runs = interrupted_plot_runs(bar, entry, event, anchors, thread_runs.get(owner, ()),
+                                                                    context_edges.get(owner, ()), plotted_segments)
+                                        if runs is not None:
+                                            plot_details = interrupted_plot_details(bar, entry, event, plot_frame[1].values(),
+                                                                                    runs, syscall_bars.get(owner, ()),
+                                                                                    child_witnesses=plot_frame[2].values())
+                                    elif bar['ScheduledObjectTypeId'] == 4:
+                                        plot_details = interrupted_fiber_plot_details(bar, entry, event, anchors, thread_runs,
+                                                                                     context_edges, plot_contexts, plotted_segments,
+                                                                                     plot_frame[1], child_witnesses=plot_frame[2].values())
+                                if plot_details is None and kind_id == 3 and 'observed_active_prefix_segment' in event:
+                                    plot_details = recovered_irq_elapsed_plot(
+                                        bar, entry, event, anchors, thread_runs.get(owner, ()),
+                                        context_edges.get(owner, ()), plotted_segments)
+                                if kind_id == 5:
+                                    if migration is not None:
+                                        plot_details = ult_migration_plot_details(bar, migration, plot_frame[2].values())
+                                        child_spans = plot_details['RunningSpans']
+                                    else:
+                                        child_spans = ult_same_run_active_span(bar, entry, event, anchors)
+                                    plot_parent = plot_frames.get(entry['parent_call_id'])
+                                    if plot_parent is not None and child_spans is not None:
+                                        plot_parent[2][call] = event['cycles'], child_spans
                             if plot_details is not None:
                                 plotted = dict(bar, **plot_details, EntrySegment=first_segment,
                                                ReturnSegment=event['segment'], ContextId=entry.get('context_id'))
@@ -685,18 +750,19 @@ def add_pft_records(tables, paths, digest, cpu_hz, skipped, *, estimate_time=Fal
                             valid_inclusive = inclusive_units is None and exclusive_units is not None
                         else:
                             valid_inclusive = (type(inclusive_units) is int and inclusive is not None
-                                               and 3 * inclusive <= inclusive_units <= 4 * inclusive)
+                                               and valid_pa_quarter_ticks(inclusive, inclusive_units,
+                                                                          inferred=inferred_rate))
                         if event.get(rate_field) is not None or not valid_inclusive:
                             raise ValueError('PFT invocation has invalid inclusive PA timing')
                         if exclusive_units is not None and (type(exclusive_units) is not int or exclusive is None
-                                or not 3 * exclusive <= exclusive_units <= 4 * exclusive
+                                or not valid_pa_quarter_ticks(exclusive, exclusive_units, inferred=inferred_rate)
                                 or (inclusive_units is not None and exclusive_units > inclusive_units)):
                             raise ValueError('PFT invocation has invalid exclusive PA timing')
                         estimated_values |= clock_source == 'ptm_timestamp_estimate'
                     else:
                         multiplier = 1 if cpu_hz else None
                         if rate_field is not None and (rate := event.get(rate_field)) is not None:
-                            if type(rate) is not int or rate not in CPU_CYCLE_QUARTER_PA_TICKS:
+                            if type(rate) is not int or rate not in allowed_rates:
                                 raise ValueError('PFT invocation has an unsupported CPU clock rate')
                             multiplier = CPU_CYCLE_QUARTER_PA_TICKS[rate]
                             estimated_values |= clock_source == 'ptm_timestamp_estimate' and inclusive is not None
@@ -945,20 +1011,13 @@ def marker_thread_arg(value):
 
 
 def marker_thread_tables(tables, include, exclude):
+    from cpu_summary import thread_visibility
+
     required = {'UserMarkerBar', 'ThreadBar', 'Process', 'Thread', 'ScheduledObject'}
     if not required.issubset(tables):
         raise ValueError('Marker thread filters require saved marker and scheduler bars with their owners')
-    included, excluded = defaultdict(set), defaultdict(set)
-    for rows, index in ((include, included), (exclude, excluded)):
-        for pid, tid in rows:
-            index[pid].add(tid)
-    threads = []
-    for row in tables['Thread']:
-        pid, tid = row['ProcessId'], row['ThreadId']
-        # Occam applies the enabled include list first for each process.
-        visible = tid in included[pid] if pid in included else tid not in excluded.get(pid, ())
-        if visible:
-            threads.append(row)
+    visible = thread_visibility(include, exclude)
+    threads = [row for row in tables['Thread'] if visible(row)]
     owners = {row['ProcessThreadId'] for row in threads}
     return dict(tables, Thread=threads,
                 ThreadBar=[row for row in tables['ThreadBar'] if row.get('ProcessThreadId') in owners],
@@ -1037,10 +1096,10 @@ def add_sample_symbols(tables, hits, elf_specs, recorded_code, sample_configs, *
 
 
 def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
-             perf_counters=None, sample_elfs=(), recorded_code=None, pft_estimated_time=False,
+             perf_counters=None, sample_elfs=(), recorded_code=None, pft_estimated_time=True,
              warning_report=None, utilization_threshold=DEFAULT_UTILIZATION_THRESHOLD, warning_settings=None,
              function_catalog=False, function_images=None,
-             pft_window_query=None, sample_timing=None, elf_digests=None, pft_module_window=None,
+             pft_window_query=None, pft_window_threads=None, sample_timing=None, elf_digests=None, pft_module_window=None,
              pft_module_report=None, pft_timeline_calls=None, thread_plot_details=False, pft_function_bars=None,
              include_native_modules=False, include_native_functions=False, pft_stock_plot=None):
     """Project the decoded events available in a native PSP2 CPU dataset."""
@@ -1242,10 +1301,14 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
                     row[key] += warning_count
     pft_selection = None
     if pft_window_query is not None:
-        from cpu_hierarchy import PftWindow
+        from cpu_hierarchy import PftWindow, function_thread_filter
         window, report = pft_window_query
         segments = module_history.selected_segments if module_history is not None else None
-        pft_selection = PftWindow(capture, tables, window, segments)
+        _, visible_thread = function_thread_filter(tables, *pft_window_threads) if pft_window_threads else (None, None)
+        game = tables['CpuCapture'][0].get('GameProcessId')
+        logical_game = game if pft_window_threads and pft_window_threads[0] in (None, game) else None
+        pft_selection = PftWindow(capture, tables, window, segments, visible_thread=visible_thread,
+                                  logical_game=logical_game)
         if module_history is not None:
             stable = module_history.windows[module_history.index]
             if not stable.start <= pft_selection.start < pft_selection.stop <= stable.stop:
@@ -1256,7 +1319,10 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
             from cpu_hierarchy import PftWindow
 
             segments = module_history.selected_segments if module_history is not None else None
-            anchored_calls = PftWindow(capture, tables, (0, UINT64), segments), pft_timeline_calls, pft_function_bars
+            logical = tables.get('UltBar') or (pft_function_bars is not None and tables.get('FiberBar'))
+            plot_scope = dict(logical_game=metadata.get('GameProcessId'), visible_thread=lambda _: True) if logical else {}
+            anchored_calls = (PftWindow(capture, tables, (0, UINT64), segments, **plot_scope),
+                              pft_timeline_calls, pft_function_bars)
         add_pft_records(tables, pft_paths, digest.hexdigest(), pft_cpu_hz, skipped,
                         estimate_time=pft_estimated_time, range_anchors=pft_selection,
                         module_history=module_history, anchored_calls=anchored_calls)
@@ -1276,12 +1342,14 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
         add_pft_records(selected, pft_paths, digest.hexdigest(), pft_cpu_hz, gaps,
                         estimate_time=pft_estimated_time, selection=pft_selection, module_history=module_history)
         report.update(records=selected.get('FunctionRecord', ()), gaps=dict(gaps))
+        if (logical_runtime := pft_selection.logical_runtime(tables)) is not None:
+            report['logical_runtime'] = logical_runtime
     if 'UserMarkerBar' in tables:
         add_marker_records(tables, skipped)
     return dict(tables), dict(skipped)
 
 
-def pft_report(args, directory, *, chart_graph=None, stock_query=None):
+def pft_report(args, directory, *, chart_graph=None, stock_query=None, function_query=None, estimated_time=None):
     output = Path(directory) / 'calls.jsonl'
     tool = Path(__file__).with_name('pft.py').resolve()
     command = [sys.executable, str(tool), str(args.input), '--decoder', str(args.pft_decoder),
@@ -1292,16 +1360,21 @@ def pft_report(args, directory, *, chart_graph=None, stock_query=None):
         command.extend(('--elf', image))
     if args.recorded_code:
         command.extend(('--recorded-code', str(args.recorded_code)))
-    if args.pft_estimated_time:
+    if getattr(args, 'pft_pa_raw', None) is not None:
+        command.extend(('--pa-raw', str(args.pft_pa_raw)))
+    infer_clock = args.pft_estimated_time if estimated_time is None else estimated_time
+    if infer_clock:
         command.append('--infer-clock')
     elif args.pft_clock_markers:
         command.append('--clock-markers')
-    ranged_hierarchy = args.range is not None and (args.forward_function is not None or args.reverse_function is not None)
-    if (args.timeline is not None or ranged_hierarchy or args.plot_function is not None) and (
-            args.pft_estimated_time or args.pft_clock_markers):
+    ranged_hierarchy = args.range is not None and any(
+        query is not None for query in (args.forward_function, args.reverse_function, stock_query))
+    if (args.timeline is not None or ranged_hierarchy or function_query is not None
+            or getattr(args, 'pft_pa_raw', None) is not None) and (
+            infer_clock or args.pft_clock_markers):
         command.append('--elapsed-pa')
     if chart_graph is not None:
-        command.extend(('--stock-callgraph', stock_query if stock_query is not None else args.plot_function))
+        command.extend(('--stock-callgraph', stock_query if stock_query is not None else function_query))
         if stock_query is not None or args.function_plot_stock_coordinates == 'wait-clock':
             command.append('--stock-callgraph-range-effects')
     result = subprocess.run(command, stdout=subprocess.PIPE if chart_graph is not None else subprocess.DEVNULL)
@@ -1318,12 +1391,15 @@ def write_view_report(path, summary, *, disassemble=False):
         'marker_ranking': ('markers', 'UserMarkerName'),
         'syscall_search': ('matches', 'SyscallBarId'),
         'marker_search': ('matches', 'UserMarkerBarId'),
+        'function_search': ('matches', 'CallId'),
         'syscall_plot': ('points', 'SyscallBarId'),
         'thread_plot': ('points', 'ThreadBarId'),
         'function_plot': ('points', 'CallId'),
+        'function_chart': ('rows', 'name'),
         'ult_wait_plot': ('points', 'WaitUltBarId'),
         'ult_yield_plot': ('points', 'YieldUltBarId'),
         'marker_plot': ('points', 'UserMarkerBarId'),
+        'marker_chart': ('rows', 'name'),
         'forward_hierarchy': ('records', 'ObjectName'),
         'reverse_hierarchy': ('records', 'ObjectName'),
         'static_disassembly': ('disassembly', 'address'),
@@ -1405,16 +1481,16 @@ def command(argv, options, *, elf_digests=None):
     ap.add_argument('--syscall-catalog', type=Path,
                     help='Razor export supplying syscall names and signatures for native RZR or static input')
     ap.add_argument('--stock-syscall-ids', action='store_true',
-                    help='use the SDK Unknown ID for native NIDs missing from the supplied stock catalog')
+                    help='use the SDK Unknown ID for native NIDs missing from the supplied stock catalog '
+                         '(default when the catalog has the NID-zero Unknown row)')
     ap.add_argument('--stock-thread-rows', action='store_true',
-                    help='omit native threads with only metadata from XML or SQLite export')
+                    help='omit native threads with only metadata from XML or SQLite export (default for native RZR)')
     ap.add_argument('--counter-catalog', type=Path,
                     help='Razor CPU export supplying native CPU counter names and precision')
-    pft_source = ap.add_mutually_exclusive_group()
-    pft_source.add_argument('--pft-calls', type=Path, action='append', default=[],
-                            help='invocation history from pft.py --calls on the same native RZR; may be repeated')
-    pft_source.add_argument('--pft-decoder', type=Path, metavar='PTM_DECODE',
-                            help='decode the native RZR directly and export function records')
+    ap.add_argument('--pft-calls', type=Path, action='append', default=[],
+                    help='invocation history from pft.py --calls on the same native RZR; may be repeated')
+    ap.add_argument('--pft-decoder', type=Path, metavar='PTM_DECODE',
+                    help='decode native PFT, or read its clocks with --pft-calls and --stock-function-range')
     ap.add_argument('--module-map', type=Path, metavar='MAP.JSON',
                     help='use the witnessed executable map with --pft-decoder or version 2 --pft-calls')
     ap.add_argument('--pft-map-window', type=int, metavar='INDEX',
@@ -1423,9 +1499,12 @@ def command(argv, options, *, elf_digests=None):
     pft_clock.add_argument('--pft-cpu-hz', type=int,
                            help='recorded constant CPU frequency, to convert PFT cycles to export ticks')
     pft_clock.add_argument('--pft-estimated-time', action='store_true',
-                           help='export estimated PFT times with a warning; infer them with --pft-decoder')
+                           help='export estimated PFT times with a warning; infer them with --pft-decoder '
+                                '(default unless --pft-cpu-hz or --pft-clock-markers is set)')
     pft_clock.add_argument('--pft-clock-markers', action='store_true',
                            help='use recorded CPU clock markers with --pft-decoder')
+    ap.add_argument('--pft-pa-raw', type=Path, metavar='CAPTURE.raw',
+                    help='use matched original PAMP blocks for missing PFT timing with --pft-decoder')
     ap.add_argument('--elf', action='append', default=[], metavar='ELF[=TEXT_BASE]',
                     help='matching ELF for native PC samples, --pft-decoder or static SELF symbols')
     ap.add_argument('--recorded-code', type=Path,
@@ -1434,9 +1513,14 @@ def command(argv, options, *, elf_digests=None):
     from cpu_static import static_code_range
     from cpu_summary import marker_search, summarize, syscall_search, window_arg
     from function_report import MARKER_RANK_FIELDS, RANK_FIELDS, function_drilldown, function_ranking, marker_ranking
+    from cpu_timeline import CHART_TIME_METRICS, FUNCTION_CHART_COUNTERS, MARKER_CHART_COUNTERS
     ap.add_argument('--summary', action='store_true', help='include CPU scheduling and frame statistics')
     ap.add_argument('--timeline', type=Path, metavar='TRACE.json',
                     help='write selected native CPU bars and time-anchored PFT calls as a Perfetto trace')
+    ap.add_argument('--include-thread', action='append', type=marker_thread_arg, metavar='PID:TID', default=[],
+                    help='show only these physical threads in summaries, timelines, marker searches, function hierarchies and supported plots')
+    ap.add_argument('--exclude-thread', action='append', type=marker_thread_arg, metavar='PID:TID', default=[],
+                    help='hide this thread in supported reports and marker searches unless an include list applies')
     priority_cores = ap.add_mutually_exclusive_group()
     priority_cores.add_argument('--timeline-priority-cores', action='store_true',
                                 help='also put recorded priority changes on their physical thread’s running CPU lane')
@@ -1446,17 +1530,17 @@ def command(argv, options, *, elf_digests=None):
     ap.add_argument('--plot-syscall', metavar='NAME_OR_ID',
                     help='report start times and range-clipped durations for each occurrence of one syscall')
     ap.add_argument('--plot-thread', action='store_true',
-                    help='report start times and range-clipped running durations for the selected --tid')
+                    help='report start times and range-clipped running durations for selected physical threads')
     ap.add_argument('--thread-plot-core', type=int, choices=range(4), metavar='CORE',
                     help='limit --plot-thread to the selected recorded CPU core (0–3)')
     ap.add_argument('--plot-function', metavar='NAME_OR_ADDRESS',
-                    help='plot fully witnessed PFT invocations with two exact PA endpoints')
+                    help='plot witnessed PFT calls in a range for one --tid or visible threads of the captured process')
     ap.add_argument('--function-plot-metric', choices=('inclusive-time', 'exclusive-time', 'duration'),
                     help='select inclusive, self, or elapsed function time (default inclusive-time)')
     chart_coordinates = ap.add_mutually_exclusive_group()
     chart_coordinates.add_argument('--function-plot-stock-ties', dest='function_plot_stock_coordinates',
                                    action='store_const', const='ties',
-                                   help='apply the SDK chart entry shift to proved same-run leaf ties')
+                                   help='apply the SDK chart clock to verified logical invocations and same-run entry ties')
     chart_coordinates.add_argument('--function-plot-stock-irq-clock', dest='function_plot_stock_coordinates',
                                    action='store_const', const='irq-clock',
                                    help='apply the SDK chart clock to proved same-core IRQ calls across runs')
@@ -1470,16 +1554,26 @@ def command(argv, options, *, elf_digests=None):
     ap.add_argument('--plot-ult-yield', type=lambda value: int(value, 0), metavar='ULT_ID',
                     help='report recorded ULT yield-to-resume latency and its physical thread owners')
     ap.add_argument('--ult-wait-pa', type=Path, metavar='CAPTURE.raw',
-                    help='split matching ULT waits at their original recorded wakeups')
+                    help='split matching plotted or timeline ULT waits at their original recorded wakeups')
     ap.add_argument('--plot-marker', metavar='NAME',
                     help='plot recorded intervals of this physical-thread user marker')
     ap.add_argument('--marker-plot-metric', choices=('inclusive-time', 'exclusive-time', 'duration'),
                     help='plot running time or clipped elapsed duration (default inclusive-time)')
     ap.add_argument('--marker-plot-counters', action='store_true',
                     help='include full-marker hardware cycle counts and saved PMU counter deltas')
+    charts = ap.add_mutually_exclusive_group()
+    charts.add_argument('--function-chart', nargs='?', const='', metavar='NAME_OR_ADDRESS',
+                        help='show collapsed function bars by name and address')
+    charts.add_argument('--marker-chart', nargs='?', const='', metavar='NAME',
+                        help='show collapsed user-marker bars by name')
+    chart_metrics = tuple(dict.fromkeys((*CHART_TIME_METRICS, *FUNCTION_CHART_COUNTERS, *MARKER_CHART_COUNTERS)))
+    ap.add_argument('--chart-metric', choices=chart_metrics,
+                    help='select the collapsed bar value (default inclusive-time)')
     ap.add_argument('--plot-order', choices=('length', 'time'),
                     help='order plot rows by decreasing duration or start time (default length)')
     ap.add_argument('--find-marker', metavar='NAME', help='find saved timeline bars for this exact user marker name')
+    ap.add_argument('--find-function', metavar='NAME_OR_ADDRESS',
+                    help='find witnessed function invocations by name or address, longest elapsed span first')
     ap.add_argument('--marker-order', choices=('time', 'longest'),
                     help='order matching marker bars by start time or full duration')
     ap.add_argument('--rank-functions', choices=(*RANK_FIELDS, 'small-hot', 'small-hot-hits', 'small-hot-calls'),
@@ -1500,9 +1594,10 @@ def command(argv, options, *, elf_digests=None):
     static_stock = ap.add_mutually_exclusive_group()
     static_stock.add_argument('--static-stock-bounds', action='store_true',
                               help='export stock min/max sizes for split DWARF-only functions in static XML or SQLite '
-                                   '(requires pyelftools)')
+                                   '(default for linked ELF/SELF when pyelftools is installed)')
     static_stock.add_argument('--static-stock-obj-addresses', action='store_true',
-                              help='use stock section-relative symbol addresses in static OBJ XML or SQLite exports')
+                              help='use stock section-relative symbol addresses in static OBJ XML or SQLite exports '
+                                   '(default for relocatable ARM OBJ)')
     ap.add_argument('--evaluate-warnings', action='store_true',
                     help='evaluate saved PSP2 CPU warning conditions and use schema 8 for export')
     ap.add_argument('--utilization-threshold', type=int, metavar='PERCENT',
@@ -1515,7 +1610,8 @@ def command(argv, options, *, elf_digests=None):
     ap.add_argument('--report', type=Path, metavar='REPORT.csv|REPORT.tsv',
                     help='export the rows of one selected lookup, plot, hierarchy, rank or drilldown report')
     ap.add_argument('--xml-stock-context-bars', action='store_true',
-                    help='nest fiber intervals under Fiber and omit ULT intervals as in stock CPU XML')
+                    help='nest fiber intervals under Fiber and omit ULT intervals as in stock CPU XML '
+                         '(default for CPU XML exports)')
     hierarchy = ap.add_mutually_exclusive_group()
     hierarchy.add_argument('--forward-function', nargs='?', const='', metavar='NAME_OR_ADDRESS',
                            help='show the function tree or the descendants of a function')
@@ -1524,7 +1620,8 @@ def command(argv, options, *, elf_digests=None):
     hierarchy.add_argument('--reverse-function', metavar='NAME_OR_ADDRESS', help='list recorded callers of a function')
     hierarchy.add_argument('--reverse-marker', metavar='NAME', help='list enclosing scopes of a user marker')
     ap.add_argument('--stock-function-range', action='store_true',
-                    help='use the SDK right-edge cutoff for a complete native forward function subtree')
+                    help='use a witnessed native function range for hierarchy or chart counters '
+                         '(default for ranged native function chart counters)')
     out = ap.add_mutually_exclusive_group()
     out.add_argument('--xml', type=Path, help='write Razor XML')
     out.add_argument('--sqlite', type=Path, help='write Razor tables to SQLite')
@@ -1535,6 +1632,20 @@ def command(argv, options, *, elf_digests=None):
     queries = (args.forward_function, args.forward_marker, args.reverse_function, args.reverse_marker)
     query = next((value for value in queries if value is not None), None)
     marker_query = args.forward_marker is not None or args.reverse_marker is not None
+    function_query = query is not None and not marker_query
+    chart_requested = args.function_chart is not None or args.marker_chart is not None
+    chart_metric = args.chart_metric or 'inclusive-time'
+    chart_counters = FUNCTION_CHART_COUNTERS if args.function_chart is not None else MARKER_CHART_COUNTERS
+    if args.chart_metric is not None and not chart_requested:
+        ap.error('--chart-metric requires --function-chart or --marker-chart')
+    if chart_requested and chart_metric not in CHART_TIME_METRICS and chart_metric not in chart_counters:
+        ap.error(f'--chart-metric {chart_metric} is unavailable for this chart')
+    function_chart_counts = args.function_chart is not None and chart_metric in FUNCTION_CHART_COUNTERS
+    function_chart_times = args.function_chart is not None and not function_chart_counts
+    function_bar_query = next((value for value in (args.plot_function, args.find_function,
+                                                   args.function_chart if function_chart_times else None)
+                               if value is not None), None)
+    stock_range_query = args.forward_function or (args.function_chart if function_chart_counts else None)
     reverse_query = args.reverse_function is not None or args.reverse_marker is not None
     if args.marker_view is not None and args.rank_markers is None:
         ap.error('--marker-view requires --rank-markers')
@@ -1542,7 +1653,8 @@ def command(argv, options, *, elf_digests=None):
     marker_thread_filter = None
     if args.include_marker_thread or args.exclude_marker_thread:
         rebuilt_rank = marker_chart or args.marker_view == 'summary'
-        if not (marker_query or rebuilt_rank or args.plot_marker is not None) or (args.rank_markers and not rebuilt_rank):
+        if (not (marker_query or rebuilt_rank or args.plot_marker is not None or args.marker_chart is not None)
+                or (args.rank_markers and not rebuilt_rank)):
             ap.error('Marker thread filters require a marker plot, hierarchy or rebuilt ranking')
         marker_thread_filter = dict(include=sorted(set(args.include_marker_thread)),
                                     exclude=sorted(set(args.exclude_marker_thread)))
@@ -1550,10 +1662,10 @@ def command(argv, options, *, elf_digests=None):
         ap.error('--rank-markers context-switches uses the marker chart; omit --marker-view')
     if any(value is not None for value in (args.range, args.pid, args.tid)) and not (
             args.summary or args.timeline is not None or query is not None
-            or args.find_syscall is not None or args.find_marker is not None
+            or args.find_syscall is not None or args.find_marker is not None or args.find_function is not None
             or args.plot_syscall is not None or args.plot_thread or args.plot_marker is not None
             or args.plot_ult_wait is not None or args.plot_ult_yield is not None or args.plot_function is not None
-            or args.marker_view == 'summary' or marker_chart):
+            or args.marker_view == 'summary' or marker_chart or chart_requested):
         ap.error('--range, --pid and --tid require --summary, --timeline, a hierarchy, lookup or plot query, '
                  '--marker-view summary, or --rank-markers context-switches')
     if args.marker_order is not None and args.find_marker is None:
@@ -1562,47 +1674,102 @@ def command(argv, options, *, elf_digests=None):
             value is None for value in (args.plot_syscall, args.plot_marker, args.plot_ult_wait, args.plot_ult_yield,
                                         args.plot_function)):
         ap.error('--plot-order requires a plot query')
-    if args.plot_thread and args.tid is None:
-        ap.error('--plot-thread requires --tid')
+    thread_filters = bool(args.include_thread or args.exclude_thread)
+    pft_requested = bool(args.pft_calls or args.pft_decoder)
+    # Default PFT timing in Occam to estimated clock conversion unless a fixed
+    # rate or clock markers are requested; strict measured bounds stay in pft.py.
+    use_pft_estimated_time = args.pft_estimated_time or (
+        pft_requested and args.pft_cpu_hz is None and not args.pft_clock_markers)
+    auto_stock_function_range = bool(
+        function_chart_counts and args.range is not None and args.pft_decoder is not None
+        and (args.tid is not None or thread_filters)
+        and (bool(stock_range_query) or (query is None and args.tid is not None))
+        and not (args.elf or args.recorded_code or args.module_map or args.function_plot_stock_coordinates)
+        and (not args.pft_calls or (len(args.pft_calls) == 1 and (
+            thread_filters or (args.function_chart and args.tid is not None
+                               and args.forward_function is None and args.reverse_function is None))))
+    )
+    use_stock_function_range = bool(args.stock_function_range or auto_stock_function_range)
+    stock_logical_history = bool(use_stock_function_range and thread_filters and len(args.pft_calls) == 1)
+    saved_stock_plot = (args.function_plot_stock_coordinates == 'ties' and len(args.pft_calls) == 1
+                        and function_bar_query is not None)
+    saved_irq_range = bool(use_stock_function_range and function_chart_counts and args.function_chart
+                           and args.tid is not None and len(args.pft_calls) == 1
+                           and args.forward_function is None and args.reverse_function is None)
+    if args.pft_calls and args.pft_decoder and not (stock_logical_history or saved_stock_plot or saved_irq_range):
+        ap.error('Combine --pft-calls and --pft-decoder with one saved history for a stock range or stock-timing query')
+    if args.plot_thread and args.tid is None and not thread_filters:
+        ap.error('--plot-thread requires --tid or thread visibility filters')
     if args.timeline_priority_cores and args.timeline is None:
         ap.error('--timeline-priority-cores requires --timeline')
     if args.timeline_stock_priority_cores and args.timeline is None:
         ap.error('--timeline-stock-priority-cores requires --timeline')
+    if thread_filters:
+        if not (args.summary or args.timeline is not None or args.plot_syscall is not None or args.plot_thread
+                or args.plot_ult_wait is not None or args.plot_ult_yield is not None
+                or function_bar_query is not None or args.find_marker is not None or function_query
+                or function_chart_counts):
+            ap.error('Thread visibility filters require a summary, timeline, supported plot, search or function hierarchy')
+        if args.tid is not None:
+            ap.error('Thread visibility filters and --tid focus are separate modes')
     if args.thread_plot_details and not args.plot_thread:
         ap.error('--thread-plot-details requires --plot-thread')
     if args.thread_plot_core is not None and not args.plot_thread:
         ap.error('--thread-plot-core requires --plot-thread')
     if args.plot_function is not None:
-        if args.range is None or args.tid is None or not (args.pft_calls or args.pft_decoder):
-            ap.error('--plot-function requires --range, --tid and --pft-calls or --pft-decoder')
-        if args.pft_decoder and not (args.pft_estimated_time or args.pft_clock_markers):
+        if args.range is None or (args.tid is None and not thread_filters) or not (args.pft_calls or args.pft_decoder):
+            ap.error('--plot-function requires --range, --tid or thread filters, and --pft-calls or --pft-decoder')
+        if args.pft_decoder and not (saved_stock_plot or use_pft_estimated_time or args.pft_clock_markers):
             ap.error('--plot-function with --pft-decoder requires --pft-estimated-time or --pft-clock-markers')
+    if function_chart_times:
+        if not (args.pft_calls or args.pft_decoder):
+            ap.error('Function chart times require native RZR timing and --pft-calls or --pft-decoder')
+        if args.pft_decoder and not (saved_stock_plot or use_pft_estimated_time or args.pft_clock_markers):
+            ap.error('Function chart times with --pft-decoder require --pft-estimated-time or --pft-clock-markers')
+    if function_chart_counts and args.range is not None and not use_stock_function_range:
+        ap.error('Selected function chart counters require --stock-function-range with native RZR timing')
+    if args.find_function is not None:
+        if not (args.pft_calls or args.pft_decoder):
+            ap.error('--find-function requires --pft-calls or --pft-decoder')
+        if args.pft_decoder and not (saved_stock_plot or use_pft_estimated_time or args.pft_clock_markers):
+            ap.error('--find-function with --pft-decoder requires --pft-estimated-time or --pft-clock-markers')
     if args.function_plot_metric is not None and args.plot_function is None:
         ap.error('--function-plot-metric requires --plot-function')
-    if args.function_plot_stock_coordinates and (args.plot_function is None or args.pft_decoder is None
+    if args.function_plot_stock_coordinates and (function_bar_query is None or args.pft_decoder is None
                                                  or args.elf or args.recorded_code or args.module_map):
-        ap.error(f'--function-plot-stock-{args.function_plot_stock_coordinates} requires --plot-function '
+        ap.error(f'--function-plot-stock-{args.function_plot_stock_coordinates} requires a function plot or search '
                  'and --pft-decoder with archived code')
-    if args.ult_wait_pa is not None and args.plot_ult_wait is None:
-        ap.error('--ult-wait-pa requires --plot-ult-wait')
+    if (args.function_plot_stock_coordinates and args.plot_function is not None
+            and args.find_function is not None and args.plot_function != args.find_function):
+        ap.error('A function plot and search with stock coordinates require the same query')
+    if args.function_plot_stock_coordinates and function_chart_times and (
+            not args.function_chart or args.function_chart != function_bar_query):
+        ap.error('Stock coordinates require a named function chart matching any concurrent plot or search')
+    if args.ult_wait_pa is not None and args.plot_ult_wait is None and args.timeline is None:
+        ap.error('--ult-wait-pa requires --plot-ult-wait or --timeline')
     if args.marker_plot_metric is not None and args.plot_marker is None:
         ap.error('--marker-plot-metric requires --plot-marker')
     if args.marker_plot_counters and args.plot_marker is None:
         ap.error('--marker-plot-counters requires --plot-marker')
     if args.thread_order is not None and not args.summary:
         ap.error('--thread-order requires --summary')
-    if args.stock_function_range and (not args.forward_function or args.range is None or args.tid is None
-                                      or not args.pft_decoder or args.elf or args.recorded_code or args.module_map
-                                      or args.function_plot_stock_coordinates):
-        ap.error('--stock-function-range requires a named --forward-function, --range, --tid and '
-                 '--pft-decoder with archived code')
+    return_started_chart = bool(use_stock_function_range and function_chart_counts
+                                and query is None and args.tid is not None)
+    if use_stock_function_range and ((not stock_range_query and not return_started_chart) or args.range is None
+                                     or (args.tid is None and not thread_filters)
+                                     or not args.pft_decoder or args.elf or args.recorded_code or args.module_map
+                                     or args.function_plot_stock_coordinates):
+        ap.error('--stock-function-range requires a named --forward-function or a function counter chart, '
+                 '--range, --tid or thread filters, '
+                 'and --pft-decoder with archived code')
     pft_window = {} if (query is not None and args.range is not None and not marker_query
-                        and not args.stock_function_range) else None
+                        and not use_stock_function_range) else None
     if pft_window is not None and not (args.pft_calls or args.pft_decoder):
         ap.error('Clipping PFT calls needs native RZR timing and --pft-calls or --pft-decoder')
-    if args.limit is not None and (not (args.rank_functions or args.rank_markers or args.find_marker is not None)
+    if args.limit is not None and (not (args.rank_functions or args.rank_markers or args.find_marker is not None
+                                       or args.find_function is not None or chart_requested)
                                    or args.limit < 1):
-        ap.error('--limit requires --rank-functions, --rank-markers or --find-marker and a positive count')
+        ap.error('--limit requires a chart, ranking or marker/function search and a positive count')
     if args.disassemble and not args.drilldown:
         ap.error('--disassemble requires --drilldown')
     if args.utilization_threshold is not None and (
@@ -1630,10 +1797,9 @@ def command(argv, options, *, elf_digests=None):
     if args.report is not None:
         if args.report.suffix.lower() not in ('.csv', '.tsv'):
             ap.error('--report requires a .csv or .tsv file')
-        views = (query, args.find_syscall, args.find_marker, args.plot_syscall, args.plot_marker,
+        views = (query, args.find_syscall, args.find_marker, args.find_function, args.plot_syscall, args.plot_marker,
                  args.plot_ult_wait, args.plot_ult_yield, args.plot_function, args.rank_functions, args.rank_markers,
-                 args.drilldown, args.static_code,
-                 args.tid if args.plot_thread else None)
+                 args.drilldown, args.static_code, args.function_chart, args.marker_chart, True if args.plot_thread else None)
         if sum(view is not None for view in views) != 1:
             ap.error('--report requires exactly one lookup, plot, rank, hierarchy or drilldown query')
         if any(args.report.resolve() == path.resolve() for path in outputs if path):
@@ -1641,7 +1807,6 @@ def command(argv, options, *, elf_digests=None):
     if args.timeline is not None and any(args.timeline.resolve() == path.resolve()
                                          for path in (*outputs, args.report) if path):
         ap.error('--timeline requires a separate file')
-    pft_requested = bool(args.pft_calls or args.pft_decoder)
     pft_module_window = None
     if args.module_map is not None or args.pft_map_window is not None:
         if (args.module_map is None or args.pft_map_window is None or args.pft_map_window < 0
@@ -1656,15 +1821,25 @@ def command(argv, options, *, elf_digests=None):
         ap.error('--pft-estimated-time requires --pft-calls or --pft-decoder')
     if args.pft_clock_markers and not args.pft_decoder:
         ap.error('--pft-clock-markers requires --pft-decoder')
+    if args.pft_pa_raw is not None and (not args.pft_decoder or not use_pft_estimated_time or args.module_map):
+        ap.error('--pft-pa-raw requires --pft-decoder and --pft-estimated-time with native archived slices')
     if args.recorded_code and not (args.elf or args.pft_decoder):
         ap.error('--recorded-code requires --elf or --pft-decoder')
     load_start = monotonic()
     with args.input.open('rb') as stream:
-        magic = stream.read(16)
+        header = stream.read(18)
+    magic = header[:16]
+    is_relocatable_obj = (len(header) >= 18 and header.startswith(b'\x7fELF\x01\x01\x01')
+                          and header[16:18] == b'\x01\0')
+    if function_chart_counts and magic.startswith(b'rzrA') and not use_stock_function_range:
+        ap.error('Native function chart counters require --stock-function-range. '
+                 'For whole-capture counters use a stock XML or SQLite export.')
     if args.stock_syscall_ids and not magic.startswith(b'rzrA'):
         ap.error('--stock-syscall-ids requires a native CPU RZR')
     if args.stock_thread_rows and not magic.startswith(b'rzrA'):
         ap.error('--stock-thread-rows requires a native CPU RZR')
+    if args.find_function is not None and not magic.startswith(b'rzrA'):
+        ap.error('--find-function requires a native CPU RZR')
     if args.ult_wait_pa is not None and not magic.startswith(b'rzrA'):
         ap.error('--ult-wait-pa requires a native RZR to establish its PA origin')
     skipped = None
@@ -1672,11 +1847,15 @@ def command(argv, options, *, elf_digests=None):
     warning_report = {} if args.evaluate_warnings else None
     sample_timing = {}
     pft_timeline_calls = [] if args.timeline is not None else None
-    pft_function_bars = [] if args.plot_function is not None else None
+    pft_function_bars = [] if function_bar_query is not None or saved_irq_range else None
     chart_mode = args.function_plot_stock_coordinates
-    chart_graph = {} if (args.stock_function_range or chart_mode == 'irq-clock'
+    chart_graph = {} if ((use_stock_function_range and stock_range_query and not (stock_logical_history or saved_irq_range))
+                         or chart_mode == 'irq-clock'
                          or (chart_mode == 'wait-clock' and args.pft_clock_markers)) else None
     stock_range_records = None
+    stock_logical_range = None
+    return_started_counts = None
+    return_started_source = None
     pft_module_report = {} if pft_module_window is not None else None
     warning_rules, threshold = None, DEFAULT_UTILIZATION_THRESHOLD
     if args.evaluate_warnings and not magic.startswith(b'rzrA'):
@@ -1694,35 +1873,105 @@ def command(argv, options, *, elf_digests=None):
         ap.error('--static-stock-bounds requires a static ELF or SELF XML/SQLite export')
     if args.static_stock_obj_addresses and (not static_input or not (args.xml or args.sqlite)):
         ap.error('--static-stock-obj-addresses requires a static OBJ XML/SQLite export')
-    static_export = {} if args.static_stock_bounds or args.static_stock_obj_addresses else None
+    # Default static SQLite/XML exports to Sony's stock bounds (linked ELF/SELF)
+    # or section-relative OBJ addresses (relocatable ARM OBJ).
+    use_static_stock_obj_addresses = bool(
+        args.static_stock_obj_addresses or (
+            static_input and (args.xml or args.sqlite) and is_relocatable_obj
+            and not args.static_stock_bounds
+            and (not args.elf or Path(args.elf[0]).resolve() == args.input.resolve())
+        )
+    )
+    use_static_stock_bounds = bool(
+        args.static_stock_bounds or (
+            static_input and (args.xml or args.sqlite) and not is_relocatable_obj
+            and not use_static_stock_obj_addresses
+            and importlib.util.find_spec('elftools') is not None
+        )
+    )
+    static_export = {} if use_static_stock_bounds or use_static_stock_obj_addresses else None
     if magic.startswith(b'rzrA'):
         syscalls = schema_catalog(args.syscall_catalog, 'Syscall') if args.syscall_catalog else None
         counters = schema_catalog(args.counter_catalog, 'PerformanceCounter') if args.counter_catalog else None
-        stock_query = args.forward_function if args.stock_function_range else None
-        with TemporaryDirectory(prefix='occam-pft-') if args.pft_decoder else nullcontext() as scratch:
-            calls = ([pft_report(args, scratch, chart_graph=chart_graph, stock_query=stock_query)]
+        stock_query = stock_range_query if use_stock_function_range else None
+        decode_calls = args.pft_decoder and not (stock_logical_history or saved_stock_plot or saved_irq_range)
+        with TemporaryDirectory(prefix='occam-pft-') if decode_calls else nullcontext() as scratch:
+            calls = ([pft_report(args, scratch, chart_graph=chart_graph, stock_query=stock_query,
+                                 function_query=function_bar_query, estimated_time=use_pft_estimated_time)]
                      if scratch is not None else args.pft_calls)
             tables, skipped = read_rzr(args.input, syscalls, calls, args.pft_cpu_hz, perf_counters=counters,
                                        sample_elfs=() if args.pft_decoder or args.drilldown else args.elf,
                                        recorded_code=args.recorded_code,
-                                       pft_estimated_time=args.pft_estimated_time, warning_report=warning_report,
+                                       pft_estimated_time=use_pft_estimated_time, warning_report=warning_report,
                                        utilization_threshold=threshold, warning_settings=warning_rules,
                                        function_catalog=bool(args.rank_functions or args.drilldown),
                                        function_images=images,
                                        pft_window_query=(args.range, pft_window) if pft_window is not None else None,
+                                       pft_window_threads=(args.pid, args.tid, args.include_thread, args.exclude_thread)
+                                       if function_query and thread_filters else None,
                                        sample_timing=sample_timing, elf_digests=elf_digests,
                                        pft_module_window=pft_module_window, pft_module_report=pft_module_report,
                                        pft_timeline_calls=pft_timeline_calls,
                                        thread_plot_details=args.thread_plot_details, pft_function_bars=pft_function_bars,
                                        include_native_modules=bool(args.xml or args.sqlite),
                                        include_native_functions=not (args.elf or args.recorded_code),
-                                       pft_stock_plot=(args.pft_decoder, args.plot_function, chart_mode, chart_graph or {})
+                                       pft_stock_plot=(args.pft_decoder, function_bar_query, chart_mode, chart_graph or {})
                                        if chart_mode else None)
-            if args.stock_function_range:
+            stock_capture = Document(args.input.read_bytes()) if use_stock_function_range else None
+            if return_started_chart:
+                from cpu_timeline import stock_return_started_wait, stock_return_started_window
+
+                chart_pid = args.pid if args.pid is not None else tables['CpuCapture'][0].get('GameProcessId')
+                if chart_pid is not None:
+                    physical_counts = stock_return_started_window(
+                        stock_capture, tables, calls[0], args.pft_decoder, args.range, chart_pid, args.tid)
+                    if physical_counts is not None:
+                        return_started_counts = {symbol: (count, 0, 0) for symbol, count in physical_counts.items()}
+                        return_started_source = 'stock_return_started'
+                    else:
+                        def load_wait_graph(address):
+                            if chart_graph is not None and chart_graph.get('address') == address:
+                                return chart_graph
+                            wait_graph = {}
+                            work = Path(scratch) / 'wait-graph'
+                            work.mkdir()
+                            pft_report(args, work, chart_graph=wait_graph, stock_query=hex(address),
+                                       estimated_time=use_pft_estimated_time)
+                            return wait_graph
+
+                        return_started_counts = stock_return_started_wait(
+                            stock_capture, tables, calls[0], args.pft_decoder, args.range,
+                            chart_pid, args.tid, load_wait_graph)
+                        if return_started_counts is not None:
+                            return_started_source = ('stock_return_started_irq' if any(
+                                row[2] for row in return_started_counts.values()) else 'stock_return_started_wait')
+            if saved_irq_range:
+                from cpu_timeline import stock_saved_irq_range_counts
+
+                chart_pid = args.pid if args.pid is not None else tables['CpuCapture'][0].get('GameProcessId')
+                return_started_counts = stock_saved_irq_range_counts(
+                    stock_capture, tables, calls[0], args.pft_decoder, pft_function_bars, args.function_chart,
+                    args.range, chart_pid, args.tid)
+                if return_started_counts is None:
+                    raise ValueError('Saved stock counters need a verified physical IRQ window and complete child events')
+                return_started_source = 'stock_irq_clipped_counters'
+            elif stock_logical_history:
+                from cpu_hierarchy import stock_logical_selected_records
+                stock_range_records, stock_range_details, stock_logical_range = stock_logical_selected_records(
+                    stock_capture, tables, calls[0], args.pft_decoder, stock_range_query,
+                    args.range, args.pid, include_threads=args.include_thread, exclude_threads=args.exclude_thread)
+            elif use_stock_function_range and return_started_counts is None:
                 from cpu_hierarchy import stock_selected_pft_records
+
+                if not stock_range_query:
+                    raise ValueError('The return-started window needs named call and return edges in one complete '
+                                     'physical slice, a verified blocking wait, or witnessed IRQ resumptions. '
+                                     'Use a named function chart for verified subtree ranges.')
                 stock_range_records, stock_range_details = stock_selected_pft_records(
-                    Document(args.input.read_bytes()), tables, calls[0], args.pft_decoder,
-                    chart_graph['invocations'], args.range, args.pid, args.tid, chart_graph['syscall_intervals'])
+                    stock_capture, tables, calls[0], args.pft_decoder,
+                    chart_graph['invocations'], args.range, args.pid, args.tid, chart_graph['syscall_intervals'],
+                    include_threads=args.include_thread, exclude_threads=args.exclude_thread,
+                    interrupt_pa_ticks=chart_graph.get('interrupt_pa_ticks', {}))
     elif static_input:
         if args.counter_catalog or pft_requested or args.recorded_code:
             ap.error('Counter catalogs and PFT options require native RZR input')
@@ -1732,8 +1981,8 @@ def command(argv, options, *, elf_digests=None):
         tables = read_static(args.input, Path(args.elf[0]) if args.elf else None,
                              include_symbols=(args.static_code is None or bool(args.drilldown or args.rank_functions)
                                               or static_export is not None),
-                             stock_export=static_export if args.static_stock_bounds else None,
-                             stock_obj_export=static_export if args.static_stock_obj_addresses else None)
+                             stock_export=static_export if use_static_stock_bounds else None,
+                             stock_obj_export=static_export if use_static_stock_obj_addresses else None)
         tables.update(ObjectType=indexed_types('ObjectType', OBJECT_TYPES),
                       FrameType=indexed_types('FrameType', CPU_FRAME_TYPES), ThreadIncident=thread_incident_types(),
                       WarningType=list(warning_definitions().values()))
@@ -1766,6 +2015,8 @@ def command(argv, options, *, elf_digests=None):
         ap.error('--plot-ult-yield requires a CPU capture with saved ULT bars')
     if args.plot_marker is not None and 'CpuCapture' not in tables:
         ap.error('--plot-marker requires a recorded CPU capture')
+    if chart_requested and 'CpuCapture' not in tables:
+        ap.error('A collapsed chart requires a recorded CPU capture')
     if args.find_marker is not None and 'CpuCapture' not in tables:
         ap.error('--find-marker requires a recorded CPU capture')
     marker_source = tables
@@ -1794,9 +2045,19 @@ def command(argv, options, *, elf_digests=None):
             hierarchy_skips.update(pft_window['gaps'])
         if stock_range_records is not None:
             hierarchy_tables = dict(tables, FunctionRecord=stock_range_records)
+            if 'stock_thread_ranges' in stock_range_details:
+                # Stock accumulates running time only for the PFT scopes
+                # processed by the selected hierarchy builder.
+                owners = {row['pid'] << 32 | row['tid'] for row in stock_range_details['stock_thread_ranges']}
+                hierarchy_tables['ThreadBar'] = [row for row in tables.get('ThreadBar', ())
+                                                 if row['ProcessThreadId'] in owners]
         hierarchy = hierarchy_report(hierarchy_tables, query, marker=marker_query, reverse=reverse_query,
                                      window=args.range, pid=args.pid, tid=args.tid,
-                                     rebuilt=marker_rebuilt or stock_range_records is not None)
+                                     rebuilt=marker_rebuilt or stock_range_records is not None,
+                                     include_threads=args.include_thread if function_query else (),
+                                     exclude_threads=args.exclude_thread if function_query else (),
+                                     logical_range=pft_window.get('logical_runtime') if pft_window is not None
+                                     else stock_logical_range)
         if marker_query and marker_thread_filter is not None:
             hierarchy['scope']['thread_filter'] = marker_thread_filter
         if pft_window is not None:
@@ -1845,19 +2106,28 @@ def command(argv, options, *, elf_digests=None):
         functions = [row if 'SourceFileName' in row else dict(row, SourceFileName='')
                      for row in export_tables['Function']]
         export_tables = dict(export_tables, Function=functions)
+    # Default Occam SQLite/XML exports to Sony's stock projections for full
+    # Occam schema compliance (empty native fiber labels, stock syscall catalog
+    # fallback, metadata-only thread pruning, and stock CPU XML context layout).
+    # Non-schema-compliant measured uncertainty intervals stay in pft.py only.
+    if magic.startswith(b'rzrA') and (args.xml or args.sqlite):
+        export_tables = stock_fiber_label_projection(export_tables)
     stock_syscalls = None
-    if args.stock_syscall_ids:
+    if magic.startswith(b'rzrA') and (args.xml or args.sqlite) and syscalls is not None and (
+            args.stock_syscall_ids or syscall_schema_id(0) in syscalls):
         export_tables, stock_syscalls = stock_syscall_projection(export_tables, syscalls)
     stock_threads = None
-    if args.stock_thread_rows:
+    if magic.startswith(b'rzrA') and (args.xml or args.sqlite):
         export_tables, stock_threads = stock_thread_projection(export_tables)
+    use_xml_stock_context_bars = bool(
+        args.xml_stock_context_bars or (args.xml is not None and 'CpuCapture' in export_tables))
     if args.xml:
         export_start = monotonic()
         diagnostic(options, f'writing XML to {args.xml}')
         # Construct the entire hierarchy before publishing the output.
         from io import BytesIO
         xml = BytesIO()
-        write_xml(export_tables, xml, stock_context_bars=args.xml_stock_context_bars)
+        write_xml(export_tables, xml, stock_context_bars=use_xml_stock_context_bars)
         with args.xml.open('xb') as output:
             output.write(xml.getvalue())
         phase_time(options, 'export', export_start)
@@ -1868,15 +2138,15 @@ def command(argv, options, *, elf_digests=None):
         phase_time(options, 'export', export_start)
     diagnostic(options, f'loaded {len(tables)} tables containing {sum(map(len, tables.values()))} rows', level=2)
     summary = dict(capture=capture, rows={name: len(export_tables[name]) for name in FIELDS if name in export_tables})
-    if args.xml_stock_context_bars:
+    if use_xml_stock_context_bars:
         summary['xml_stock_context_bars'] = {'omitted_ult_bars': summary['rows'].pop('UltBar', 0)}
     if stock_syscalls is not None:
         summary['stock_syscall_ids'] = stock_syscalls
     if stock_threads is not None:
         summary['stock_thread_rows'] = stock_threads
-    if args.static_stock_bounds:
+    if use_static_stock_bounds:
         summary['static_stock_bounds'] = True
-    if args.static_stock_obj_addresses:
+    if use_static_stock_obj_addresses:
         summary['static_stock_obj_addresses'] = True
     if pft_module_report:
         summary['pft_map_window'] = pft_module_report
@@ -1884,52 +2154,65 @@ def command(argv, options, *, elf_digests=None):
         summary['pc_sampling_timing'] = sample_timing
     if args.summary:
         summary['cpu'] = summarize(tables, args.range, args.pid, args.tid,
-                                   thread_order=args.thread_order or 'runtime')
+                                   thread_order=args.thread_order or 'runtime',
+                                   include_threads=args.include_thread, exclude_threads=args.exclude_thread)
+    pa_origin, raw_waits = None, ()
+    if args.ult_wait_pa is not None:
+        from cpu_timeline import read_ult_waits
+        from pft_maps import native_target_clock
+
+        pa_origin, *_ = native_target_clock(Document(args.input.read_bytes()))
+        raw_waits = read_ult_waits(args.ult_wait_pa)
     if args.timeline is not None:
         from cpu_timeline import export_timeline
 
         summary['timeline'] = export_timeline(args.timeline, tables, args.range, args.pid, args.tid,
                                              pft_calls=pft_timeline_calls, priority_cores=args.timeline_priority_cores,
-                                             stock_priority_cores=args.timeline_stock_priority_cores)
+                                             stock_priority_cores=args.timeline_stock_priority_cores,
+                                             include_threads=args.include_thread, exclude_threads=args.exclude_thread,
+                                             raw_ult_waits=raw_waits, ult_pa_origin=pa_origin)
     if args.find_syscall is not None:
         summary['syscall_search'] = syscall_search(tables, args.find_syscall, args.range, args.pid, args.tid)
     if args.plot_syscall is not None:
         from cpu_timeline import syscall_plot_report
 
         summary['syscall_plot'] = syscall_plot_report(tables, args.plot_syscall, args.range, args.pid, args.tid,
-                                                     order=args.plot_order or 'length')
+                                                     order=args.plot_order or 'length',
+                                                     include_threads=args.include_thread,
+                                                     exclude_threads=args.exclude_thread)
     if args.plot_thread:
         from cpu_timeline import thread_plot_report
 
         summary['thread_plot'] = thread_plot_report(tables, args.range, args.pid, args.tid,
                                                    order=args.plot_order or 'length', details=args.thread_plot_details,
-                                                   core=args.thread_plot_core)
+                                                   core=args.thread_plot_core,
+                                                   include_threads=args.include_thread,
+                                                   exclude_threads=args.exclude_thread)
     if args.plot_function is not None:
         from cpu_timeline import function_plot_report
 
         summary['function_plot'] = function_plot_report(tables, pft_function_bars, args.plot_function,
                                                         args.range, args.pid, args.tid,
                                                         order=args.plot_order or 'length',
-                                                        metric=args.function_plot_metric)
+                                                        metric=args.function_plot_metric,
+                                                        include_threads=args.include_thread,
+                                                        exclude_threads=args.exclude_thread)
     if args.plot_ult_wait is not None:
-        from cpu_timeline import read_ult_waits, ult_wait_plot_report
+        from cpu_timeline import ult_wait_plot_report
 
-        pa_origin, raw_waits = None, ()
-        if args.ult_wait_pa is not None:
-            from pft_maps import native_target_clock
-
-            pa_origin, *_ = native_target_clock(Document(args.input.read_bytes()))
-            raw_waits = read_ult_waits(args.ult_wait_pa)
         summary['ult_wait_plot'] = ult_wait_plot_report(tables, args.plot_ult_wait, args.range, args.pid, args.tid,
                                                        order=args.plot_order or 'length', raw_waits=raw_waits,
-                                                       pa_origin=pa_origin)
+                                                       pa_origin=pa_origin, include_threads=args.include_thread,
+                                                       exclude_threads=args.exclude_thread)
     if args.plot_ult_yield is not None:
         from cpu_markers import ULT_YIELD
         from cpu_timeline import ult_transition_plot_report
 
         summary['ult_yield_plot'] = ult_transition_plot_report(tables, args.plot_ult_yield, args.range, args.pid,
                                                               args.tid, incident=ULT_YIELD,
-                                                              order=args.plot_order or 'length')
+                                                              order=args.plot_order or 'length',
+                                                              include_threads=args.include_thread,
+                                                              exclude_threads=args.exclude_thread)
     if args.plot_marker is not None:
         from cpu_timeline import marker_plot_report
 
@@ -1944,9 +2227,63 @@ def command(argv, options, *, elf_digests=None):
                                                    counters=args.marker_plot_counters)
         if marker_thread_filter is not None:
             summary['marker_plot']['thread_filter'] = marker_thread_filter
+    if chart_requested:
+        from cpu_timeline import function_chart_report, marker_chart_report
+
+        chart_pid = args.pid if args.pid is not None else tables['CpuCapture'][0].get('GameProcessId')
+        if chart_pid is None:
+            ap.error('A collapsed chart requires the recorded game process ID or --pid')
+        if args.function_chart is not None:
+            records = stock_range_records if stock_range_records is not None else tables.get('FunctionRecord')
+            if function_chart_counts and records is None and return_started_counts is None:
+                ap.error('Function chart counters require saved or verified selected function records')
+            report = function_chart_report(tables, pft_function_bars, records, args.function_chart, args.range,
+                                           chart_pid, args.tid, metric=chart_metric, limit=args.limit,
+                                           include_threads=args.include_thread, exclude_threads=args.exclude_thread,
+                                           return_started_counts=return_started_counts,
+                                           logical_scopes=stock_logical_range[0] if stock_logical_range else ())
+            if return_started_counts is not None:
+                report['source'] = return_started_source
+            elif stock_range_records is not None and function_chart_counts:
+                report['source'] = 'stock_right_clipped'
+                if stock_logical_range is not None:
+                    report['logical_scope'] = stock_range_details['stock_logical_scope']
+            elif function_chart_counts:
+                report['source'] = 'saved_function_records'
+            else:
+                report['source'] = 'witnessed_function_bars'
+                if chart_mode is not None:
+                    report['stock_coordinates'] = chart_mode
+            summary['function_chart'] = report
+        else:
+            records, selection_gaps = (), defaultdict(int)
+            if chart_metric in MARKER_CHART_COUNTERS:
+                required = {'UserMarkerBar', 'ThreadBar', 'Process', 'Thread', 'ScheduledObject'}
+                if not required.issubset(marker_source):
+                    ap.error('Marker chart counters require saved marker and scheduler bars with their owners')
+                physical = dict(marker_source, UserMarkerBar=[row for row in marker_source['UserMarkerBar']
+                                                             if row['ScheduledObjectTypeId'] == 3])
+                add_marker_records(physical, selection_gaps, window=marker_window, pid=chart_pid, tid=args.tid)
+                records = physical['UserMarkerRecord']
+            report = marker_chart_report(marker_source, records, args.marker_chart, args.range, chart_pid, args.tid,
+                                         metric=chart_metric, limit=args.limit)
+            if marker_thread_filter is not None:
+                report['thread_filter'] = marker_thread_filter
+            if selection_gaps:
+                report['selection_gaps'] = dict(selection_gaps)
+            summary['marker_chart'] = report
     if args.find_marker is not None:
         summary['marker_search'] = marker_search(tables, args.find_marker, args.range, args.pid, args.tid,
-                                                 args.marker_order or 'time', args.limit)
+                                                 args.marker_order or 'time', args.limit,
+                                                 include_threads=args.include_thread,
+                                                 exclude_threads=args.exclude_thread)
+    if args.find_function is not None:
+        from cpu_timeline import function_search_report
+
+        summary['function_search'] = function_search_report(tables, pft_function_bars, args.find_function, args.range,
+                                                            args.pid, args.tid, limit=args.limit,
+                                                            include_threads=args.include_thread,
+                                                            exclude_threads=args.exclude_thread)
     if warning_report is not None:
         summary['warning_evaluation'] = warning_report
     if hierarchy is not None:
@@ -1966,11 +2303,12 @@ def command(argv, options, *, elf_digests=None):
         diagnostic(options, f'writing selected rows to {args.report}')
         write_view_report(args.report, summary, disassemble=args.disassemble)
     requested_report = (args.summary or args.timeline is not None
-                        or args.find_syscall is not None or args.find_marker is not None or args.plot_syscall is not None
+                        or args.find_syscall is not None or args.find_marker is not None
+                        or args.find_function is not None or args.plot_syscall is not None
                         or args.plot_thread or args.plot_marker is not None or args.plot_ult_wait is not None
                         or args.plot_ult_yield is not None
                         or args.plot_function is not None
-                        or warning_report is not None or hierarchy is not None or ranking is not None
+                        or chart_requested or warning_report is not None or hierarchy is not None or ranking is not None
                         or markers is not None or drilldown is not None or args.static_code is not None)
     if not options.quiet or requested_report or not (args.xml or args.sqlite):
         print(json.dumps(summary, indent=2))

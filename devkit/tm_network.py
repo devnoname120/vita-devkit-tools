@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Discover PSP2 Target Manager hosts and connect to a network DevKit unit."""
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
 import json
 import math
@@ -12,10 +14,12 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import sqlite3
 import socket
 import struct
 import sys
+import tempfile
 import termios
 from threading import Lock
 import time
@@ -30,6 +34,7 @@ from devkit_console import (LOCK_SCREEN_OPERATIONS, LinkLost, NODE_CP, POWER_COD
                             lock_screen_steps, packets, power_name)
 from event_host import HOST_PROVIDER, host_schema
 from process_snapshot import parse_processes, pid_or_name, socket_pid
+from sdk_host_events import sdk_host_event_viewer, sdk_host_query_errors
 from title_lifecycle import validate_client
 from tm_diagnostics import (EMULATION_INTERFACES, EMULATION_PRESETS, EMULATION_SIZE, INTERFACES,
                             NetworkDiagnostics, emulation_report, read_sdk_emulation, sdk_emulation_yaml)
@@ -37,6 +42,7 @@ from tm_targets import HARDWARE_ID, TargetRegistry, select_target_list
 
 
 PORT = 8540
+TARGET_MANAGER_PRODUCT_VERSION = (0, 1, 0, 0)
 HELLO = struct.Struct('>16I')
 HELLO_MAGIC = 0x15a3f8e1
 NETMP = 0x1000
@@ -73,11 +79,13 @@ USB_LINK_INFO = struct.Struct('<III4Q')
 USB_FULL_SPEED = 1
 USB_NO_DRIVER_INFO = 0x40000000
 USB_NO_DEVICE = 0x80000000
-CP_ACTIONS = ('properties', 'software-info', 'setting', 'settings', 'settings-layout',
+CP_ACTIONS = ('properties', 'software-info', 'activation-key', 'setting', 'settings', 'settings-layout',
               'set-setting', 'settings-resync')
 CP_QUEUE_ACTIONS = ('cp-status', 'cp-commands', 'cp-busy', 'cp-cancel-current', 'cp-cancel-client')
 LOG_LEVELS = ('none', 'error', 'warning', 'service', 'info', 'internal', 'max')
 POWER_STARTED, POWER_COMPLETE, POWER_PROGRESS, POWER_FAILED = range(4)
+ACTIVATION_TIMEOUT = 60.0
+POWER_TRANSITION_TIMEOUT = 60.0
 # Stock ConnectForNotifications maps TSMP 4/1 states to a completed callback.
 INITIAL_POWER_SUBJECTS = {0: 0x80, 1: 0x80000000, 0x100: 0, 0x200: 0x81}
 POWER_FINAL_STATE = {
@@ -165,6 +173,29 @@ def read_properties(payload):
         entry, position = read_property(payload, position)
         entries.append(entry)
     return entries, payload[position:]
+
+
+def format_activation_key(key):
+    if len(key) != 20:
+        raise ValueError('An activation key must contain exactly 20 bytes')
+    return '-'.join(key[offset:offset + 4].hex() for offset in range(0, len(key), 4))
+
+
+def property_hardware_id(entries, unit):
+    for entry in entries:
+        if entry['name'] == 'CPID' and entry['type'] == 1 and len(entry['value']) == 32:
+            # Target Manager displays the 16-byte property in reverse order.
+            return bytes.fromhex(entry['value'])[::-1].hex()
+    raise ValueError(f'DevKit unit {unit:#x} did not return a 16-byte CPID')
+
+
+def activation_file_payload(native_path):
+    prefix = 'host0:/'
+    relative = native_path[len(prefix):]
+    if (not native_path.startswith(prefix) or any(part in ('', '.', '..') for part in relative.split('/'))
+            or any(char in relative for char in ('\x00', '\\', ':'))):
+        raise ValueError('Activation requires a file path within host0:/')
+    return encode_string(native_path)
 
 
 def setting_payload(name, kind, value):
@@ -598,16 +629,18 @@ def discover_registered_inventory(registry, hosts, port, timeout, *, connections
     return inventory
 
 
+def inventory_row(endpoint, unit):
+    unknown = '<unknown>'
+    manager = endpoint.get('network_manager_version', {}).get('version', unknown)
+    version = unit.get('sdk_version', 0)
+    return (unit.get('hardware_id', unknown), unit.get('name', unknown), endpoint['host'],
+            unit.get('connection_info', unknown), manager, unit.get('cp_version', {}).get('package', unknown),
+            f'{version >> 24:x}.{(version >> 12) & 0xfff:03x}')
+
+
 def inventory_table(inventory):
     rows = [('HardwareId', 'Name', 'Host', 'ConnectionInfo', 'NetMgr', 'CP', 'Kernel')]
-    unknown = '<unknown>'
-    for endpoint in inventory:
-        manager = endpoint.get('network_manager_version', {}).get('version', unknown)
-        for unit in endpoint['units']:
-            version = unit.get('sdk_version', 0)
-            rows.append((unit.get('hardware_id', unknown), unit.get('name', unknown), endpoint['host'],
-                         unit.get('connection_info', unknown), manager, unit.get('cp_version', {}).get('package', unknown),
-                         f'{version >> 24:x}.{(version >> 12) & 0xfff:03x}'))
+    rows.extend(inventory_row(endpoint, unit) for endpoint in inventory for unit in endpoint['units'])
     if len(rows) == 1:
         return ''
     return stock_table(rows)
@@ -659,6 +692,12 @@ def inventory_target(inventory, hardware_id):
     return candidates.pop()
 
 
+def verify_inventory_registration(host, port, unit, hardware_id, timeout, *, name=None):
+    with NetworkLink(host, port, timeout) as link:
+        unit = link.registered_unit(hardware_id, unit)
+        return dict(hardware_id=hardware_id, name=name, host=link.host, port=link.port, unit=unit)
+
+
 def software_versions(entries):
     words = {entry['name']: entry['value'] for entry in entries if entry['type'] == 0}
     versions = {}
@@ -677,12 +716,18 @@ def software_versions(entries):
     return versions
 
 
-def target_sessions(sockets, timeout, *, details=False):
+def target_sessions(sockets, timeout, *, details=False, transport=False):
     from deci4p_client import connect
 
     sessions = {}
     for path in sockets:
-        sock, reply = connect(path, 'target-session details' if details else 'target-session', timeout)
+        command = 'target-session transport' if transport else 'target-session details' if details else 'target-session'
+        try:
+            sock, reply = connect(path, command, timeout)
+        except ValueError as error:
+            if not transport or not str(error).startswith('error commands:'):
+                raise
+            sock, reply = connect(path, 'target-session', timeout)
         with sock:
             session = json.loads(reply[3:])
         if isinstance(session, dict):
@@ -697,13 +742,14 @@ def monitor_target_session(path, timeout, seconds, emit, *, event_viewer=False, 
 
 
 @contextmanager
-def monitor_connection(path, session, timeout, *, event_viewer=False):
+def monitor_connection(path, session, timeout, *, event_viewer=False, lifecycle=False):
     from deci4p_client import subscribe, subscribe_event_viewer
 
     if not {'host', 'port', 'unit'} <= session.keys():
         raise ValueError('The active DevKit session did not report its endpoint and unit')
-    debug, initial = (subscribe_event_viewer(path, timeout) if event_viewer
-                      else (subscribe(path, 'monitor', timeout), ()))
+    options = dict(lifecycle=True) if lifecycle else {}
+    debug, initial = (subscribe_event_viewer(path, timeout, **options) if event_viewer
+                      else (subscribe(path, 'monitor', timeout, **options), ()))
     with debug, NetworkLink(session['host'], session['port'], timeout) as cp:
         cp.connect_notifications(session['unit'], protocols=(), hardware_id=session['hardware_id'])
         if cp.unit != session['unit']:
@@ -723,6 +769,36 @@ def monitor_connection_state(link, session):
         return None
     return dict(kind='target_connection_state', source='query', unit=link.unit,
                 connection_state='connected', client=client, connection_info=connection_info(registrations))
+
+
+def target_connection_callbacks(unit, level, *, source='query', connection_info=None):
+    row = dict(kind='target_connection_callback', unit=unit, source=source)
+    if level == 0:
+        yield dict(row, callback='OnDisconnect')
+    elif level == 3:
+        yield dict(row, callback='OnConnect')
+        yield dict(row, callback='OnConnected', connection_info=connection_info)
+
+
+def monitor_saved_targets(registry, selectors):
+    """Stock Monitor resolves each selector by hardware ID before trying a name."""
+    roster = registry.targets()
+    selected = {}
+    for selector in selectors:
+        if not selector:
+            candidates = [target for target in roster if target['is_default']]
+        else:
+            key = selector.casefold()
+            candidates = [target for target in roster if target['hardware_id'] == key]
+            if not candidates:
+                candidates = [target for target in roster if key in (
+                    target['name'].casefold(), (target.get('cached_name') or '').casefold())]
+        if len(candidates) == 1:
+            target, = candidates
+            selected.setdefault(target['hardware_id'], target)
+        elif selector:
+            print(f'Skipping invalid target: {selector}', file=sys.stderr)
+    return tuple(selected.values())
 
 
 def journal_records(log):
@@ -752,10 +828,24 @@ def relay_presence_events(log):
             yield event
 
 
-def relay_session_events(log):
+def owner_transport_key(row):
+    endpoints = row.get('relay_endpoint'), row.get('owner_peer')
+    if not all(isinstance(address, (tuple, list)) and len(address) == 2
+               and isinstance(address[0], str) and address[0]
+               and type(address[1]) is int and 0 < address[1] <= 0xffff for address in endpoints):
+        return None
+    return tuple(endpoints[0]), tuple(endpoints[1])
+
+
+def relay_session_events(log, *, connection_callbacks=False):
     clients = ('client_connected', 'client_disconnected')
-    for event in relay_journal_events(log, ('unit_selected', 'unit_released', *clients)):
-        if (isinstance(event.get('peer'), str) and event['peer']
+    lifecycle = ('owner_session_opened', 'owner_connection_demoted') if connection_callbacks else ()
+    for event in relay_journal_events(log, ('unit_selected', 'unit_released', *clients, *lifecycle)):
+        if event['kind'] in lifecycle:
+            if (isinstance(event.get('client'), str) and event['client'] and owner_transport_key(event) is not None
+                    and (event['kind'] == 'owner_session_opened' or event.get('operation') in ('disconnect', 'unregister'))):
+                yield event
+        elif (isinstance(event.get('peer'), str) and event['peer']
                 and (event['kind'] not in clients or isinstance(event.get('client'), str))):
             yield event
 
@@ -811,6 +901,26 @@ def loading_progress_events(log, loading_id):
             yield row
 
 
+def power_fallback_events(log):
+    for event in journal_records(log):
+        if (event.get('kind') != 'target_forced_power_off' or event.get('operation') != 'off'
+                or not all(type(event.get(key)) is int and event[key] >= 0
+                           for key in ('utc_us', 'time_monotonic_ns'))):
+            continue
+        source = event.get('source')
+        if source == 'session':
+            if ('hardware_id' not in event and 'unit' not in event and event.get('fallback') == 'force-off'
+                    and event.get('reason') == 'graceful_off_not_confirmed'):
+                yield event
+        elif source == 'target_manager':
+            identity = event.get('hardware_id')
+            if (isinstance(identity, str) and HARDWARE_ID.fullmatch(identity) and event.get('fallback') == 'syscon-off'
+                    and event.get('reason') in ('graceful_off_failed', 'graceful_off_timeout')
+                    and all(type(event.get(key)) is int and 0 <= event[key] <= 0xffffffff
+                            for key in ('unit', 'request_tag'))):
+                yield event
+
+
 def server_progress_events(log):
     for event in journal_records(log):
         kind, percent = event.get('kind'), event.get('percent')
@@ -844,18 +954,26 @@ def server_progress_events(log):
 def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False, registry=None, filter_events=None,
                             follow_registered=False, relay_presence=None, relay_session=None, schema_events=None,
                             query_error_events=None, server_progress_log=None, progress_registry=None,
-                            name_registry=None, loading_events=None, callback_events=None):
-    multiple = len(paths) > 1
+                            name_registry=None, loading_events=None, callback_events=None, sdk_query_errors=None,
+                            sdk_callbacks=None, passive_selectors=None, restrict_initial_owners=False,
+                            connection_callbacks=False, power_events=None):
+    passive = passive_selectors is not None
     key = sys.stdin.fileno() if seconds is None and sys.stdin.isatty() else None
     if follow_registered and registry is None:
         raise ValueError('Registry following needs a target registry')
-    if follow_registered and filter_events is not None:
-        raise ValueError('Event Viewer filter advice needs a fixed owner socket')
     after = registry.last_event_sequence() if registry is not None else None
+    # Take the event cursor before resolving the initial roster so additions
+    # between those reads still reach the follow observer.
+    if passive:
+        name_registry = name_registry or registry or TargetRegistry()
+        passive_targets = monitor_saved_targets(name_registry, passive_selectors)
+    else:
+        passive_targets = ()
+    multiple = len(paths) + len(passive_targets) > 1
     progress_after = progress_registry.last_discovery_progress_sequence() if progress_registry is not None else None
     filter_after = None
     if filter_events is not None:
-        if len(paths) != 1:
+        if len(paths) != 1 and not restrict_initial_owners:
             raise ValueError('Event Viewer filter monitoring needs one owned SOCKET')
         filter_state, filter_target = filter_events
         filter_after = filter_state.get(filter_target)['revision']
@@ -863,7 +981,8 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
     observer_errors = (LinkLost, OSError, ValueError, struct.error)
 
     def write(event, identity=None, unit=None):
-        if (multiple or follow_registered) and identity is not None:
+        if identity is not None and (passive or multiple or follow_registered
+                                     or event.get('kind') == 'target_connection_callback'):
             event = dict(event, hardware_id=identity)
             event.setdefault('unit', unit)
         with output:
@@ -879,8 +998,12 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
             write(dict(kind='event_viewer_schema', source='host', title_id=HOST_PROVIDER,
                        xml=host_schema(), hardware_id=identity, unit=unit))
 
-    def read_cp(cp, identity, stop, duration):
+    def read_cp(cp, identity, stop, duration, *, known_schemas):
         options = dict(stop_fd=stop.fileno(), event_viewer=event_viewer)
+        if connection_callbacks:
+            options['connection_callbacks'] = True
+        if event_viewer:
+            options['refresh_schema'] = True
         if name_registry is not None:
             try:
                 registered = name_registry.get(identity)
@@ -890,11 +1013,18 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                 if registered['hardware_id'] == identity and registered.get('cached_name'):
                     options['cached_name'] = registered['cached_name']
         for event in cp.target_events(duration, **options):
+            if (event.get('kind') == 'target_power' and event.get('subject') == 0
+                    and event.get('phase') == POWER_COMPLETE):
+                known_schemas.clear()
+            if (is_event_viewer_schema(event, ('query',))
+                    and known_schemas.get(event['title_id']) == event['xml']):
+                continue
             write(event, identity, cp.unit)
 
     journals = [(log, records) for log, records in (
-        (relay_presence, relay_presence_events), (relay_session, relay_session_events),
-        (server_progress_log, server_progress_events)) if log is not None]
+        (relay_presence, relay_presence_events),
+        (relay_session, partial(relay_session_events, connection_callbacks=connection_callbacks)),
+        (server_progress_log, server_progress_events), (power_events, power_fallback_events)) if log is not None]
     for source, records in ((schema_events, event_viewer_query_schemas),
                             (query_error_events, event_viewer_query_errors),
                             (callback_events, event_viewer_callbacks)):
@@ -904,15 +1034,38 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
     if loading_events is not None:
         log, loading_id = loading_events
         journals.append((log, partial(loading_progress_events, loading_id=loading_id)))
+    for source, reader in ((sdk_query_errors, sdk_host_query_errors), (sdk_callbacks, sdk_host_event_viewer)):
+        if source is not None:
+            log, target_id = source
+            journals.append((log, partial(reader, target_id=target_id, follow=True)))
+
+    owners_by_transport = {}
 
     def write_journal_events():
         for log, records in journals:
             for event in records(log):
-                write(event)
+                kind = event['kind']
+                if kind == 'owner_session_opened':
+                    # A new connection can reuse a closed peer address and port.
+                    owners_by_transport.pop(owner_transport_key(event), None)
+                elif kind == 'owner_connection_demoted':
+                    binding = owner_transport_key(event)
+                    identity = event.get('hardware_id')
+                    if (owners_by_transport.get(binding) == (identity, event['unit'], event['client'])
+                            and identity in targets):
+                        del owners_by_transport[binding]
+                        for callback in target_connection_callbacks(event['unit'], 0, source='owner_release'):
+                            write(callback, identity, event['unit'])
+                elif kind == 'target_forced_power_off' and 'hardware_id' in event:
+                    target = targets.get(event['hardware_id'])
+                    if target is not None and target[2].unit == event['unit']:
+                        write(event)
+                else:
+                    write(event)
 
     with ExitStack() as connections:
         targets = {}
-        selected = set()
+        schema_snapshots = {}
 
         def close_targets():
             with ExitStack() as remaining:
@@ -924,38 +1077,78 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
         def open_observer(path, eligible):
             identity = None
             try:
-                sessions = target_sessions((path,), timeout)
+                request = dict(transport=True) if relay_session is not None and connection_callbacks else {}
+                sessions = target_sessions((path,), timeout, **request)
                 if not sessions:
                     raise ValueError('Monitor requires an active debug host opened with a registered target')
                 identity, sessions_for_target = next(iter(sessions.items()))
-                if identity in selected or (eligible is not None and identity not in eligible):
+                if identity in targets or (eligible is not None and identity not in eligible):
                     return None
                 with ExitStack() as scope:
                     session = sessions_for_target[0]
                     options = dict(event_viewer=True) if event_viewer else {}
+                    binding = owner_transport_key(session) if request else None
+                    if binding is not None:
+                        options['lifecycle'] = True
                     debug, cp, initial = scope.enter_context(
                         monitor_connection(path, session, timeout, **options))
                     if current := monitor_connection_state(cp, session):
-                        write(current, identity, cp.unit)
+                        if connection_callbacks:
+                            for event in target_connection_callbacks(cp.unit, 3, connection_info=current['connection_info']):
+                                write(event, identity, cp.unit)
+                        else:
+                            write(current, identity, cp.unit)
+                    if event_viewer:
+                        schema_snapshots[identity] = {
+                            event['title_id']: event['xml'] for event in initial
+                            if event.get('unit') == cp.unit
+                            and is_event_viewer_schema(event, ('cached_notification',))
+                        }
                     for event in initial:
                         write_debug_event(event, identity, cp.unit)
-                    targets[debug] = (path, identity, cp, scope.pop_all())
+                    targets[identity] = (path, debug, cp, scope.pop_all())
+                    if current and binding is not None:
+                        owners_by_transport[binding] = identity, cp.unit, session['client']
             except observer_errors as error:
                 if not multiple and not follow_registered:
                     raise
                 if not follow_registered or identity is not None:
                     print(f'Skipping monitor socket {path}: {error}', file=sys.stderr, flush=True)
                 return None
-            selected.add(identity)
-            return debug
+            return identity
 
-        eligible = {row['hardware_id'] for row in registry.targets()} if follow_registered else None
+        def open_passive(target):
+            identity = target['hardware_id']
+            if identity in targets:
+                return None
+            label = target.get('cached_name') or target['name'] or identity
+            try:
+                with ExitStack() as scope:
+                    cp = scope.enter_context(NetworkLink(target['host'], target['port'], timeout))
+                    cp.connect_notifications(target['unit'], protocols=(), hardware_id=identity)
+                    targets[identity] = (label, None, cp, scope.pop_all())
+            except observer_errors as error:
+                if not multiple and not follow_registered:
+                    raise
+                print(f'Skipping monitor target {label}: {error}', file=sys.stderr, flush=True)
+                return None
+            return identity
+
+        if restrict_initial_owners:
+            eligible = {row['hardware_id'] for row in passive_targets}
+        else:
+            eligible = {row['hardware_id'] for row in registry.targets()} if follow_registered else None
         for path in paths:
             open_observer(path, eligible)
+        for target in passive_targets:
+            open_passive(target)
         if not targets and not follow_registered:
-            raise ValueError('No active registered debug hosts to monitor')
+            raise ValueError('No registered targets to monitor' if passive else 'No active registered debug hosts to monitor')
         if filter_after is not None:
-            _, filter_identity, filter_cp, _ = next(iter(targets.values()))
+            owned = [(identity, cp) for identity, (_, debug, cp, _) in targets.items() if debug is not None]
+            if len(owned) != 1:
+                raise ValueError('Event Viewer filter monitoring needs one owned SOCKET')
+            filter_identity, filter_cp = owned[0]
 
         def write_filter_events():
             nonlocal filter_after
@@ -963,40 +1156,47 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                 write(dict(event, hardware_id=filter_identity, unit=filter_cp.unit))
                 filter_after = event['revision']
 
+        # Following the registry can attach more passive targets than the initial roster.
+        workers = sys.maxsize if passive and follow_registered else max(1, len(targets), len(paths))
         with (single_key_input() if key is not None else nullcontext(),
-              ThreadPoolExecutor(max_workers=max(1, len(paths))) as reader):
+              ThreadPoolExecutor(max_workers=workers) as reader):
             operations = {}
             pending_lines = {}
             completed = 0
             deadline = time.monotonic() + seconds if follow_registered and seconds is not None else None
 
-            def start_observer(debug):
-                _, identity, cp, scope = targets[debug]
+            def start_observer(identity):
+                _, debug, cp, scope = targets[identity]
                 stop_read, stop_write = socket.socketpair()
                 scope.enter_context(stop_read)
                 scope.enter_context(stop_write)
                 duration = seconds if deadline is None else max(0, deadline - time.monotonic())
                 try:
-                    operations[debug] = (stop_write, reader.submit(read_cp, cp, identity, stop_read, duration))
+                    task = reader.submit(read_cp, cp, identity, stop_read, duration,
+                                         known_schemas=schema_snapshots.pop(identity, {}))
+                    operations[identity] = stop_write, task
                 except BaseException:
                     stop_write.close()
                     raise
-                pending_lines[debug] = b''
+                if debug is not None:
+                    pending_lines[debug] = identity, b''
 
             def add_registered(identity):
-                if identity in selected or not registry.targets(hardware_id_pattern=identity):
+                if identity in targets or not (matches := registry.targets(hardware_id_pattern=identity)):
                     return
                 active_paths = {path for path, _, _, _ in targets.values()}
                 for path in paths:
-                    if path not in active_paths and (debug := open_observer(path, {identity})) is not None:
-                        start_observer(debug)
+                    if path not in active_paths and open_observer(path, {identity}) is not None:
+                        start_observer(identity)
                         return
+                if passive and open_passive(matches[0]) is not None:
+                    start_observer(identity)
 
             if key is not None:
                 print('Press any key to end...', file=sys.stderr, flush=True)
             try:
-                for debug in targets:
-                    start_observer(debug)
+                for identity in targets:
+                    start_observer(identity)
                 next_local_poll = time.monotonic()
                 while operations or follow_registered:
                     delay = .1 if deadline is None else min(.1, deadline - time.monotonic())
@@ -1008,11 +1208,13 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                         os.read(key, 1)
                         return
                     for debug in ready:
-                        path, identity, cp, _ = targets[debug]
+                        identity, pending = pending_lines[debug]
+                        path, _, cp, _ = targets[identity]
                         try:
                             chunk = debug.recv(65536)
                             if chunk:
-                                *lines, pending_lines[debug] = (pending_lines[debug] + chunk).split(b'\n')
+                                *lines, pending = (pending + chunk).split(b'\n')
+                                pending_lines[debug] = identity, pending
                                 for line in lines:
                                     write_debug_event(json.loads(line), identity, cp.unit)
                                 continue
@@ -1021,7 +1223,11 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                                 raise
                             print(f'Monitor socket {path}: {error}', file=sys.stderr, flush=True)
                         del pending_lines[debug]
-                        operations[debug][0].close()
+                        debug.close()
+                        # The local event subscription can close independently
+                        # of the verified target transport being observed.
+                        if not connection_callbacks:
+                            operations[identity][0].close()
                     if ((after is not None or filter_after is not None or progress_after is not None or journals)
                             and time.monotonic() >= next_local_poll):
                         if after is not None:
@@ -1039,14 +1245,17 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                             write_filter_events()
                         write_journal_events()
                         next_local_poll = time.monotonic() + .1
-                    for debug, (stop_write, task) in tuple(operations.items()):
+                    for identity, (stop_write, task) in tuple(operations.items()):
                         if task.done():
-                            path, identity, cp, scope = targets.pop(debug)
-                            selected.discard(identity)
-                            del operations[debug]
+                            path, debug, cp, scope = targets.pop(identity)
+                            for binding, (owner, _, _) in tuple(owners_by_transport.items()):
+                                if owner == identity:
+                                    del owners_by_transport[binding]
+                            del operations[identity]
                             pending_lines.pop(debug, None)
                             stop_write.close()
-                            debug.close()
+                            if debug is not None:
+                                debug.close()
                             try:
                                 try:
                                     task.result()
@@ -1077,6 +1286,14 @@ def attach_target_sessions(report, sessions):
         report.update(connection_state='connected', connection_state_code=CONNECTION_CONNECTED,
                       connection_sessions=active)
     return report
+
+
+def force_disconnect_registered(target, timeout=5):
+    """Evict peers on one registered CPID and release the temporary connection."""
+    with NetworkLink(target['host'], target['port'], timeout) as link:
+        link.connect(hardware_id=target['hardware_id'])
+        link.force_disconnect_other_clients()
+        return link.unit
 
 
 def registered_target_state(target, timeout, sessions=None):
@@ -1259,6 +1476,19 @@ class CpQueries:
         payload = self.tsmp(3, 4 if runtime else 0, unit, data=data)
         return read_properties(payload)
 
+    def hardware_id(self, unit):
+        entries, _ = self.properties(['CPID'], unit=unit)
+        return property_hardware_id(entries, unit)
+
+    def activation_key(self, unit=None):
+        rows, _ = self.properties(['ActivationKey'], unit=unit)
+        if len(rows) != 1 or rows[0]['name'] != 'ActivationKey' or rows[0]['type'] != 1:
+            raise ValueError('DevKit did not return the requested binary ActivationKey property')
+        key = bytes.fromhex(rows[0]['value'])
+        if len(key) != 20:
+            raise ValueError('Invalid DevKit ActivationKey length')
+        return key
+
     def sdk_version(self, unit=None):
         rows, _ = self.properties(['SdkVersion'], runtime=True, unit=unit)
         for row in rows:
@@ -1296,6 +1526,17 @@ class CpQueries:
     def settings_layout(self, unit=None):
         unit = self.choose_unit(self.unit if unit is None else unit)
         return read_settings_layout(self.tsmp(5, 8, unit))
+
+
+def target_nickname(link, unit, nickname=None):
+    notices = None if nickname is None else link.set_setting(TARGET_NAME, 2, nickname, unit)
+    setting = link.setting(TARGET_NAME, unit=unit)
+    if setting['type'] != 2:
+        raise ValueError('The DevKit name is not a string setting')
+    current = setting['value']
+    if nickname is not None and current != nickname:
+        raise ValueError(f'DevKit did not confirm the requested nickname: {current!r}')
+    return current, notices
 
 
 class NetworkLink(CpQueries):
@@ -1338,9 +1579,7 @@ class NetworkLink(CpQueries):
         return self.socket.fileno()
 
     def network_manager_version(self):
-        # The SDK reads the big-endian word at greeting offset 16.
-        raw = self.hello[2]
-        return dict(raw=raw, version=format_version(raw))
+        return greeting_version(self.hello)
 
     def recv(self, size):
         return self.socket.recv(size)
@@ -1348,21 +1587,24 @@ class NetworkLink(CpQueries):
     def sendall(self, data):
         self.socket.sendall(data)
 
-    def replies(self, request, protocol, matches, keep_packets):
+    def replies(self, request, protocol, matches, keep_packets, *, keep_reply=False):
         self.socket.settimeout(self.timeout)
         self.socket.sendall(request)
         deadline = time.monotonic() + self.timeout
         pending_bytes = 0
         while True:
-            header, _, _, received, payload = read_packet(self.socket, deadline)
-            if received == protocol and matches(payload):
-                yield payload
-            elif keep_packets and (received not in (TSMP, NETMP)
-                                   or (received == TSMP and payload[:2] in CP_NOTIFICATION_CODES)):
+            header, source, destination, received, payload = read_packet(self.socket, deadline)
+            matched = received == protocol and matches(payload)
+            preserve = keep_reply if matched else keep_packets and (
+                received not in (TSMP, NETMP) or received == TSMP and (payload[:2] in CP_NOTIFICATION_CODES
+                    or (source, destination, payload[:2]) == (0, MANAGEMENT_NODE, b'\x06\x00')))
+            if preserve:
                 pending_bytes += len(header) + len(payload)
                 if pending_bytes > PACKET_MAX * 64:
                     raise ValueError('Too many target packets while opening the SDK TCP connection')
                 self.pending.append(header + payload)
+            if matched:
+                yield payload
 
     def exchange(self, request, protocol, matches, keep_packets):
         return next(self.replies(request, protocol, matches, keep_packets))
@@ -1374,9 +1616,11 @@ class NetworkLink(CpQueries):
                              lambda payload: len(payload) >= len(expected) + WORD.size and payload.startswith(expected),
                              keep_packets=False)
 
-    def tsmp(self, kind, code, unit=0, *, data=b'', keep_packets=True, settings_notices=None, request_tag=None):
+    def tsmp(self, kind, code, unit=0, *, data=b'', keep_packets=True, settings_notices=None, request_tag=None,
+             keep_reply=False):
         tag = self.tag if request_tag is None else request_tag
         self.tag = (tag + 1) & 0xffffffff
+        addressed = kind == 5 or (kind, code) == (7, 4)
 
         def matches(payload):
             if len(payload) < TSMP_HEADER.size:
@@ -1385,14 +1629,15 @@ class NetworkLink(CpQueries):
             if settings_notices is not None and reply_unit == unit and payload[:2] in SETTING_CHANGE_CODES:
                 settings_notices.extend(setting_notifications(payload))
             return ((reply_kind, reply_code, reply_tag) == (kind, code + 1, tag)
-                    and (kind != 5 or reply_unit == unit))
+                    and (not addressed or reply_unit == unit))
 
         request = unit_packet(kind, code, unit, tag, data)
         if (kind, code) == (5, 8):
             parts = settings_layout_packets(self.replies(request, TSMP, matches, keep_packets), unit, tag)
             return b''.join(part[TSMP_HEADER.size:] for part in parts)
         if (kind, code) == (7, 4):
-            parts = tsmp_reply_fragments(self.replies(request, TSMP, matches, keep_packets), 7, 5, unit, tag)
+            options = dict(keep_reply=True) if keep_reply else {}
+            parts = tsmp_reply_fragments(self.replies(request, TSMP, matches, keep_packets, **options), 7, 5, unit, tag)
             return b''.join(part[TSMP_HEADER.size:] for part in parts)
         return self.exchange(request, TSMP, matches, keep_packets)[TSMP_HEADER.size:]
 
@@ -1421,14 +1666,6 @@ class NetworkLink(CpQueries):
             detail = ', '.join(f'{u:#x}' for u in units)
             raise ValueError(f'Select one DevKit unit from {detail}' if detail else 'No DevKit units are attached')
         return units[0]
-
-    def hardware_id(self, unit):
-        entries, _ = self.properties(['CPID'], unit=unit)
-        for entry in entries:
-            if entry['name'] == 'CPID' and entry['type'] == 1 and len(entry['value']) == 32:
-                # Target Manager displays the 16-byte property in reverse order.
-                return bytes.fromhex(entry['value'])[::-1].hex()
-        raise ValueError(f'DevKit unit {unit:#x} did not return a 16-byte CPID')
 
     def registered_unit(self, hardware_id, preferred=None):
         units = self.units()
@@ -1526,11 +1763,12 @@ class NetworkLink(CpQueries):
     def notification_packets(self, seconds, *, stop_fd=None):
         deadline = None if seconds is None else time.monotonic() + seconds
         readers = [self.socket] if stop_fd is None else [self.socket, stop_fd]
-        while self.pending:
-            frame = self.pending.pop(0)
-            _, source, destination, protocol, _ = HEADER.unpack_from(frame)
-            yield frame[:HEADER.size], source, destination, protocol, frame[HEADER.size:]
-        while deadline is None or (remaining := deadline - time.monotonic()) > 0:
+        while self.pending or deadline is None or (remaining := deadline - time.monotonic()) > 0:
+            if self.pending:
+                frame = self.pending.pop(0)
+                _, source, destination, protocol, _ = HEADER.unpack_from(frame)
+                yield frame[:HEADER.size], source, destination, protocol, frame[HEADER.size:]
+                continue
             ready = select.select(readers, [], [], None if deadline is None else remaining)[0]
             if stop_fd is not None and stop_fd in ready:
                 os.read(stop_fd, 1)
@@ -1581,7 +1819,27 @@ class NetworkLink(CpQueries):
                 return name, 'query'
         return None
 
-    def target_events(self, seconds, *, stop_fd=None, event_viewer=False, cached_name=None):
+    def request_event_viewer_schemas(self):
+        from event_capture import EventViewerSchemaRefresh, SCHEMA_QUERY
+
+        refresh = EventViewerSchemaRefresh(self.tag)
+        # Keep reply fragments in the same FIFO as intervening notices.
+        with suppress(TimeoutError, socket.timeout):
+            self.tsmp(7, 4, self.unit, data=SCHEMA_QUERY, keep_reply=True)
+        return refresh
+
+    def target_events(self, seconds, *, stop_fd=None, event_viewer=False, cached_name=None, refresh_schema=False,
+                      connection_callbacks=False):
+        try:
+            yield from self._target_events(seconds, stop_fd=stop_fd, event_viewer=event_viewer,
+                                           cached_name=cached_name, refresh_schema=refresh_schema,
+                                           connection_callbacks=connection_callbacks)
+        except ConnectionError:
+            if connection_callbacks:
+                yield from target_connection_callbacks(self.unit, 0, source='transport')
+            raise
+
+    def _target_events(self, seconds, *, stop_fd, event_viewer, cached_name, refresh_schema, connection_callbacks):
         if event_viewer:
             from event_capture import monitor_event_viewer
 
@@ -1605,24 +1863,42 @@ class NetworkLink(CpQueries):
             yield dict(kind='target_name_state', unit=self.unit, source=source, name=name)
         if mode := self.devkit_mode():
             yield mode
-        for _, source, destination, protocol, payload in self.notification_packets(seconds, stop_fd=stop_fd):
+        refreshes = deque()
+        if event_viewer and refresh_schema:
+            refreshes.append((len(self.pending), self.request_event_viewer_schemas()))
+        packets = self.notification_packets(seconds, stop_fd=stop_fd)
+        for index, (_, source, destination, protocol, payload) in enumerate(packets):
+            # A power notice can precede the tail of an earlier query.
+            # Keep its refresh active until that earlier FIFO has drained.
+            while len(refreshes) > 1 and refreshes[1][0] <= index:
+                refreshes.popleft()
+            refresh = refreshes[0][1] if refreshes and refreshes[0][0] <= index else None
             if protocol == TSMP:
-                if payload[:2] in EVENT_NOTIFICATION_CODES:
+                if payload[:2] in EVENT_NOTIFICATION_CODES or (refresh is not None and payload[:2] == b'\x07\x05'):
                     if event_viewer and (source, destination) == (0, MANAGEMENT_NODE):
-                        yield from monitor_event_viewer(payload, self.unit)
+                        yield from monitor_event_viewer(payload, self.unit, refresh=refresh)
+                    continue
+                if len(payload) < TSMP_HEADER.size or WORD.unpack_from(payload, 4)[0] != self.unit:
                     continue
                 for row in setting_notifications(payload):
                     yield row
                     if event := setting_target_notification(row):
                         yield event
             elif protocol == PROTOCOL_DCMP:
+                if (connection_callbacks and (source, destination) == (MANAGEMENT_NODE, 0)
+                        and payload.startswith(b'\x02\x05\0\0')):
+                    yield from target_connection_callbacks(self.unit, 0, source='revoked')
+                    return
                 if payload.startswith(SYSTEM_ERROR_NOTICE):
                     yield system_error_notification(payload, self.unit)
                 elif power := power_notification(source, protocol, payload):
                     subject, phase = power
                     yield dict(kind='target_power', unit=self.unit, subject=subject, phase=phase)
-                    if subject == 0 and phase == POWER_COMPLETE and (mode := self.devkit_mode()):
-                        yield mode
+                    if subject == 0 and phase == POWER_COMPLETE:
+                        if mode := self.devkit_mode():
+                            yield mode
+                        if event_viewer and refresh_schema:
+                            refreshes.append((index + 1 + len(self.pending), self.request_event_viewer_schemas()))
 
     def update_routes(self):
         payload = self.netmp(10)
@@ -1727,6 +2003,21 @@ def cp_control_request(path, timeout, **request):
         return cp_control_reply(stream)
 
 
+def greeting_version(words):
+    # The greeting has two header words before the version's offset of 16 bytes.
+    raw = words[2]
+    return dict(raw=raw, version=format_version(raw))
+
+
+def component_identity(component, entrypoint):
+    major, minor, patch, build = TARGET_MANAGER_PRODUCT_VERSION
+    report = dict(implementation='vita-devkit-tools', component=component,
+                  product_version=dict(major=major, minor=minor, patch=patch, build=build))
+    with suppress(OSError):
+        report['entrypoint_sha256'] = sha256(Path(entrypoint).read_bytes()).hexdigest()
+    return report
+
+
 @contextmanager
 def single_key_input():
     if not sys.stdin.isatty():
@@ -1741,10 +2032,31 @@ def single_key_input():
         termios.tcsetattr(fd, termios.TCSANOW, settings)
 
 
-def netlog(path, timeout, output):
+def reconnect_link(management, hardware_id, preferred, timeout):
+    """Claim the wired unit whose CPID matches the previously selected DevKit."""
+    deadline = time.monotonic() + timeout
+    detail = 'Vita USB has not returned'
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            unit = management.registered_unit(hardware_id, preferred)
+            if management.usb_info(unit)['direct']['present']:
+                link = NetworkLink(management.host, management.port, min(management.timeout, remaining))
+                try:
+                    link.connect(unit, hardware_id=hardware_id, exact_unit=True)
+                except BaseException:
+                    link.socket.close()
+                    raise
+                return link
+        except (OSError, ValueError) as error:
+            detail = str(error)
+        time.sleep(max(0, min(.25, deadline - time.monotonic())))
+    raise TimeoutError(f'DevKit {hardware_id} did not reconnect: {detail}')
+
+
+def netlog(path, timeout, output, *, message_stream=None):
     with cp_control_stream(path, timeout, dict(action='netlog', file=str(output.resolve()))) as (link, stream):
         cp_control_reply(stream)
-        print('Press any key to end...', file=sys.stderr, flush=True)
+        print('Press any key to end...', file=sys.stderr if message_stream is None else message_stream, flush=True)
         with single_key_input():
             sys.stdin.read(1)
         link.shutdown(socket.SHUT_WR)
@@ -1757,6 +2069,31 @@ def protocol_payload(protocol, payload):
     if protocol == RDRFP and len(payload) > PASSCODE_OFFSET and WORD.unpack_from(payload)[0] == MOUNT:
         return payload[:PASSCODE_OFFSET], True
     return payload, False
+
+
+def custom_protocol_callback(owned, source, protocol, payload):
+    """Return the metadata printed by the stock Monitor's custom protocol sink."""
+    if protocol != PROTOCOL_DCMP:
+        callback = 'OnPacketReceived'
+    elif len(payload) < 4:
+        return None
+    elif payload[:2] == b'\x02\x03':
+        return dict(kind='custom_protocol_callback', callback='OnStatusSpace', message='OnStatusSpace')
+    elif payload[:2] == b'\x02\x01' and len(payload) >= 24:
+        protocol, = WORD.unpack_from(payload, 4)
+        callback = 'OnStatusProtocol'
+    elif payload[:2] == b'\x02\x06' and source == MANAGEMENT_NODE and len(payload) >= 12:
+        protocol, = WORD.unpack_from(payload, 4)
+        callback = 'OnStatusForceUnregistered'
+    elif payload[0] == 3 and payload[1] < len(CUSTOM_PROTOCOL_ERRORS) and len(payload) >= 4 + HEADER.size:
+        _, _, _, protocol, _ = HEADER.unpack_from(payload, 4)
+        callback = 'OnError' + CUSTOM_PROTOCOL_ERRORS[payload[1]].title().replace('_', '')
+    else:
+        return None
+    if protocol in owned:
+        return dict(kind='custom_protocol_callback', protocol=protocol, callback=callback,
+                    message=f'{callback} {protocol:#x}')
+    return None
 
 
 def protocol_dcmp_events(source, protocol, payload):
@@ -1790,17 +2127,22 @@ def protocol_dcmp_events(source, protocol, payload):
                        flags=flags, payload=data.hex(), payload_redacted=redacted)
 
 
-def watch_protocol(link, protocol, seconds, emit):
+def watch_protocol(link, protocol, seconds, emit, *, sdk_callbacks=False):
+    """Observe one temporary registration as native events or SDK callback summaries."""
     link.register_protocol(protocol)
     revoked = False
     try:
-        emit(dict(kind='protocol_registered', unit=link.unit, protocol=protocol))
+        if not sdk_callbacks:
+            emit(dict(kind='protocol_registered', unit=link.unit, protocol=protocol))
         if seconds is None:
-            print('Press any key to end...', file=sys.stderr, flush=True)
+            print('Press any key to end...', file=sys.stdout if sdk_callbacks else sys.stderr, flush=True)
+        owned = {protocol}
         with single_key_input() if seconds is None else nullcontext():
             stop_fd = sys.stdin.fileno() if seconds is None else None
             for header, source, destination, received, payload in link.notification_packets(seconds, stop_fd=stop_fd):
-                if received == protocol:
+                if sdk_callbacks and (callback := custom_protocol_callback(owned, source, received, payload)):
+                    emit(callback)
+                if received == protocol and not sdk_callbacks:
                     payload, redacted = protocol_payload(received, payload)
                     emit(dict(kind='protocol_data', protocol=received, source=source,
                               fragment_sequence=int.from_bytes(header[14:16], 'little'), attributes=header[12],
@@ -1808,7 +2150,8 @@ def watch_protocol(link, protocol, seconds, emit):
                 elif received == PROTOCOL_DCMP:
                     for event in protocol_dcmp_events(source, protocol, payload):
                         revoked = event['kind'] in ('connection_revoked', 'protocol_revoked')
-                        emit(event)
+                        if not sdk_callbacks:
+                            emit(event)
                         if revoked:
                             link.registered_protocols.discard(protocol)
                             return
@@ -1819,7 +2162,8 @@ def watch_protocol(link, protocol, seconds, emit):
         raise
     if not revoked:
         link.unregister_protocol(protocol)
-        emit(dict(kind='protocol_unregistered', unit=link.unit, protocol=protocol))
+        if not sdk_callbacks:
+            emit(dict(kind='protocol_unregistered', unit=link.unit, protocol=protocol))
 
 
 def log_level(value):
@@ -1832,19 +2176,27 @@ def log_level(value):
     return level
 
 
+def host_exec_flag(value):
+    lowered = value.lower()
+    if lowered == 'enable':
+        return True
+    if lowered == 'disable':
+        return False
+    raise argparse.ArgumentTypeError('Expected "enable" or "disable"')
+
+
 class CpControlLink(CpQueries):
     """Run the usual CP queries through the relay's local host queue."""
 
-    unit = 1
-
-    def __init__(self, path, client, timeout=5.0):
+    def __init__(self, path, client, timeout=5.0, *, unit=1):
         self.path = path
         self.client = validate_client(client)
         self.timeout = timeout
+        self.unit = unit
 
     def choose_unit(self, unit=None):
         if unit not in (None, self.unit):
-            raise ValueError('The local CP relay manages unit 1')
+            raise ValueError(f'The local CP relay manages unit {self.unit}')
         return self.unit
 
     def call(self, **request):
@@ -1885,12 +2237,22 @@ class CpControlLink(CpQueries):
         raise ValueError(f'CP operation {report["id"]} has no matching TSMP reply')
 
 
-def wait_power_transition(link, unit, mode, deadline, *, observe_notice=None):
+class PowerTransitionTimeout(TimeoutError):
+    """An accepted native power request did not reach its final state."""
+
+
+class PowerOffFailed(ValueError):
+    """The CP reported a failure for an accepted shutdown request."""
+
+
+def wait_power_transition(link, unit, mode, deadline, *, observe_notice=None, cancelled=None):
     target = POWER_FINAL_STATE[mode]
     boot = target == WAIT_STATES['on']
     boot_subject = None
     boot_complete = False
     while time.monotonic() < deadline:
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError('DevKit power wait cancelled')
         state = link.power_state(unit)
         for source, destination, protocol, payload in link.notifications(0):
             notice = power_notification(source, protocol, payload)
@@ -1907,15 +2269,21 @@ def wait_power_transition(link, unit, mode, deadline, *, observe_notice=None):
                     raise ValueError(f'DevKit boot failed with CP status {payload[6]:#04x}')
                 if phase == POWER_COMPLETE:
                     boot_complete = True
+            elif target == WAIT_STATES['off'] and subject == 0x80 and phase == POWER_FAILED:
+                raise PowerOffFailed(f'DevKit shutdown failed with CP status {payload[6]:#04x}')
         if state == target and (not boot or boot_complete):
             return state
-        time.sleep(max(0, min(.25, deadline - time.monotonic())))
+        interval = max(0, min(.25, deadline - time.monotonic()))
+        if cancelled is None:
+            time.sleep(interval)
+        elif cancelled.wait(interval):
+            raise InterruptedError('DevKit power wait cancelled')
     expected = 'startup completion' if boot else POWER_STATE[target]
-    raise TimeoutError(f'DevKit power command {power_name(mode)} timed out waiting for {expected}')
+    raise PowerTransitionTimeout(f'DevKit power command {power_name(mode)} timed out waiting for {expected}')
 
 
 def execute_power(link, unit, operation, timeout, *, request_id=None, observe_request=None, observe_notice=None,
-                  observe_acknowledged=None):
+                  observe_acknowledged=None, cancelled=None, sdk_off=False, observe_forced_off=None):
     if request_id is not None and (operation != 'reboot' or not 0 <= request_id < 1 << 32):
         raise ValueError('An asynchronous request needs reboot and an unsigned 32-bit request ID')
     state = link.power_state(unit)
@@ -1931,28 +2299,148 @@ def execute_power(link, unit, operation, timeout, *, request_id=None, observe_re
             mode = POWER_CODES['on']
         if operation == 'off' and state == WAIT_STATES['standby']:
             # A suspended VitaOS refuses a new graceful shutdown request.
-            mode = POWER_CODES['force-off']
-        unchanged = operation in ('on', 'on-key', 'off', 'standby') and state == POWER_FINAL_STATE[mode]
-        modes = [] if unchanged else [mode]
+            modes = [POWER_CODES['on'], mode] if sdk_off else [POWER_CODES['force-off']]
+        else:
+            unchanged = operation in ('on', 'on-key', 'off', 'standby') and state == POWER_FINAL_STATE[mode]
+            modes = [] if unchanged else [mode]
     deadline = time.monotonic() + timeout
     for mode in modes:
         for _ in link.notifications(0):
             pass
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError('DevKit power command cancelled')
         if request_id is not None:
             link.power_control(mode, unit, request_tag=request_id)
             return dict(unit=unit, operation=operation, request_id=request_id,
                         command=power_name(mode), acknowledged=True, transition_pending=True,
                         initial_state=POWER_STATE.get(before, f'{before:#x}'))
-        tag = link.tag if observe_request is not None or observe_acknowledged is not None else None
+        tagged = observe_request is not None or observe_acknowledged is not None or observe_forced_off is not None
+        tag = link.tag if tagged else None
         link.power_control(mode, unit)
         if observe_acknowledged is not None:
             observe_acknowledged(mode, tag)
         options = {} if observe_notice is None else dict(observe_notice=observe_notice)
-        state = wait_power_transition(link, unit, mode, deadline, **options)
+        if cancelled is not None:
+            options['cancelled'] = cancelled
+        try:
+            state = wait_power_transition(link, unit, mode, deadline, **options)
+        except (PowerOffFailed, PowerTransitionTimeout) as failure:
+            if not sdk_off or mode != POWER_CODES['off']:
+                raise
+            # SDK shutdown permits this fallback only after receiving the
+            # graceful request's acknowledgement. Refusals propagate above.
+            if observe_forced_off is not None:
+                reason = 'graceful_off_failed' if isinstance(failure, PowerOffFailed) else 'graceful_off_timeout'
+                observe_forced_off(tag, reason)
+            modes.append(POWER_CODES['syscon-off'])
+            deadline = time.monotonic() + timeout
+            continue
         if observe_request is not None:
             observe_request(mode, tag)
     return dict(unit=unit, operation=operation, commands=[power_name(mode) for mode in modes],
                 initial_state=POWER_STATE.get(before, f'{before:#x}'), state=POWER_STATE.get(state, f'{state:#x}'))
+
+
+class ActivationReplyUnconfirmed(ValueError):
+    """The CP may still need the staged file."""
+
+
+def activation_input(file):
+    file = file.resolve(strict=True)
+    if not file.is_file() or file.stat().st_size == 0:
+        raise ValueError('Expected a nonempty activation file')
+    return file
+
+
+def activation_cp_link(cp_socket, timeout):
+    unit = cp_control_request(cp_socket, timeout, action='busy')['unit']
+    return CpControlLink(cp_socket, f'activation-{os.getpid()}', max(timeout, ACTIVATION_TIMEOUT + 10), unit=unit)
+
+
+@contextmanager
+def staged_activation(file, root=None):
+    stage = Path(tempfile.mkdtemp(prefix='psp2-activation-', dir=root))
+    staged_file = stage / 'activation.afv'
+    retain = False
+    try:
+        shutil.copyfile(file, staged_file)
+        yield staged_file
+    except ActivationReplyUnconfirmed:
+        retain = True
+        raise
+    finally:
+        if not retain:
+            shutil.rmtree(stage)
+
+
+def apply_staged_activation(staged_file, root, request):
+    path = 'host0:/' + staged_file.relative_to(root).as_posix()
+    data = activation_file_payload(path)
+    try:
+        reply = request(data)
+        if len(reply) != 2 * WORD.size:
+            raise ValueError('Invalid activation completion reply')
+    except (OSError, ValueError, KeyboardInterrupt) as error:
+        raise ActivationReplyUnconfirmed(
+            f'No confirmed activation reply. The staged file remains at {staged_file}: {error}') from error
+    result(reply, 'Apply DevKit activation file')
+    return WORD.unpack_from(reply, WORD.size)[0]
+
+
+def restart_after_activation(network, unit, identity, timeout):
+    restart = []
+    try:
+        if network.hardware_id(unit) != identity:
+            raise ValueError('The selected DevKit changed before activation restart')
+        if network.power_state(unit) == WAIT_STATES['standby']:
+            restart.append(execute_power(network, unit, 'on', timeout))
+        try:
+            shutdown = execute_power(network, unit, 'off', timeout)
+        except (PowerOffFailed, PowerTransitionTimeout) as error:
+            # Stock uses mode 0x8001 only when graceful shutdown failed
+            # after the native request. A refused request is a separate path.
+            if network.hardware_id(unit) != identity:
+                raise ValueError('The selected DevKit changed during activation shutdown') from error
+            mode = 'off' if network.power_state(unit) == WAIT_STATES['off'] else 'syscon-off'
+            shutdown = execute_power(network, unit, mode, timeout)
+            shutdown['graceful_shutdown_error'] = str(error)
+        if network.hardware_id(unit) != identity:
+            raise ValueError('The DevKit unit changed during activation restart')
+        startup = execute_power(network, unit, 'on', timeout)
+    except (OSError, ValueError) as error:
+        raise ValueError(f'The target accepted activation, but restart failed: {error}') from error
+    return [*restart, shutdown, startup]
+
+
+def activate_file(file, control_socket, cp_socket, timeout, restart_timeout, *,
+                  expected_hardware_id=None, progress=lambda _: None):
+    """Apply a supplied activation file through the owned DevKit's CP queue."""
+    file = activation_input(file)
+    sessions = target_sessions((control_socket,), timeout, details=True)
+    owned = [(identity, session) for identity, rows in sessions.items() for session in rows]
+    if len(owned) != 1:
+        raise ValueError('Expected one active network DevKit session serving host0:')
+    identity, session = owned[0]
+    if expected_hardware_id is not None and identity != expected_hardware_id:
+        raise ValueError('The debug host no longer belongs to the default DevKit')
+    if not {'host', 'port', 'unit', 'file_serving_root'} <= session.keys():
+        raise ValueError('The owned DevKit session is missing its endpoint or host0 directory')
+    root = Path(session['file_serving_root']).resolve(strict=True)
+    unit = session['unit']
+    cp = activation_cp_link(cp_socket, timeout)
+
+    with NetworkLink(session['host'], session['port'], timeout) as network:
+        if network.hardware_id(unit) != identity or cp.hardware_id(cp.unit) != identity:
+            raise ValueError('The debug host and local CP queue must belong to the same DevKit')
+        progress(0)
+        if network.power_state(unit) != WAIT_STATES['on']:
+            raise ValueError('The owned DevKit must be on and ready to read host0:')
+        progress(50)
+        with staged_activation(file, root) as staged_file:
+            expiration = apply_staged_activation(staged_file, root, lambda data: cp.tsmp(4, 4, cp.unit, data=data))
+        restart = restart_after_activation(network, unit, identity, restart_timeout)
+    progress(100)
+    return dict(hardware_id=identity, unit=unit, expiration=expiration, restart=restart)
 
 
 def network_emulation_command(args):
@@ -1992,6 +2480,95 @@ def network_emulation_command(args):
                     stream.write(sdk_emulation_yaml(parameters))
             report['emulation'] = emulation_report(args.interface, parameters)
     return report
+
+
+def add_monitor_source_arguments(parser):
+    parser.add_argument('--event-viewer-filter-events', nargs=2, metavar=('STATE', 'TARGET_ID'),
+                         help='observe new local Event Viewer filter revisions for one owned socket')
+    parser.add_argument('--event-viewer-schema-events', nargs=2, metavar=('JSONL', 'TARGET_ID'),
+                         help='replay and follow successful queries in a recorder --schema-events file')
+    parser.add_argument('--event-viewer-query-errors', nargs=2, metavar=('JSONL', 'TARGET_ID'),
+                         help='replay and follow requester schema failures in a recorder --query-errors file')
+    parser.add_argument('--event-viewer-callbacks', nargs=2, metavar=('JSONL', 'TARGET_ID'),
+                         help='follow ordered CP definitions and refusals in a recorder --schema-callbacks file')
+    parser.add_argument('--sdk-event-viewer-query-errors', nargs=2, metavar=('IPC_FILE', 'SDK_TARGET_ID'),
+                         help='replay and follow native query errors from a saved SDK host IPC stream')
+    parser.add_argument('--sdk-event-viewer-callbacks', nargs=2, metavar=('IPC_FILE', 'SDK_TARGET_ID'),
+                         help='replay and follow events, schemas and query errors from a saved SDK host IPC stream')
+    parser.add_argument('--relay-presence-events', type=Path, metavar='JSONL',
+                         help='follow new USB presence records from one local relay --events journal')
+    parser.add_argument('--relay-session-events', type=Path, metavar='JSONL',
+                         help='follow new unit selections, releases and client connections in a relay --events journal')
+    parser.add_argument('--server-progress-events', type=Path, metavar='JSONL',
+                         help='replay and follow saved find or discover --progress records')
+    parser.add_argument('--power-events', type=Path, metavar='JSONL',
+                        help='replay and follow forced-off attempts recorded by a managed shutdown')
+    parser.add_argument('--loading-progress-events', nargs=2, metavar=('LIVE_JSONL', 'LOADING_ID'),
+                         help='replay and follow one launch from a launcher --sdk-loading-live file')
+    parser.add_argument('--connection-callbacks', action='store_true',
+                        help='emit separate target connection callbacks and observe transport loss')
+
+
+def monitor_sources(args, resources):
+    def journal(path, label):
+        path = Path(path)
+        if not path.is_file():
+            raise ValueError(f'Invalid {label} source: expected an existing journal file')
+        try:
+            return resources.enter_context(path.open('rb'))
+        except OSError as error:
+            raise ValueError(f'Invalid {label} source: {error}') from error
+
+    def capture_id(value, label):
+        try:
+            identifier = int(value, 0)
+            if 0 <= identifier <= 0xffffffff:
+                return identifier
+        except ValueError:
+            pass
+        raise ValueError(f'Invalid {label} source: expected a 32-bit Event Viewer target ID')
+
+    options = {}
+    for option, path, label in (
+        ('relay_presence', args.relay_presence_events, 'relay presence'),
+        ('relay_session', args.relay_session_events, 'relay session'),
+        ('server_progress_log', args.server_progress_events, 'server progress'),
+        ('power_events', args.power_events, 'power fallback'),
+    ):
+        if path is not None:
+            log = journal(path, label)
+            if option in ('relay_presence', 'relay_session'):
+                log.seek(0, os.SEEK_END)
+            options[option] = log
+    if args.loading_progress_events is not None:
+        path, identifier = args.loading_progress_events
+        if len(identifier) != 16 or any(char not in '0123456789abcdef' for char in identifier):
+            raise ValueError('Invalid Loading progress source: expected the 16-digit hexadecimal loading_id')
+        options['loading_events'] = journal(path, 'Loading progress'), identifier
+    for option, operand, label in (
+        ('schema_events', args.event_viewer_schema_events, 'recorder schema'),
+        ('query_error_events', args.event_viewer_query_errors, 'recorder query error'),
+        ('callback_events', args.event_viewer_callbacks, 'recorder schema callback'),
+        ('sdk_query_errors', args.sdk_event_viewer_query_errors, 'saved host query error'),
+        ('sdk_callbacks', args.sdk_event_viewer_callbacks, 'saved host callback'),
+    ):
+        if operand is not None:
+            path, selector = operand
+            target_id = capture_id(selector, label)
+            options[option] = journal(path, label), target_id
+    if args.event_viewer_filter_events is not None:
+        from event_filters import FilterState
+
+        path, selector = args.event_viewer_filter_events
+        target_id = capture_id(selector, 'Event Viewer filter')
+        try:
+            filters = resources.enter_context(closing(FilterState(path, read_only=True)))
+        except sqlite3.Error as error:
+            raise ValueError(f'Invalid Event Viewer filter state: {error}') from error
+        options['filter_events'] = filters, target_id
+    if args.connection_callbacks:
+        options['connection_callbacks'] = True
+    return options
 
 
 def main():
@@ -2055,7 +2632,7 @@ def main():
     power.add_argument('host')
     power.add_argument('operation', choices=('state', *POWER_CODES, *LOCK_SCREEN_OPERATIONS))
     power.add_argument('--unit', type=lambda value: int(value, 0))
-    power.add_argument('--transition-timeout', type=float, default=60.0, metavar='SECONDS')
+    power.add_argument('--transition-timeout', type=float, default=POWER_TRANSITION_TIMEOUT, metavar='SECONDS')
     power.add_argument('--async-request', type=lambda value: int(value, 0), metavar='ID',
                        help='acknowledge a reboot without waiting for completion')
     setting = actions.add_parser('setting', help='read one named setting from the CP')
@@ -2089,29 +2666,18 @@ def main():
     watch_target.add_argument('host')
     watch_target.add_argument('--unit', type=lambda value: int(value, 0))
     watch_target.add_argument('--seconds', type=float, required=True)
-    monitor = actions.add_parser('monitor', help='combine an owned debug session with a read-only CP observer')
-    monitor.add_argument('socket', type=Path, nargs='+', help='control sockets from registered network sessions')
+    watch_target.add_argument('--connection-callbacks', action='store_true',
+                              help='emit a target disconnect callback on transport loss or revocation')
+    monitor = actions.add_parser('monitor', help='monitor registered DevKit notices and optional owned debug sessions')
+    monitor.add_argument('socket', type=Path, nargs='*', help='control sockets from registered network sessions')
+    monitor.add_argument('--target', action='append', metavar='NAME_OR_ID',
+                         help='subscribe to a registered DevKit without an owner socket. Repeat for several targets')
     monitor.add_argument('--seconds', type=float, help='stop after this interval instead of a terminal key')
     monitor.add_argument('--event-viewer', action='store_true', help='include native Event Viewer notices from CP')
-    monitor.add_argument('--event-viewer-filter-events', nargs=2, metavar=('STATE', 'TARGET_ID'),
-                         help='observe new local Event Viewer filter revisions for one owned socket')
-    monitor.add_argument('--event-viewer-schema-events', nargs=2, metavar=('JSONL', 'TARGET_ID'),
-                         help='replay and follow successful queries in a recorder --schema-events file')
-    monitor.add_argument('--event-viewer-query-errors', nargs=2, metavar=('JSONL', 'TARGET_ID'),
-                         help='replay and follow requester schema failures in a recorder --query-errors file')
-    monitor.add_argument('--event-viewer-callbacks', nargs=2, metavar=('JSONL', 'TARGET_ID'),
-                         help='follow ordered CP definitions and refusals in a recorder --schema-callbacks file')
+    add_monitor_source_arguments(monitor)
     monitor.add_argument('--registry-events', action='store_true', help='include new local target registry notices')
-    monitor.add_argument('--relay-presence-events', type=Path, metavar='JSONL',
-                         help='follow new USB presence records from one local relay --events journal')
-    monitor.add_argument('--relay-session-events', type=Path, metavar='JSONL',
-                         help='follow new unit selections, releases and client connections in a relay --events journal')
-    monitor.add_argument('--server-progress-events', type=Path, metavar='JSONL',
-                         help='replay and follow saved find or discover --progress records')
-    monitor.add_argument('--loading-progress-events', nargs=2, metavar=('LIVE_JSONL', 'LOADING_ID'),
-                         help='replay and follow one launch from a launcher --sdk-loading-live file')
     monitor.add_argument('--follow-registered', action='store_true',
-                         help='advise supplied owned sockets when their targets enter the registry')
+                         help='observe target additions, including passive targets when using registered targets')
     layout = actions.add_parser('settings-layout', help='save the CP settings layout XML')
     layout.add_argument('host')
     layout.add_argument('output', type=Path)
@@ -2146,11 +2712,33 @@ def main():
     set_logging = actions.add_parser('set-logging-level', help='set the relay logging level')
     set_logging.add_argument('socket', type=Path)
     set_logging.add_argument('level', type=log_level, help='0 through 6, or the SDK level name')
+    host_exec_get = actions.add_parser('host-exec-enabled',
+                                       help='read whether target-originated host process execution is enabled')
+    host_exec_get.add_argument('--socket', type=Path, help='query the running relay --cp-control socket')
+    host_exec_set = actions.add_parser('enable-host-exec',
+                                       help='enable or disable target-originated host process execution')
+    host_exec_set.add_argument('state', type=host_exec_flag, metavar='{enable|disable}')
+    host_exec_set.add_argument('--socket', type=Path, help='update the running relay --cp-control socket')
+    host_exec = actions.add_parser('host-exec',
+                                   help='read or set target-originated host process execution')
+    host_exec.add_argument('state', nargs='?', type=host_exec_flag, metavar='{enable|disable}')
+    host_exec.add_argument('--socket', type=Path, help='query or update the running relay --cp-control socket')
     software = actions.add_parser('software-info', help='read the native software information collection')
     software.add_argument('host')
     software.add_argument('names', nargs='*', help='read the complete collection when no names are given')
     software.add_argument('--unit', type=lambda value: int(value, 0))
     software.add_argument('--versions', action='store_true', help='also show decoded SDK, SysCon and revision fields')
+    activation = actions.add_parser('activation-key', help='read and format the DevKit activation key')
+    activation.add_argument('host')
+    activation.add_argument('--unit', type=lambda value: int(value, 0))
+    activate = actions.add_parser('activate-file', help='apply a signed DevKit activation file and restart')
+    activate.add_argument('file', type=Path, help='activation file supplied by the SDK service')
+    activation_owner = activate.add_mutually_exclusive_group(required=True)
+    activation_owner.add_argument('--control', type=Path, help='active network debug host control socket')
+    activation_owner.add_argument('--host', help='SDK TCP or relay host for standalone activation')
+    activate.add_argument('--unit', type=lambda value: int(value, 0), help='select a unit on --host')
+    activate.add_argument('--cp-control', type=Path, required=True, help='local CP queue socket of the same DevKit')
+    activate.add_argument('--restart-timeout', type=float, default=120.0, help='seconds for each power transition')
     network = actions.add_parser('network-info', help='read the target network stack, DNS and interfaces')
     network.add_argument('host')
     network.add_argument('--unit', type=lambda value: int(value, 0))
@@ -2221,29 +2809,54 @@ def main():
     events.add_argument('--seconds', type=float, help='follow changes for this long')
     describe = actions.add_parser('error-description', help='look up numeric Target Manager HRESULTs')
     describe.add_argument('codes', type=lambda value: int(value, 0), nargs='+', metavar='HRESULT')
-    describe.add_argument('--sdk-dll', type=Path, help='read original SDK text from psp2tmapi_x64.dll 3.60.0.2')
-    describe.add_argument('--language', choices=('english', 'japanese'), help='select the stock SDK text language')
-    sdk = actions.add_parser('sdk-info', help='report the version and interface revision of stock SDK files')
-    sdk.add_argument('sdk_dll', type=Path, metavar='DLL')
-    sdk.add_argument('--server', type=Path, metavar='EXE')
-    sdk.add_argument('--expected-revision', type=lambda value: int(value, 0), metavar='NUMBER')
+    describe.add_argument('--language', choices=('english', 'japanese'), default='english',
+                          help='choose a local description language when available')
+    interface = actions.add_parser('interface-info', help='report local Target Manager interface compatibility')
+    interface.add_argument('--expected-revision', type=lambda value: int(value, 0), metavar='NUMBER')
+    interface.add_argument('--relay-control', type=Path, metavar='SOCKET',
+                           help='also read the running relay metadata from its local control socket')
     args = parser.parse_args()
     if not 0 < args.port < 65536 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('Expected a valid port and positive finite timeout')
     if args.cp_client is not None and args.action not in CP_ACTIONS:
         parser.error('--cp-client applies to CP property and settings commands')
-    if args.action == 'sdk-info':
-        from tm_errors import sdk_info
+    if args.action == 'activate-file':
+        if not math.isfinite(args.restart_timeout) or args.restart_timeout <= 0:
+            parser.error('--restart-timeout must be positive and finite')
+        if args.unit is not None and (not args.host or not 0 <= args.unit <= 0xffffffff):
+            parser.error('--unit requires --host and an unsigned 32-bit unit ID')
+        if args.host:
+            from tm_activation import activate_managed
 
-        print(json.dumps(sdk_info(args.sdk_dll, args.server, args.expected_revision), indent=2))
+            report = activate_managed(args.file, args.host, args.port, args.unit, args.cp_control,
+                                      args.timeout, args.restart_timeout)
+        else:
+            report = activate_file(args.file, args.control, args.cp_control, args.timeout, args.restart_timeout)
+        print(json.dumps(report, indent=2))
+        return
+    if args.action == 'interface-info':
+        from tm_errors import interface_info
+
+        try:
+            report = interface_info(args.expected_revision)
+            report.update(component_identity('target-manager-client', __file__))
+            if args.relay_control is not None:
+                relay = cp_control_request(args.relay_control, args.timeout, action='relay-info')
+                if not isinstance(relay, dict):
+                    raise ValueError('Invalid relay metadata response')
+                report['relay'] = relay
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2))
         return
     if args.action == 'error-description':
-        from tm_errors import SDKErrorDescriptions, error_description
+        from tm_errors import error_description
 
-        if args.language and args.sdk_dll is None:
-            parser.error('--language requires --sdk-dll')
-        sdk = SDKErrorDescriptions(args.sdk_dll, args.language or 'english') if args.sdk_dll else None
-        print(json.dumps([error_description(code, sdk) for code in args.codes], ensure_ascii=False, indent=2))
+        try:
+            descriptions = [error_description(code, language=args.language) for code in args.codes]
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(descriptions, ensure_ascii=False, indent=2))
         return
     if args.action == 'netlog':
         print(json.dumps(netlog(args.socket, args.timeout, args.file), indent=2))
@@ -2263,6 +2876,17 @@ def main():
     if args.action in ('get-logging-level', 'set-logging-level'):
         request = {} if args.action == 'get-logging-level' else dict(level=args.level)
         print(json.dumps(cp_control_request(args.socket, args.timeout, action='logging-level', **request), indent=2))
+        return
+    if args.action in ('host-exec-enabled', 'enable-host-exec', 'host-exec'):
+        desired = None if args.action == 'host-exec-enabled' else args.state
+        if args.socket is not None:
+            request = {} if desired is None else dict(enabled=desired)
+            report = cp_control_request(args.socket, args.timeout, action='host-exec', **request)
+        else:
+            registry = TargetRegistry(args.registry)
+            enabled = registry.host_exec_enabled() if desired is None else registry.set_host_exec_enabled(desired)
+            report = dict(enabled=enabled)
+        print(json.dumps(report, indent=2))
         return
     if args.action in CP_QUEUE_ACTIONS:
         request = dict(action=args.action[3:])
@@ -2408,7 +3032,8 @@ def main():
             parser.error('Expected a positive finite --seconds')
         with NetworkLink(args.host, args.port, args.timeout) as link:
             link.connect_notifications(args.unit, protocols=())
-            for event in link.target_events(args.seconds):
+            options = dict(connection_callbacks=True) if args.connection_callbacks else {}
+            for event in link.target_events(args.seconds, **options):
                 print(json.dumps(event, separators=(',', ':')), flush=True)
         return
     if args.action == 'monitor':
@@ -2419,75 +3044,20 @@ def main():
             explicit_registry = TargetRegistry(args.registry) if args.registry is not None else None
             if explicit_registry is not None:
                 options['name_registry'] = explicit_registry
-            for source, path in (('presence', args.relay_presence_events), ('session', args.relay_session_events)):
-                if path is None:
-                    continue
-                try:
-                    if not path.is_file():
-                        raise ValueError('Expected an existing relay --events journal')
-                    journal = resources.enter_context(path.open('rb'))
-                    journal.seek(0, os.SEEK_END)
-                except (OSError, ValueError) as error:
-                    parser.error(f'Invalid relay {source} source: {error}')
-                options[f'relay_{source}'] = journal
-            if args.server_progress_events is not None:
-                path = args.server_progress_events
-                try:
-                    if not path.is_file():
-                        raise ValueError('Expected an existing find or discover --progress file')
-                    options['server_progress_log'] = resources.enter_context(path.open('rb'))
-                except (OSError, ValueError) as error:
-                    parser.error(f'Invalid server progress source: {error}')
-            elif explicit_registry is not None:
+            if args.target is not None or not args.socket:
+                options['passive_selectors'] = args.target or ('',)
+            if explicit_registry is not None and args.server_progress_events is None:
                 options['progress_registry'] = explicit_registry
-            if args.loading_progress_events is not None:
-                path, loading_id = args.loading_progress_events
-                source = Path(path)
-                try:
-                    if len(loading_id) != 16 or any(char not in '0123456789abcdef' for char in loading_id):
-                        raise ValueError('Expected the 16-digit hexadecimal loading_id from the launch report')
-                    if not source.is_file():
-                        raise ValueError('Expected an existing launcher --sdk-loading-live file')
-                    options['loading_events'] = resources.enter_context(source.open('rb')), loading_id
-                except (OSError, ValueError) as error:
-                    parser.error(f'Invalid Loading progress source: {error}')
-            for label, reader, option, operand in (
-                ('schema', 'schema_events', '--schema-events', args.event_viewer_schema_events),
-                ('query error', 'query_error_events', '--query-errors', args.event_viewer_query_errors),
-                ('schema callback', 'callback_events', '--schema-callbacks', args.event_viewer_callbacks),
-            ):
-                if operand is None:
-                    continue
-                path, selector = operand
-                try:
-                    target_id = int(selector, 0)
-                    if not 0 <= target_id <= 0xffffffff:
-                        raise ValueError('Expected a 32-bit Event Viewer target ID')
-                    source = Path(path)
-                    if not source.is_file():
-                        raise ValueError(f'Expected an existing recorder {option} file')
-                    journal = resources.enter_context(source.open('rb'))
-                except (OSError, ValueError) as error:
-                    parser.error(f'Invalid recorder {label} source: {error}')
-                options[reader] = journal, target_id
             if args.follow_registered:
                 if args.event_viewer_filter_events is not None:
                     parser.error('--event-viewer-filter-events needs a fixed owner socket')
                 options['follow_registered'] = True
-            if args.event_viewer_filter_events is not None:
-                from event_filters import FilterState
-
-                if len(args.socket) != 1:
-                    parser.error('--event-viewer-filter-events needs one owned SOCKET')
-                path, selector = args.event_viewer_filter_events
-                try:
-                    target_id = int(selector, 0)
-                    if not 0 <= target_id <= 0xffffffff:
-                        raise ValueError('Expected a 32-bit Event Viewer target ID')
-                    filters = resources.enter_context(closing(FilterState(path, read_only=True)))
-                except (ValueError, sqlite3.Error) as error:
-                    parser.error(f'Invalid Event Viewer filter state: {error}')
-                options['filter_events'] = filters, target_id
+            if args.event_viewer_filter_events is not None and len(args.socket) != 1:
+                parser.error('--event-viewer-filter-events needs one owned SOCKET')
+            try:
+                options.update(monitor_sources(args, resources))
+            except ValueError as error:
+                parser.error(str(error))
             monitor_target_sessions(args.socket, args.timeout, args.seconds,
                                     lambda event: print(json.dumps(event, separators=(',', ':')), flush=True),
                                     event_viewer=args.event_viewer,
@@ -2516,16 +3086,17 @@ def main():
             endpoints = [(host, args.port, args.unit, None) for host in selectors]
         new = []
         for host, port, unit, hardware_id in endpoints:
+            if hardware_id is not None:
+                new.append(verify_inventory_registration(host, port, unit, hardware_id, args.timeout,
+                                                         name=args.name))
+                continue
             with NetworkLink(host, port, args.timeout) as link:
-                if hardware_id is not None:
-                    units = [(link.registered_unit(hardware_id, unit), hardware_id)]
-                else:
-                    numbers = link.units() if unit is None else [unit]
-                    if not numbers:
-                        raise ValueError(f'No DevKit units are attached to {host}:{port}')
-                    if len(numbers) != 1 and (args.name is not None or args.make_default):
-                        raise ValueError('Specify --unit to name one DevKit or make it the default')
-                    units = [(number, link.hardware_id(number)) for number in numbers]
+                numbers = link.units() if unit is None else [unit]
+                if not numbers:
+                    raise ValueError(f'No DevKit units are attached to {host}:{port}')
+                if len(numbers) != 1 and (args.name is not None or args.make_default):
+                    raise ValueError('Specify --unit to name one DevKit or make it the default')
+                units = [(number, link.hardware_id(number)) for number in numbers]
                 new.extend(dict(hardware_id=identity, name=args.name, host=link.host, port=link.port, unit=number)
                            for number, identity in units)
         print(json.dumps(TargetRegistry(args.registry).register(new, make_default=args.make_default), indent=2))
@@ -2539,14 +3110,7 @@ def main():
         if rename or args.refresh:
             with NetworkLink(target['host'], target['port'], args.timeout) as link:
                 unit = link.registered_unit(identity, target['unit'])
-                if rename:
-                    notices = link.set_setting(TARGET_NAME, 2, args.name, unit)
-                setting = link.setting(TARGET_NAME, unit=unit)
-            if setting['type'] != 2:
-                raise ValueError('The DevKit name is not a string setting')
-            setting_name = setting['value']
-            if rename and setting_name != args.name:
-                raise ValueError(f'DevKit did not confirm the requested nickname: {setting_name!r}')
+                setting_name, notices = target_nickname(link, unit, args.name if rename else None)
         cached = registry.cached_name(identity, name=setting_name)
         response = dict(hardware_id=identity, cached_name=cached)
         if rename:
@@ -2562,10 +3126,7 @@ def main():
         for target in targets:
             row = dict(name=target['name'], hardware_id=target['hardware_id'], success=False)
             try:
-                with NetworkLink(target['host'], target['port'], args.timeout) as link:
-                    link.connect(hardware_id=target['hardware_id'])
-                    link.force_disconnect_other_clients()
-                    row['unit'] = link.unit
+                row['unit'] = force_disconnect_registered(target, args.timeout)
                 row['success'] = True
             except (OSError, ValueError) as error:
                 row['error'] = str(error)
@@ -2671,6 +3232,11 @@ def main():
         elif args.action == 'power':
             unit = link.choose_unit(args.unit)
             pairs = execute_power(link, unit, args.operation, args.transition_timeout, request_id=args.async_request)
+        elif args.action == 'activation-key':
+            unit = link.choose_unit(args.unit)
+            key = link.activation_key(unit)
+            pairs = dict(host=args.host, unit=unit, activation_key_hex=key.hex(),
+                         formatted_activation_key=format_activation_key(key))
         elif args.action == 'setting':
             unit = link.choose_unit(args.unit)
             pairs = dict(host=args.host, unit=unit, setting=link.setting(args.name, args.at_boot, unit))

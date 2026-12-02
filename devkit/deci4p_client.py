@@ -45,27 +45,39 @@ def control_reply(sock):
     raise ValueError('Oversized Target Manager reply')
 
 
-def subscribe(path, channel, timeout=10, *, from_index=None):
+def subscribe(path, channel, timeout=10, *, from_index=None, lifecycle=False):
     """Open a read-only JSON Lines subscription. Close the socket to unsubscribe."""
     if channel not in EVENT_CHANNELS:
         raise ValueError('Expected event channel ' + '|'.join(EVENT_CHANNELS))
     command = f'events {channel}'
+    if lifecycle:
+        if channel != 'monitor':
+            raise ValueError('Lifecycle advice requires the monitor channel')
+        command += ' lifecycle'
     if from_index is not None:
         if channel != 'console' or type(from_index) is not int or from_index < 0:
             raise ValueError('Console history requires a nonnegative console cache index')
         command += f' from {from_index}'
-    sock, _ = connect(path, command, timeout)
+    try:
+        sock, _ = connect(path, command, timeout)
+    except ValueError as error:
+        if not lifecycle or not str(error).startswith('error expected events '):
+            raise
+        sock, _ = connect(path, 'events monitor', timeout)
     sock.settimeout(None)
     return sock
 
 
-def subscribe_event_viewer(path, timeout):
+def subscribe_event_viewer(path, timeout, *, lifecycle=False):
     """Open an owned monitor and read its initial cached advice before live records."""
     try:
-        sock, reply = connect(path, 'events monitor event-viewer', timeout)
+        command = 'events monitor event-viewer' + (' lifecycle' if lifecycle else '')
+        sock, reply = connect(path, command, timeout)
     except ValueError as error:
         if not str(error).startswith('error expected events '):
             raise
+        if lifecycle:
+            return subscribe_event_viewer(path, timeout)
         return subscribe(path, 'monitor', timeout), ()
     try:
         prefix = 'ok events monitor '

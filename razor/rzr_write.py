@@ -14,8 +14,10 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Optional
 
-from cpu_archive import CODE_ARM, CODE_DATA, CODE_THUMB, pack_screenshots, read_footer, read_screenshots
-from cpu_trace import Events, KERNEL_PID, UINT32, pa_records, raw_bounds
+from cpu_archive import (ARM_TRACE_FIELDS, CODE_ARM, CODE_DATA, CODE_THUMB, arm_configuration,
+                         arm_trace_configuration, pack_screenshots, read_footer, read_screenshots)
+from cpu_trace import (Events, KERNEL_PID, UINT32, UNKNOWN_THREAD_INCIDENT, pa_records, raw_bounds,
+                       unfinished_scheduler_runs)
 from macho import macho_executable
 from pc_samples import capture_samples
 from pft import (ASYNC, VITA_ETMIDR, VITA_ETMCCER, VITA_IMPORT_SECTIONS, decode_packets, executable_symbols,
@@ -24,11 +26,10 @@ from rzr import BLOCK_SIZE, CPU, CPU_CAPTURE_INFO, CPU_RECORD, CPU_SCREENSHOTS, 
 from rzr import CPU_FRAME_COUNT, CPU_FRAME_HEADER, CPU_FRAME_LIST, CPU_FRAME_STREAM, CPU_FRAME_TICKS
 from rzr import PC_SAMPLE_HEADER, PC_SAMPLE_HITS, PC_SAMPLE_PAIR, PFT_HEADER, PFT_SEGMENT
 from rzr import SYSCALL_BAR, USER_MARKER, DataStore, chunk, document_header
-from runtime_maps import load_maps
+from runtime_maps import load_capture_maps
 
 
 PSP2_EXECUTABLE_CLASS = bytes.fromhex('7c7d4f9a9415864b898b2ceb8ab83e97')
-UNKNOWN_THREAD_INCIDENT = 255
 
 
 @dataclass(frozen=True)
@@ -316,21 +317,8 @@ def timeline(data, pid, full_trace=False, *, ult_names=None, event_data=None, sy
     def finish_running_threads():
         # PSP2Razor 1021A080 closes unfinished bars at the last paired
         # scheduler stop and writes Unknown for the stop incident.
-        for core, run in events.running.items():
-            tid, begin = run['tid'], run['ticks']
-            if latest_switches.get(tid) is not run:
-                continue
-            stop = last_switch_out
-            pending = events.pending.get(core)
-            if pending is not None and pending[0] in (2, 3):
-                # The switch header survived, but its identity did not.
-                stop = min(stop, pending[2])
-            if begin < stop:
-                threads[tid][2].append(dict(kind='scheduled', pid=pid, tid=tid, core=core,
-                                            start_ticks=begin, stop_ticks=stop,
-                                            priority=run['priority'], affinity=run['affinity'],
-                                            stop_incident=UNKNOWN_THREAD_INCIDENT,
-                                            scheduler_epoch=scheduler_epoch))
+        for event in unfinished_scheduler_runs(events, latest_switches, last_switch_out):
+            threads[event['tid']][2].append(dict(event, scheduler_epoch=scheduler_epoch))
 
     for packet in pa_records(event_trace, start, end, track_ptm=full_trace and event_data is None):
         if packet['kind'] in ('gap', 'ptm_gap'):
@@ -359,9 +347,10 @@ def timeline(data, pid, full_trace=False, *, ult_names=None, event_data=None, sy
                 if event['kind'] == 'scheduled':
                     threads[event['tid']][2].append(dict(event, scheduler_epoch=scheduler_epoch))
                 elif full_trace and event['kind'] in ('schedule_in', 'schedule_out'):
-                    previous = latest_switches.get(event['tid'])
+                    key = pid, event['tid']
+                    previous = latest_switches.get(key)
                     if previous is None or previous['ticks'] <= event['ticks']:
-                        latest_switches[event['tid']] = event
+                        latest_switches[key] = event
                 elif event['kind'] == 'syscall':
                     threads[event['tid']][3].append(event)
                 elif event['kind'] == 'thread_priority':
@@ -778,11 +767,34 @@ def archived_segments(epochs, first, decoder, etmcr, schedule):
     return archived_threads(epochs, first, decoder, etmcr, {None: schedule} if schedule else {}).get(None, [])
 
 
+def archive_trace_configuration(mode, footer, runtime, requested):
+    default = arm_trace_configuration(mode)
+    config = None
+    sources = [('2WAR', footer), ('runtime map', runtime)]
+    if requested is not None:
+        sources.append(('--arm-config', arm_trace_configuration(mode, requested)))
+    for source, record in sources:
+        if not record:
+            continue
+        candidate = {key: record.get(key) for key in ARM_TRACE_FIELDS}
+        if any(type(value) is not int for value in candidate.values()) or not all(
+                0 <= candidate[key] <= 0xffff for key in ('timestamp_period', 'counter_period')):
+            raise ValueError(f'Invalid {source} PTM configuration')
+        if candidate['mode'] != default['mode'] or candidate['etmcr'] != default['etmcr']:
+            raise ValueError(f'{source} PTM configuration does not match the supported {mode} capture')
+        if config is not None and config != candidate:
+            raise ValueError(f'{source} PTM configuration disagrees with the recorded settings')
+        config = candidate
+    return config or default
+
+
 def main(argv=None, *, elf_digests=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path, help='PAMP dump or native Sony 2WAR file')
     parser.add_argument('output', type=Path)
     parser.add_argument('--mode', choices=('pc-sample', 'pft'), default='pc-sample')
+    parser.add_argument('--arm-config', type=arm_configuration, metavar='CONTROL:TIMESTAMP_PERIOD:COUNTER_PERIOD',
+                        help='preserve the known PTM settings for a raw capture without configuration metadata')
     parser.add_argument('--pid', type=lambda value: int(value, 0), help='profiled PID (required for a PAMP dump)')
     parser.add_argument('--tid', type=lambda value: int(value, 0), action='append',
                         help='select traced threads, default all threads in the PFT scheduler records')
@@ -855,18 +867,14 @@ def main(argv=None, *, elf_digests=None):
                 images.append((image['pixel_format'], image['width'], image['height'],
                                data[offset:offset + image['bytes']]))
             screenshots = pack_screenshots(images)
-        config = footer.get('ptm_config', {})
-        default = ((0x10001000, 5, 0xffff, 0) if full_trace else (0, 6, 0, 1000))
-        if config and tuple(config.get(key) for key in ('etmcr', 'mode', 'timestamp_period', 'counter_period')) != default:
-            raise ValueError(f'2WAR PTM configuration does not match the supported {args.mode} capture')
-        pid = args.pid if args.pid is not None else config.get('pid')
+        footer_config = footer.get('ptm_config', {})
+        pid = args.pid if args.pid is not None else footer_config.get('pid')
         minimum_pid = KERNEL_PID if full_trace else KERNEL_PID + 1
-        if pid is None or not minimum_pid <= pid <= UINT32 or config.get('pid', pid) != pid:
+        if pid is None or not minimum_pid <= pid <= UINT32 or footer_config.get('pid', pid) != pid:
             raise ValueError('Provide the traced PID, matching the 2WAR configuration when present')
-        if not config:
-            config = dict(zip(('etmcr', 'mode', 'timestamp_period', 'counter_period'), default))
+        runtime_config = {}
         if args.runtime_maps:
-            runtime = load_maps(args.runtime_maps, data, pid)
+            runtime, runtime_config = load_capture_maps(args.runtime_maps, data, pid)
             if args.runtime_entry is not None:
                 entry = args.runtime_entry & ~1
                 primary = [i for i, (_, address, code) in enumerate(runtime) if address <= entry < address + len(code)]
@@ -878,6 +886,7 @@ def main(argv=None, *, elf_digests=None):
                 primary = next(i for i, image in enumerate(executables)
                                if any(address <= entry < address + len(code) for address, code in image.regions))
                 executables.insert(0, executables.pop(primary))
+        config = archive_trace_configuration(args.mode, footer_config, runtime_config, args.arm_config)
         ult_names, sync_ticks = {}, defaultdict(list)
         first, last, threads, epochs, contexts = timeline(data, pid, full_trace, ult_names=ult_names,
                                                         event_data=event_data, sync_ticks=sync_ticks,

@@ -7,7 +7,8 @@ from tempfile import TemporaryFile
 from uuid import uuid4
 
 from sulpha import (CLR_TYPES, INT_WIDTHS, attributes, capture, datastore, datastore_bookmarks, datastore_header, field,
-                    number, profile, typed_value)
+                    number, profile, raw_schema_fallback, typed_value)
+from sulpha_datetime import DATETIME_MAX_TICKS, LOCAL_KIND, TICKS_CEILING, TICKS_PER_SECOND, StockDateTime, signed_binary
 
 
 ASSEMBLY_SUFFIX = 'Version=3.0.0.0, Culture=neutral, PublicKeyToken=990ee839410f2842'
@@ -23,7 +24,8 @@ CLR_NAMES[141] = CLR_NAMES[3]  # A node reference is stored as UInt32.
 EVENT = struct.Struct('<IQQBB')
 EVENT_OFFSET = struct.Struct('<QQ')
 INDEX_PERIOD = 100
-DATETIME_MAX_TICKS = 3155378975999999999
+DATETIME_KIND_MASK = LOCAL_KIND | TICKS_CEILING
+DATETIME_BINARY_MASK = (1 << 64) - 1
 
 # Member type identifiers from MS-NRBF. All class names in the writer are
 # fixed SDK types. Capture data supplies only the scalar values and names.
@@ -420,20 +422,23 @@ def retained_snapshot(nodes, profiles):
     return state
 
 
-def write_datastore(stream, output, *, user_bookmarks=(), starting_snapshot=None):
+def write_datastore(stream, output, *, user_bookmarks=(), starting_snapshot=None, schema_raw=None):
     profiles, wire_profiles = {}, {}
+    fallback_profiles, fallback_records = {}, {}
+    if schema_raw is not None:
+        fallback_profiles = raw_schema_fallback(stream, schema_raw, profile_records=fallback_records)
     identity = guid(uuid4().bytes)
     output.write(header(identity, {}))
     events_start = output.tell()
     events = []
     # Keep PCM on disk while ordering events by their acquisition clock.
     with TemporaryFile() as payload:
-        for row in capture(stream, profile_records=wire_profiles):
+        for row in capture(stream, profile_records=wire_profiles, fallback_profiles=fallback_profiles):
             if row['kind'] == 'profile':
                 profiles[row['agent_id']] = row['events']
                 continue
             if row.get('code') == 122:
-                if 0 not in profiles:
+                if 0 not in profiles and 0 not in fallback_profiles:
                     wire_profiles[0] = server_bookmark_profile()
                     profiles[0] = profile(wire_profiles[0][1])['events']
                 row = dict(row, kind='event', agent_id=0, event_id=13,
@@ -441,6 +446,9 @@ def write_datastore(stream, output, *, user_bookmarks=(), starting_snapshot=None
             if row['kind'] != 'event':
                 continue
             agent, event = row['agent_id'], row['event_id']
+            if agent not in profiles and agent in fallback_profiles:
+                wire_profiles[agent] = fallback_records[agent]
+                profiles[agent] = fallback_profiles[agent]['events']
             schema = profiles.get(agent, {}).get(event)
             if schema is None:
                 raise ValueError(f'No Sulpha profile for agent {agent} event {event}')
@@ -532,17 +540,93 @@ def save_datastore(stream, output, *, additions=(), renames=(), deletions=(), cl
 def select_datastore(stream, output, interval, retention=None, *, sdk_selection=False):
     """Save an interval with the starting state and a rebuilt event index."""
     original = datastore_header(stream)
-    first, last = original['FirstEventTime'], original['LastEventTime']
-    if not original['EventsCount'] or not 0 <= first <= last < 1 << 62:
+    first_binary, last_binary = original['FirstEventTime'], original['LastEventTime']
+    kind = first_binary & DATETIME_KIND_MASK
+    local = kind == LOCAL_KIND
+    clock_kinds = (LOCAL_KIND,) if local else (0, TICKS_CEILING)
+    if not original['EventsCount']:
         raise ValueError('The Sulpha archive has no usable capture-time event range')
+    last_kind = last_binary & DATETIME_KIND_MASK
+    if kind not in clock_kinds or last_kind not in clock_kinds:
+        raise ValueError('Sulpha selection requires UTC and Unspecified events or one Local clock')
+    clock = StockDateTime()
+    first, daylight_fold = clock.decode(first_binary)
+    last = clock.ticks(last_binary)
+    if first > last:
+        raise ValueError('The Sulpha archive has no usable capture-time event range')
+    # Header kinds alone cannot identify a mixed archive. Scan event headers
+    # before writing and compare DateTime ticks as the stock ordinal loop does.
+    stream.seek(0)
+    first_stamp = last_stamp = None
+    previous = first
+    chronological = True
+    tagged = False
+    previous_stored = first_binary & (TICKS_CEILING - 1)
+    origin_offset = previous_offset = first - previous_stored
+    for row in datastore(stream, {}, timeline_only=True):
+        if row['kind'] != 'event':
+            continue
+        stamp = row['dotnet_time']
+        event_kind = stamp & DATETIME_KIND_MASK
+        if event_kind not in clock_kinds:
+            raise ValueError('Sulpha selection requires UTC and Unspecified events or one Local clock')
+        tagged |= bool(event_kind)
+        ticks = clock.ticks(stamp)
+        if local:
+            stored = stamp & (TICKS_CEILING - 1)
+            offset = ticks - stored
+            if stored < previous_stored or offset < previous_offset:
+                raise ValueError('Sulpha selection cannot cross a backward Local clock transition')
+            previous_stored, previous_offset = stored, offset
+        chronological &= ticks >= previous
+        previous = ticks
+        last_stamp = signed_binary(stamp)
+        if first_stamp is None:
+            first_stamp = last_stamp
+    if tagged or kind or last_kind:
+        if not chronological:
+            raise ValueError('Sulpha selection requires chronological event times')
+        if first_stamp != first_binary or last_stamp != last_binary:
+            raise ValueError('Sulpha capture bounds disagree with the recorded events')
     if interval is None:
         begin, end = max(first, last - (retention + 50) // 100), last + 1
     else:
-        begin, end = (first + round(seconds * 10_000_000) for seconds in interval)
+        begin, end = (first + round(seconds * TICKS_PER_SECOND) for seconds in interval)
         if begin > last or begin >= end:
             raise ValueError('The selected interval is outside the captured events')
+    begin_binary = clock.encode(begin, first_binary, daylight_fold) & DATETIME_BINARY_MASK
+    if local:
+        if clock.ticks(begin_binary) != begin:
+            raise ValueError('Sulpha selection start is not a representable Local wall time')
+        if begin - (begin_binary & (TICKS_CEILING - 1)) != origin_offset:
+            alternate = clock.encode(begin, first_binary, not daylight_fold) & DATETIME_BINARY_MASK
+            if alternate != begin_binary and clock.ticks(alternate) == begin:
+                # Save Selection compares wall ticks and serializes the cursor
+                # as CLR dateData. It can retain the sole recorded fold even
+                # when the cursor's ToBinary lies in the other occurrence.
+                captured_fold = (previous_offset == origin_offset
+                                 and begin - (alternate & (TICKS_CEILING - 1)) == origin_offset
+                                 and first_binary <= signed_binary(alternate) <= last_binary
+                                 and not first_binary <= signed_binary(begin_binary) <= last_binary)
+                if not sdk_selection or not captured_fold:
+                    raise ValueError('Sulpha selection start is ambiguous on the Local clock')
+
+    def date_data(ticks, stamp):
+        date_kind = stamp & DATETIME_KIND_MASK
+        if date_kind == LOCAL_KIND and clock.decode(stamp)[1]:
+            date_kind |= TICKS_CEILING  # The CLR's hidden Local daylight-fold flag.
+        return ticks | date_kind
+
+    # The cursor is the origin DateTime plus the selected wall duration.
+    # AddTicks preserves its internal Kind and fold bits.
+    snapshot_begin = begin | kind | (TICKS_CEILING if daylight_fold else 0)
+    if tagged and sdk_selection and end > last:
+        # AnalysisDocument clamps an out-of-range selection using new DateTime
+        # objects, which drops the cursor's Kind without changing event Kind.
+        end = last
+        snapshot_begin = begin
     marks = [] if sdk_selection else [
-        mark for mark in datastore_bookmarks(stream, original) if begin <= mark['dotnet_time'] < end
+        mark for mark in datastore_bookmarks(stream, original) if begin <= clock.ticks(mark['dotnet_time']) < end
     ]
     use_snapshot = sdk_selection or interval is None
     identity = guid(uuid4().bytes)
@@ -550,6 +634,8 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
     events_start = output.tell()
     index, first_written, last_written, offsets = 0, None, None, []
     state, profiles = {}, {}
+    pending_destruction = None
+    selection_finished = False
 
     def write(record, timestamp):
         nonlocal index, first_written, last_written
@@ -565,7 +651,7 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
             schema = profiles[ticket][event]
             payload = event_payload(dict(record, properties=list(record['properties'].values())),
                                     schema, from_datastore=True)
-            write(EVENT.pack(EVENT.size + len(payload), 0, begin, ticket, event) + payload, begin)
+            write(EVENT.pack(EVENT.size + len(payload), 0, begin_binary, ticket, event) + payload, begin_binary)
 
     stream.seek(0)
     for row in datastore(stream, {}, include_records=True, include_snapshot=True):
@@ -574,35 +660,63 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
             continue
         if row['kind'] not in ('event', 'snapshot'):
             continue
-        timestamp = row['dotnet_time']
-        if use_snapshot and row['kind'] == 'snapshot' and row['destruction_ticks'] < begin:
+        stamp = row['dotnet_time']
+        saved_snapshot = row['kind'] == 'snapshot'
+        if use_snapshot and saved_snapshot and row['destruction_ticks'] < begin:
             continue
-        if row['kind'] == 'event' and timestamp >= end and not sdk_selection:
+        timestamp = stamp if saved_snapshot else clock.ticks(stamp)
+        node = row.get('node')
+        if sdk_selection and chronological and not saved_snapshot and timestamp > begin:
+            if pending_destruction is None:
+                # The snapshot's graph and properties are fixed at the cursor.
+                # Stock analysis still knows when these same nodes later die.
+                pending_destruction = {
+                    identifier for identifier, (_, record) in state.items()
+                    if 'destroyed' not in record
+                    and (record.get('known_destruction', DATETIME_MAX_TICKS) & (TICKS_CEILING - 1))
+                    == DATETIME_MAX_TICKS
+                }
+            if node in pending_destruction:
+                identity_key, record = state[node]
+                if row['node_state'] == 1:
+                    record['known_destruction'] = date_data(timestamp, stamp)
+                    pending_destruction.remove(node)
+                elif row['node_state'] == 0 and identity_key[:2] != (row['agent_id'], row['event_id']):
+                    # A different node profile replaced this identity before
+                    # any teardown proved the selected incarnation's end.
+                    pending_destruction.remove(node)
+            if selection_finished:
+                if not pending_destruction:
+                    break
+                continue
+        if not saved_snapshot and timestamp >= end and not sdk_selection:
             break
-        if row['kind'] == 'event' and timestamp >= begin:
+        if not saved_snapshot and timestamp >= begin:
             if first_written is None and not use_snapshot:
                 write_state()
-            write(row['record'], timestamp)
+            write(row['record'], stamp)
             if sdk_selection and timestamp >= end:
-                break
+                if not pending_destruction:
+                    break
+                selection_finished = True
+                continue
             if not sdk_selection or timestamp != begin:
                 continue
-        node = row.get('node')
         if node is None:
             continue
         if row['node_state'] == 1:
             if sdk_selection and timestamp == begin and node in state:
-                state[node][1]['destroyed'] = timestamp
+                state[node][1]['destroyed'] = date_data(timestamp, stamp)
             else:
                 state.pop(node, None)
             continue
         key = row['agent_id'], row['event_id'], node
         if node not in state or state[node][0] != key or 'destroyed' in state[node][1]:
             state[node] = key, dict(node=node, parent=row['parent'], properties={},
-                                    created=row.get('creation_ticks', timestamp),
+                                    created=row['creation_date_data'] if saved_snapshot else date_data(timestamp, stamp),
                                     name=row.get('snapshot_name', row['event']))
-            if row['kind'] == 'snapshot':
-                state[node][1]['known_destruction'] = row['destruction_ticks']
+            if saved_snapshot:
+                state[node][1]['known_destruction'] = row['destruction_date_data']
         record = state[node][1]
         record['properties'].update((prop['id'], prop) for prop in row['properties'])
         record['parent'] = row['parent']
@@ -613,7 +727,7 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
         output.write(EVENT_OFFSET.pack(offset, ticks))
     snapshot_start = output.tell() if use_snapshot else 0
     if use_snapshot:
-        for record in snapshot_state(state, profiles, begin):
+        for record in snapshot_state(state, profiles, snapshot_begin):
             output.write(record)
     agents_start = output.tell()
     stream.seek(original['AgentOffset'])
@@ -624,7 +738,8 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
         output.write(struct.pack('<Q', mark['dotnet_time']))
     output.seek(0)
     output.write(header(identity, dict(EventsOffset=events_start, EventsCount=index,
-                                       FirstEventTime=first_written or 0, LastEventTime=last_written or 0,
+                                       FirstEventTime=signed_binary(first_written or 0),
+                                       LastEventTime=signed_binary(last_written or 0),
                                        EventOffsetsTableOffset=index_start, EventOffsetsCount=len(offsets),
                                        EventOffsetsPeriod=INDEX_PERIOD, SnapshotOffset=snapshot_start,
                                        SnapshotSize=agents_start - snapshot_start if use_snapshot else 0,
@@ -633,12 +748,14 @@ def select_datastore(stream, output, interval, retention=None, *, sdk_selection=
     return index
 
 
-def save_selection(stream, output, interval):
+def save_selection(stream, output, interval, *, schema_raw=None):
     raw = stream.read(4) == b'SULP'
     stream.seek(0)
     if not raw:
+        if schema_raw is not None:
+            raise ValueError('--schema-raw with --save-as requires a raw .sul capture')
         return select_datastore(stream, output, interval, sdk_selection=True)
     with TemporaryFile() as native:
-        write_datastore(stream, native)
+        write_datastore(stream, native, schema_raw=schema_raw)
         native.seek(0)
         return select_datastore(native, output, interval, sdk_selection=True)

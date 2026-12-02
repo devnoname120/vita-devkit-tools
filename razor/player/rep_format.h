@@ -22,6 +22,22 @@ enum RepMemoryType {
     REP_GPU_MEMORY, REP_COMMAND_MEMORY, REP_VERTEX_USSE, REP_FRAGMENT_USSE
 };
 
+typedef enum {
+    REP_LOAD_OK = 0,
+    REP_LOAD_OPEN_ERROR = 1,
+    REP_LOAD_READ_ERROR = 2,
+    REP_LOAD_ALLOCATION_ERROR = 4,
+    REP_LOAD_INVALID_IMAGE = 6,
+    REP_LOAD_TOO_MANY_SCENES = 7,
+    REP_LOAD_TOO_MANY_JOBS = 8,
+    REP_LOAD_TOO_MANY_TARGETS = 9,
+    REP_LOAD_TOO_MANY_COMMANDS = 10,
+    REP_LOAD_TOO_MANY_RESULTS = 15,
+    REP_LOAD_TOO_MANY_PATCHES = 0x1005,
+} RepLoadResult;
+
+typedef bool (*RepLoadProgress)(void *context, uint32_t percent);
+
 typedef struct {
     uint32_t handle;
     uint32_t offset;
@@ -57,7 +73,7 @@ typedef struct {
     uint32_t flags, width, height;
     uint16_t samples_x, samples_y;
     uint32_t tiling[4], scenes_per_target, sample_locations;
-    uint32_t tile_indices[6], custom_samples, reserved[3];
+    uint32_t tile_indices[6], macrotile_counts, reserved[3];
 } RepTarget;
 
 typedef struct {
@@ -99,7 +115,11 @@ typedef struct {
 } RepImage;
 
 bool rep_read(FILE *file, RepImage *image);
+RepLoadResult rep_read_result(FILE *file, RepImage *image);
+// Read validated payloads into the mapped allocation destinations in file order.
+RepLoadResult rep_read_payloads(FILE *file, RepImage *image, RepLoadProgress progress, void *context);
 bool rep_validate(const RepImage *image);
+bool rep_same_draw_layout(const RepImage *base, const RepImage *alternate);
 bool rep_relocate(RepImage *image);
 bool rep_has_range(const RepImage *image, RepRef ref, uint32_t bytes);
 void rep_destroy(RepImage *image);

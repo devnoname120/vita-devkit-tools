@@ -1,6 +1,5 @@
 from importlib.util import find_spec
 import json
-import os
 from pathlib import Path
 import socket
 import struct
@@ -16,10 +15,12 @@ from arm_step import next_instruction
 from core_libraries import decode_libraries
 from dbgp_objects import application_objects, deadlock_cycles, extended_wait_detail, process_record, thread_record
 from a9_pipeline import analyze
-from dbgp import ATTACH_STOP_ON_CHILD_PROCESS_LOAD, REPLY, DbgpError, DebugPort, lifecycle_notice
+from dbgp import (ARM_CORE_REGISTERS, ATTACH_STOP_ON_CHILD_PROCESS_LOAD, PROCESS_NOT_FOUND,
+                  REPLY, DbgpError, DebugPort, lifecycle_notice)
 from deci4p_wire import encode_string
 from debug_memory import load_memory, nop_instructions, search_memory
 from gdb_bridge import Remote, Target, serve
+from gdb_multi import MultiTarget
 
 
 class GdbBridgeTests(unittest.TestCase):
@@ -36,6 +37,68 @@ class GdbBridgeTests(unittest.TestCase):
         pipe.receive.return_value = REPLY.pack(1, 0x20, 0x33, 0, 0, 0, 0) + struct.pack('<II', pid + 1, base)
         with self.assertRaisesRegex(ValueError, 'allocation address or process'):
             port.allocate_data_page(size)
+
+    def test_executable_page_uses_native_read_execute_allocation_and_validates_reply(self):
+        pid, base, size = 0x50025, 0x82000000, 0x100000
+        pipe = Mock(timeout=1)
+        reply = REPLY.pack(1, 0x20, 0x31, 0, 0, 0, 0)
+        pipe.receive.return_value = reply + struct.pack('<II', pid, base)
+        port = DebugPort(pipe, pid)
+        self.assertEqual(port.allocate_executable_page(size), base)
+        pipe.send.assert_called_once_with(struct.pack('<4B2I', 1, 0x20, 0x30, 0, pid, size))
+
+        for payload, message in (
+            (struct.pack('<I', base), 'allocation response'),
+            (struct.pack('<II', pid + 1, base), 'allocation address or process'),
+            (struct.pack('<II', pid, 0), 'allocation address or process'),
+            (struct.pack('<II', pid, 0xfff80000), 'allocation address or process'),
+        ):
+            with self.subTest(payload=payload):
+                pipe.receive.return_value = reply + payload
+                with self.assertRaisesRegex(ValueError, message):
+                    port.allocate_executable_page(size)
+
+        pipe.receive.return_value = REPLY.pack(1, 0x20, 0x33, 0, 0, 0, 0) + struct.pack('<II', pid, base)
+        with self.assertRaisesRegex(ValueError, 'Unexpected DBGP reply 0x20/0x33'):
+            port.allocate_executable_page(size)
+
+    def test_executable_page_leaves_native_refusals_to_the_target(self):
+        pid = 0x50025
+        pipe = Mock(timeout=1)
+        port = DebugPort(pipe, pid)
+        for size in (-1, 1 << 32):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, 'must fit in 32 bits'):
+                    port.allocate_executable_page(size)
+        pipe.send.assert_not_called()
+
+        for size, result in ((0, 1), (0x1000, 0x20055), (0x100000, 0x20011),
+                             (0x100000, 0x20051), (0x100000, 0x20053), (0x100000, 0x20050),
+                             (0x100000, 0x20000)):
+            with self.subTest(size=size, result=result):
+                pipe.send.reset_mock()
+                pipe.receive.return_value = REPLY.pack(1, 0x20, 0x31, 0, 0, 0, result)
+                with self.assertRaises(DbgpError) as raised:
+                    port.allocate_executable_page(size)
+                self.assertEqual(raised.exception.result, result)
+                pipe.send.assert_called_once_with(struct.pack('<4B2I', 1, 0x20, 0x30, 0, pid, size))
+
+    def test_monitor_allocate_executable_routes_to_the_selected_inferior(self):
+        first, selected, base, size = 0x50025, 0x50027, 0x82000000, 0x100000
+        pipe = Mock(timeout=1)
+        remote = Mock()
+        ports = {pid: DebugPort(pipe, pid) for pid in (first, selected)}
+        targets = {pid: Target(port, remote) for pid, port in ports.items()}
+        session = MultiTarget(targets, remote, 0x2000)
+        pipe.receive.return_value = REPLY.pack(1, 0x20, 0x31, 0, 0, 0, 0) + struct.pack('<II', selected, base)
+        with patch.object(session, 'collect_notices'):
+            self.assertEqual(session.command(f'Hgp{selected:x}.0'.encode()), b'OK')
+            command = b'allocate-executable 0x100000'
+            self.assertEqual(session.command(b'qRcmd,' + command.hex().encode()), b'OK')
+        pipe.send.assert_called_once_with(struct.pack('<4B2I', 1, 0x20, 0x30, 0, selected, size))
+        answer, = remote.send.call_args.args
+        self.assertEqual(answer[:1], b'O')
+        self.assertEqual(json.loads(bytes.fromhex(answer[1:].decode())), dict(pid=selected, size=size, address=base))
 
     def test_dbgp_ult_records_keep_sdk_fields_and_resolve_the_fiber_index(self):
         def section(kind, count, records):
@@ -172,21 +235,119 @@ class GdbBridgeTests(unittest.TestCase):
             nop_instructions(port, [hex(begin)], registers)
         port.write.assert_not_called()
 
-    @unittest.skipUnless(os.environ.get('PSP2_SDK_DEBUG_SERVER') and find_spec('unicorn'),
-                         'the SDK pipeline comparison requires the verified debug server and Unicorn')
-    def test_sdk_pipeline_matches_native_arm_and_thumb_annotations(self):
-        sdk = Path(os.environ['PSP2_SDK_DEBUG_SERVER'])
+    @unittest.skipUnless(find_spec('capstone'), 'ELF-mapped NOPs use Capstone')
+    def test_elf_mapped_nops_verify_the_stopped_process_and_whole_selection_before_one_write(self):
+        link, base, pid = 0x81000000, 0x81006000, 0x50025
+        original = bytes.fromhex('1eff2fe1052000f22310deadbeef')
+        replacement = bytes.fromhex('00f020e300bfaff30080')
+        names, mappings = b'\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00', b'\x00$a\x00$t\x00$d\x00'
+        symbols = bytes(16) + b''.join(
+            struct.pack('<IIIBBH', mappings.index(name), link + offset, 0, 0, 0, 1)
+            for name, offset in ((b'$a', 0), (b'$t', 4), (b'$d', 10)))
+        elf = bytearray(0x200 + 5 * 40)
+        struct.pack_into('<16sHHIIIIIHHHHHH', elf, 0, b'\x7fELF\x01\x01\x01',
+                         2, 40, 1, link, 52, 0x200, 0, 52, 32, 1, 40, 5, 4)
+        struct.pack_into('<8I', elf, 52, 1, 0x100, link, link, len(original), len(original), 5, 4)
+        for index, (name, kind, flags, start, offset, size, link_to, stride) in enumerate((
+                (b'.text', 1, 6, link, 0x100, len(original), 0, 0),
+                (b'.symtab', 2, 0, 0, 0x120, len(symbols), 3, 16),
+                (b'.strtab', 3, 0, 0, 0x160, len(mappings), 0, 0),
+                (b'.shstrtab', 3, 0, 0, 0x180, len(names), 0, 0)), 1):
+            struct.pack_into('<10I', elf, 0x200 + index * 40, names.index(name), kind, flags,
+                             start, offset, size, link_to, 0, 1, stride)
+        for offset, data in ((0x100, original), (0x120, symbols), (0x160, mappings), (0x180, names)):
+            elf[offset:offset + len(data)] = data
+
+        process = dict(pid=pid, state='debug_suspended', attribute_names=['attached'], entry=base, fingerprint=13)
+        segment = dict(start=base, attributes=5, size=len(original) + 16, align=4)
+        module = dict(uid=25, fingerprint=13, segments=[segment])
+
+        def setup(data=original, modules=(module,)):
+            remote, port = Mock(), Mock(pid=pid)
+            port.module_records.return_value = list(modules)
+            port.read.side_effect = lambda address, size: data[address - base:address - base + size]
+            return Target(port, remote), port, remote
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'fixture with spaces.elf'
+            path.write_bytes(elf)
+            prefix = f'nop-instructions --elf "{path}"'
+            command = f'{prefix} --text-base {base:#x} {base:#x} 3'
+            target, port, remote = setup()
+            with patch('process_snapshot.snapshot', return_value=[process]) as snapshot:
+                self.assertEqual(target.monitor(command), b'OK')
+            self.assertEqual(snapshot.call_count, 2)
+            port.write.assert_called_once_with(base, replacement)
+            self.assertEqual(port.read.call_args_list, [call(base, 12), call(base, 10)])
+            port.registers.assert_not_called()
+            report = json.loads(b''.join(bytes.fromhex(sent.args[0][1:].decode())
+                                         for sent in remote.send.call_args_list))
+            self.assertEqual((report['bytes'], report['instructions'], report['original_hex'], report['replacement_hex']),
+                             (10, 3, original[:10].hex(), replacement.hex()))
+
+            overlapping = dict(uid=26, fingerprint=0, segments=[dict(segment, start=base + 4)])
+            failures = (
+                (command, original, (module,), dict(process, state='running'), 'debug-suspended'),
+                (command, original, (module,), dict(process, attribute_names=[]), 'attached'),
+                (command, original, (module,), dict(process, entry=base + 4), 'process entry'),
+                (command, original, (module,), dict(process, fingerprint=14), 'fingerprints disagree'),
+                (f'{prefix} --text-base {base + 4:#x} {base:#x} 3',
+                 original, (module,), process, 'unique executable DBGP module segment'),
+                (command, original, (module, overlapping), process, 'overlaps another native module segment'),
+                (f'{prefix} --text-base {base:#x} {base:#x} 4', original, (module,), process, 'literal data'),
+                (command, original[:8], (module,), process, 'Incomplete live instruction bytes'),
+                (command, original[:8] + b'\x00\x00' + original[10:], (module,), process, 'disagree with'),
+                (f'{prefix} --text-base {base:#x} {base | 1:#x}', original, (module,), process, 'conflicts'),
+                (f'{prefix} --text-base {base:#x} {base:#x} 4097', original, (module,), process, 'Instruction count'),
+            )
+            for request, data, modules, proc, error in failures:
+                with self.subTest(error=error):
+                    target, port, remote = setup(data, modules)
+                    with patch('process_snapshot.snapshot', return_value=[proc]), self.assertRaisesRegex(ValueError, error):
+                        target.monitor(request)
+                    port.write.assert_not_called()
+                    remote.send.assert_not_called()
+
+            target, port, _ = setup()
+            port.module_records.side_effect = ([module], [dict(module, segments=[dict(segment, size=40)])])
+            with (patch('process_snapshot.snapshot', return_value=[process]),
+                  self.assertRaisesRegex(ValueError, 'layout changed')):
+                target.monitor(command)
+            port.write.assert_not_called()
+
+            target, port, _ = setup()
+            port.read.side_effect = [original[:12], b'\x00' * 10]
+            with (patch('process_snapshot.snapshot', return_value=[process]),
+                  self.assertRaisesRegex(ValueError, 'instructions changed')):
+                target.monitor(command)
+            port.write.assert_not_called()
+
+            port = Mock(pid=pid)
+            with self.assertRaisesRegex(ValueError, 'one active debugger process'):
+                Target(port, Mock(), single_process=False).monitor(command)
+            port.write.assert_not_called()
+            port.read.assert_not_called()
+
+    @unittest.skipUnless(find_spec('capstone'), 'pipeline analysis uses Capstone')
+    def test_pipeline_monitor_matches_native_arm_and_thumb_annotations(self):
         base = 0x81000000
         arm = bytes.fromhex('810a30ee021a60ee020b21ee440812f2023821f28f0720f4040b80ec101a00ee')
         thumb = bytes.fromhex('00bf30ee810a60ee021a')
-        rows = list(analyze(arm, base, sdk_debug_server=sdk))
+        port = Mock()
+        port.read.return_value = arm
+        remote = Mock()
+        target = Target(port, remote)
+        self.assertEqual(target.monitor(f'pipeline {base:#x} {len(arm)} arm'), b'OK')
+        port.read.assert_called_once_with(base, len(arm))
+        port.write.assert_not_called()
+        rows = json.loads(b''.join(bytes.fromhex(sent.args[0][1:].decode()) for sent in remote.send.call_args_list))
         self.assertEqual([row['cycles'] for row in rows], [1, 3, 5, 9, 2, 2, 2, 5])
         self.assertEqual([row['depends_on'] for row in rows],
                          [None, base, base + 4, base + 8, base + 12, None, None, base + 24])
         self.assertEqual([row['address'] for row in rows if row['pipeline_flush']], [base + 12, base + 28])
         self.assertTrue(rows[6]['ambiguous_pipeline'])
         self.assertEqual(rows[6]['pipeline'], 'neon')
-        rows = list(analyze(thumb, base, thumb=True, sdk_debug_server=sdk))
+        rows = list(analyze(thumb, base, thumb=True))
         self.assertEqual([(row['address'], row['cycles'], row['depends_on']) for row in rows],
                          [(base + 2, 1, None), (base + 6, 3, base + 2)])
 
@@ -850,6 +1011,125 @@ class GdbBridgeTests(unittest.TestCase):
         self.assertEqual(target.command(b'X81000000,4:$#}:4'), b'E01')
         self.assertEqual(target.command(b'X81000000,4:$#}:'), b'OK')
         target.port.write.assert_called_once_with(0x81000000, b'$#}:')
+
+    def test_auxv_transfer_exposes_runtime_entry_for_inferior_calls(self):
+        port = SimpleNamespace(
+            pid=0x52d07,
+            thread_info=Mock(return_value=[
+                dict(name='SceKernelProcessPreload', entry=0x81000001),
+                dict(name='LEVL00001', entry=0x81014151),
+            ]),
+        )
+        target = Target(port, None)
+        self.assertIn(b'qXfer:auxv:read+', target.command(b'qSupported'))
+        reply = target.command(b'qXfer:auxv:read::0,100')
+        self.assertEqual(reply, b'l' + struct.pack('<IIII', 9, 0x81014151, 0, 0))
+        empty_target = Target(SimpleNamespace(pid=0x52d07, thread_info=Mock(return_value=[])), None)
+        self.assertEqual(empty_target.command(b'qXfer:auxv:read::0,100'), b'l')
+
+    @unittest.skipUnless(find_spec('capstone'), 'software stepping uses Capstone')
+    def test_step_returning_svc_keeps_native_stop_identity_and_cleans_up_the_point(self):
+        pid, tid, pc, point = 0x10006, 0x40010001, 0x81000000, 7
+
+        def packet(group, opcode, data=b'', result=0):
+            return REPLY.pack(1, group, opcode, 0, 0, 0, result) + data
+
+        def stop(reason, detail, thread):
+            data = bytearray(100)
+            struct.pack_into('<II', data, 0, 88, pid)
+            struct.pack_into('<II', data, 0x44, reason, detail)
+            struct.pack_into('<III', data, 88, 0, thread, 0)
+            return packet(0x10, 0xc0, data)
+
+        outcomes = (
+            (stop(0x20004, point, tid), b'T05thread:40010001;', 0),
+            (stop(0x20004, point, tid + 1), b'T05thread:40010002;swbreak:;', 0),
+            (stop(0x30003, 0, tid), b'T0bthread:40010001;', 0),
+            (stop(0x30003, 0, tid), b'T0bthread:40010001;', PROCESS_NOT_FOUND),
+            (packet(0x10, 0xc8, struct.pack('<IiQ', pid, 37, 9000)), b'W25', None),
+        )
+        for thumb, code in ((False, bytes.fromhex('000000ef')), (True, bytes.fromhex('00df'))):
+            for notice, expected, cleanup in outcomes:
+                with self.subTest(thumb=thumb, reply=expected, cleanup=cleanup):
+                    words = [0] * 15 + [pc, 0x30 if thumb else 0x10]
+                    registers = struct.pack('<III', pid, tid, len(words)) + b''.join(
+                        struct.pack('<I12x', word) for word in words)
+                    replies = [packet(0x10, 0x05, registers),
+                               packet(0x10, 0x11, struct.pack('<II', pid, len(code)) + code),
+                               packet(0x10, 0x4b, struct.pack('<4I', pid, point, len(code) * 8, 0)),
+                               notice, packet(0x20, 0x23, struct.pack('<II', pid, 0))]
+                    if cleanup is not None:
+                        replies.append(packet(0x10, 0x4d, result=cleanup))
+                    pipe = Mock(timeout=1)
+                    pipe.receive.side_effect = replies
+                    target = Target(DebugPort(pipe, pid), None)
+                    target.thread = tid
+                    self.assertEqual(target.command(b'vCont;s'), expected)
+
+                    requests = [call.args[0] for call in pipe.send.call_args_list]
+                    header = struct.Struct('<4BI')
+                    self.assertEqual([(row[1], row[2]) for row in requests],
+                                     [(0x10, 4), (0x10, 0x10), (0x10, 0x4a), (0x20, 0x22)]
+                                     + ([(0x10, 0x4c)] if cleanup is not None else []))
+                    self.assertEqual(struct.unpack_from('<19I', requests[0], header.size),
+                                     (tid, len(ARM_CORE_REGISTERS), *ARM_CORE_REGISTERS))
+                    self.assertEqual(struct.unpack_from('<8I', requests[2], header.size),
+                                     (32, 0, tid, pc + len(code), int(thumb), 0, 0, 0))
+                    if cleanup is not None:
+                        self.assertEqual(struct.unpack_from('<I', requests[-1], header.size), (point,))
+
+    @unittest.skipUnless(find_spec('capstone'), 'software stepping uses Capstone')
+    def test_step_rejects_invalid_state_or_unreadable_data_before_resuming(self):
+        pc = 0x81000000
+        cases = (
+            (pc, 0x10, 'feffffea', 'cannot stop on the instruction'),
+            (pc, 0x30, 'fee7', 'cannot stop on the instruction'),
+            (pc, 0x13, '000000ef', 'Unsupported single-step.*svc'),
+            (pc, 0x10, '700040e1', 'Unsupported single-step.*hvc'),
+            (pc, 0x10, '700060e1', 'Unsupported single-step.*smc'),
+            (pc | 2, 0x10, '0000a0e1', 'Misaligned stopped ARM'),
+            (pc, 0x30, 'd0e8', 'Incomplete single-step memory'),
+            (pc, 0x30, 'd0e811f0', 'Incomplete single-step memory'),
+            (pc, 0x10, '00f090e5', 'Incomplete single-step memory'),
+        )
+        for current, cpsr, code, message in cases:
+            with self.subTest(pc=current, cpsr=cpsr, code=code):
+                data = bytes.fromhex(code)
+                port = Mock()
+                port.registers.return_value = struct.pack('<17I', 0x82000000, *([0] * 14), current, cpsr)
+                port.read.side_effect = lambda address, size: data[address - pc:address - pc + size]
+                target = Target(port, None)
+                target.thread = 0x40010001
+                with self.assertRaisesRegex(ValueError, message):
+                    target.command(b's')
+                port.breakpoint.assert_not_called()
+                port.resume.assert_not_called()
+
+    @unittest.skipUnless(find_spec('capstone'), 'software stepping uses Capstone')
+    def test_software_step_uses_cpsr_data_order_for_saved_pc_loads_and_tables(self):
+        pc, base = 0x4000, 0x5800
+        cases = (('A32 LDR', False, '00f090e5', base, 4, 0x6801, (0x6800, True)),
+                 ('A32 LDM', False, '008090e8', base, 4, 0x6801, (0x6800, True)),
+                 ('Thumb POP', True, '00bd', base, 4, 0x6800, (0x6800, False)),
+                 ('Thumb LDR.W', True, 'd0f800f0', base, 4, 0x6801, (0x6800, True)),
+                 ('Thumb TBH', True, 'd0e811f0', base + 4, 2, 3, (0x400a, True)),
+                 ('Thumb TBB', True, 'd0e801f0', base + 2, 1, 3, (0x400a, True)))
+        for name, thumb, opcode, data_address, width, value, target in cases:
+            instruction = bytes.fromhex(opcode)
+            for big in (False, True):
+                with self.subTest(instruction=name, big_endian=big):
+                    cpsr = 0x10 | (0x20 if thumb else 0) | (0x200 if big else 0)
+                    registers = struct.pack('<17I', base, 2, *([0] * 11), base, 0, pc, cpsr)
+                    data = value.to_bytes(width, 'big' if big else 'little')
+
+                    def read(address, size):
+                        if pc <= address < pc + len(instruction):
+                            offset = address - pc
+                            return instruction[offset:offset + size]
+                        self.assertEqual((address, size), (data_address, width))
+                        return data
+
+                    self.assertEqual(next_instruction(registers, read), target)
 
     @unittest.skipUnless(find_spec('capstone'), 'software stepping uses Capstone')
     def test_arm_step_handles_data_dependent_pc_and_load_multiple_address_modes(self):

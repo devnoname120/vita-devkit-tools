@@ -1,24 +1,14 @@
 """Render the stock SDK heap text from a saved, bounded memory snapshot."""
 import struct
 
-from core_heap import (CURRENT_IN_USE, FENCEPOST_HEAD, MissingMspaceExport, MissingSegmentDescriptor, PREVIOUS_IN_USE, SEGMENT,
-                       SEGMENT_OFFSET, STATE_MAGIC, STATE_SIZE, exported_state, first_chunk_address,
-                       heap_report, saved_bytes, segment_chunks, segment_counts, segment_descriptions)
-from core_heap_bins import SMALL_BIN_OFFSET, TREE_BIN_OFFSET, check_free_lists
+from core_heap import (ADDRESS_LIMIT, CURRENT_IN_USE, FENCEPOST_HEAD, MissingMspaceExport, MissingSegmentDescriptor,
+                       PREVIOUS_IN_USE, SEGMENT_OFFSET, STATE_MAGIC, STATE_SIZE, captured_range, exported_state,
+                       first_chunk_address, saved_bytes, segment_descriptions)
+from core_heap_bins import BIN_COUNT, SMALL_BIN_OFFSET, TREE_BIN_OFFSET, size_class
 
 
 SDK_HEAP_MODES = ('view', 'check', 'both')
-STOCK_CHUNK_DIAGNOSTICS = {
-    'Allocated chunk is followed by a clear previous-in-use flag': (
-        ('[ERROR] PINUSE bit is not set for the next chunk.', 'Next chunk'), True),
-    'Free chunk is followed by a set previous-in-use flag': (
-        ('[ERROR] PINUSE bit is set for the next chunk.',), True),
-    'Chunk starts below the allocator lower bound': (
-        ('^^^^^^^^', '[ERROR] Address for this chunk out of range.'), False),
-    'An ordinary free chunk is missing from its size-class list': (
-        ('[ERROR] This chunk is not found from the free list.',), False),
-}
-MISSING_MEMBERSHIP = dict(area='membership', message='An ordinary free chunk is missing from its lists')
+CHUNK = struct.Struct('<4I')
 
 
 def state_lines(raw):
@@ -56,29 +46,6 @@ def chunk_line(position, extent, header, following_foot='--------', management='
             f'{forward:08x} {back:08x} {following_foot} : {head:08x} {management}')
 
 
-def segment_lines(segments, index, descriptor, top, *, stop_after=None):
-    base, size = descriptor['address'], descriptor['size']
-    yield from segment_header(index, descriptor)
-    following_foot = following_head = 0
-    for position, raw, extent, after_top in segment_chunks(segments, base, size, top):
-        header = struct.unpack_from('<4I', raw)
-        _, head, forward, back = header
-        following = position + extent
-        # Stock keeps the previous next-chunk record if it cannot read another full header.
-        if following + 16 <= base + size:
-            following_foot, following_head = struct.unpack_from('<2I', saved_bytes(segments, following, 16))
-        if head == FENCEPOST_HEAD:
-            payload = f'{forward:08x} {back:08x} {following_foot:08x}'
-            yield f'{position + 8:08x} 00000010 [C|P] : {payload} : 0000001b -------- <= FENCEPOST'
-            continue
-        management = ('-------- <= TOP_FOOT' if after_top else
-                      f'{(0x1b if following_head == FENCEPOST_HEAD else following_head):08x}')
-        yield chunk_line(position, extent, header, f'{following_foot:08x}', management)
-        if position == stop_after:
-            return
-    yield ''
-
-
 def summary_lines(totals, errors=0):
     return (
         '-- SUMMARY --',
@@ -98,145 +65,222 @@ def segment_totals(descriptors, counts):
                 max_free_bytes=max((largest for _, _, _, largest in counts), default=0))
 
 
-def truncated_segments_text(raw, address, top, segments, report, mode):
-    descriptors = report['segments']
-    unavailable = [index for index, entry in enumerate(descriptors) if not entry['captured']]
-    if not any(entry['address'] <= top < entry['address'] + entry['size'] for entry in descriptors):
-        return None
-    # Stock caches whole regions in descriptor order and stops at the first failed read.
-    prefix_count = unavailable[0] if unavailable else len(descriptors)
-    cached_ranges = [(entry['address'], entry['address'] + entry['size']) for entry in descriptors[:prefix_count]]
-    if not any(base <= address < end for base, end in cached_ranges):
-        cached_ranges.append((address, address + STATE_SIZE))
+def cached_heap_read(raw, address, segments):
+    # Whole regions enter the cache in descriptor order. A failed region
+    # read does not expose the saved prefix of that region or later regions.
+    def read(start, extent):
+        return saved_bytes(segments, start, extent)
+
+    ranges = []
+    try:
+        for base, size, _ in segment_descriptions(raw, address, read, stop_at_empty=True):
+            if captured_range(segments, base, size) is None:
+                break
+            ranges.append((base, base + size))
+    except MissingSegmentDescriptor:
+        pass
+    if not any(start <= address < end for start, end in ranges):
+        ranges.append((address, address + STATE_SIZE))
 
     def cached_read(start, extent):
-        if any(base <= start and start + extent <= end for base, end in cached_ranges):
-            return saved_bytes(segments, start, extent)
+        if any(base <= start and start + extent <= end for base, end in ranges):
+            return read(start, extent)
         return None
 
-    missing_descriptor = None
-    visible_count = 0
-    try:
-        # Use the same descriptor validation with the stock cache's visibility.
-        for _ in segment_descriptions(raw, address, cached_read):
-            visible_count += 1
-    except MissingSegmentDescriptor as error:
-        missing_descriptor = error.address
-    except ValueError:
+    return cached_read, sum(end - start for start, end in ranges)
+
+
+def stock_free_members(raw, address, read, cached_bytes):
+    """Reconstruct the host reporter's size-class membership on captured bytes."""
+    smallmap, treemap = struct.unpack_from('<2I', raw)
+    groups = {}
+    remaining = cached_bytes // 8 + BIN_COUNT
+
+    def link_record(start, extent):
+        nonlocal remaining
+        if not remaining:
+            raise ValueError('The saved heap free-list traversal exceeds its capture work limit')
+        remaining -= 1
+        return read(start, extent)
+
+    def ring(anchor):
+        members = set()
+        cursor = anchor
+        while cursor not in members:
+            members.add(cursor)
+            chunk = link_record(cursor, CHUNK.size)
+            if chunk is None:
+                return members
+            cursor = CHUNK.unpack(chunk)[2]
+            if cursor == anchor:
+                return members
+        raise ValueError('The saved heap free-list ring does not return to its head')
+
+    for index in range(BIN_COUNT):
+        if smallmap & (1 << index):
+            groups['small', index, None] = ring(address + SMALL_BIN_OFFSET + 8 * index)
+        if not treemap & (1 << index):
+            continue
+        root, = struct.unpack_from('<I', raw, TREE_BIN_OFFSET + 4 * index)
+        pending = [root] if root else []
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                raise ValueError('The saved heap free-list tree repeats a node')
+            seen.add(node)
+            record = link_record(node, 32)
+            if record is None:
+                break
+            _, head, _, _, left, right, _, _ = struct.unpack('<8I', record)
+            extent = head & ~3
+            key = 'tree', index, extent
+            if key in groups:
+                raise ValueError('The saved heap tree has ambiguous same-size representatives')
+            groups[key] = ring(node)
+            pending.extend(child for child in (right, left) if child)
+
+    def listed(position, extent):
+        area, index = size_class(extent)
+        return position in groups.get((area, index, extent if area == 'tree' else None), ())
+
+    return listed
+
+
+def diagnostic_chunk_line(position, header):
+    if header[1] == FENCEPOST_HEAD:
+        return (f'{position + 8:08x} 00000010 [C|P] : {header[2]:08x} {header[3]:08x} -------- : '
+                '0000001b -------- <= FENCEPOST')
+    return chunk_line(position, header[1] & ~3, header)
+
+
+def stock_chunk_error(read, listed, position, header, previous, top, designated, least):
+    """Return the first applicable diagnostic, or None if the chunk passes."""
+    foot, head, forward, back = header
+    extent = head & ~3
+    used = bool(head & CURRENT_IN_USE)
+    if used and listed(position, extent):
+        return ('[ERROR] This chunk is found from the free list.',)
+    if not used:
+        if position != designated and not listed(position, extent):
+            return ('[ERROR] This chunk is not found from the free list.',)
+        if previous is not None and not previous & CURRENT_IN_USE:
+            # This branch increments the summary without a chunk diagnostic.
+            return ()
+    if (position + 8) % 16:
+        return ('^^^^^^^^', '[ERROR] This address is incorrect alignment.')
+    if position < least:
+        return ('^^^^^^^^', '[ERROR] Address for this chunk out of range.')
+
+    following = position + extent
+    record = read(following, CHUNK.size)
+    if record is None:
+        return ('[ERROR] Invalid address for the next chunk.', f'Next chunk address 0x{following:08x}')
+    following_header = CHUNK.unpack(record)
+    next_foot, next_head = following_header[:2]
+    if bool(next_head & PREVIOUS_IN_USE) != used:
+        message = ('[ERROR] PINUSE bit is not set for the next chunk.' if used else
+                   '[ERROR] PINUSE bit is set for the next chunk.')
+        label = ('Next chunk',) if used else ()
+        return (message, *label, diagnostic_chunk_line(following, following_header), '                     ^')
+    if used:
+        if not head & PREVIOUS_IN_USE:
+            prior = (position - foot) % ADDRESS_LIMIT
+            record = read(prior, CHUNK.size)
+            if record is None:
+                return ('[ERROR] Invalid address for the prev chunk.', f'Prev chunk address 0x{prior:08x}')
+            _, prior_head, _, _ = CHUNK.unpack(record)
+            if (prior + (prior_head & ~3)) % ADDRESS_LIMIT != position:
+                return ('[ERROR] The address of this chunk is mismatched with the address of the next chunk of the prev chunk.',)
         return None
-    if not unavailable and missing_descriptor is None:
+    if position == designated:
         return None
-    raw_link_is_missing = missing_descriptor is not None and saved_bytes(segments, missing_descriptor, SEGMENT.size) is None
-    if len(report['layout_issues']) != len(unavailable) + raw_link_is_missing:
+    if extent != 4 and extent % 16:
+        return ('         ^^^^^^^^', '[ERROR] The size of this chunk is incorrect.')
+    if extent == 4:
         return None
-
-    descriptors = descriptors[:visible_count]
-    prefix = descriptors[:prefix_count]
-    failures = descriptors[prefix_count:]
-    for entry in failures:
-        chunk = first_chunk_address(entry['address'])
-        if chunk + 16 > entry['address'] + entry['size'] or cached_read(chunk, 16) is not None:
-            return None
-
-    counts = []
-    findings = []
-    chunks = {} if mode != 'view' else None
-    least, designated = struct.unpack_from('<2I', raw, 16)
-    checks = (findings, designated, least) if chunks is not None else None
-    for entry in prefix:
-        counts.append(segment_counts(segments, entry['address'], entry['size'], top, checks=checks, chunks=chunks))
-    by_segment = {}
-    if prefix and checks is not None:
-        free_lists = check_free_lists(raw, address, chunks, {top, designated}, cached_read,
-                                     segments=prefix, adjacent_findings=findings)
-        by_segment = stock_errors_by_segment(free_lists)
-        if by_segment is None:
-            return None
-
-    lines = []
-    if mode != 'check':
-        lines.extend([*state_lines(raw), ''])
-    for index, entry in enumerate(prefix):
-        error = by_segment.get(entry['address'])
-        section = stock_segment_text(segments, index, entry, top, mode, error)
-        if section is None:
-            return None
-        section_lines, stop_after = section
-        lines.extend(section_lines)
-        if stop_after is not None:
-            counts[index] = segment_counts(segments, entry['address'], entry['size'], top, stop_after=stop_after)
-    for index, entry in enumerate(failures, prefix_count):
-        chunk = first_chunk_address(entry['address'])
-        if mode != 'check':
-            lines.extend(segment_header(index, entry))
-        lines.extend(('[ERROR] Invalid address for the chunk.', f'Chunk address 0x{chunk:08x}'))
-        if mode != 'check':
-            lines.append('')
-    if missing_descriptor is not None:
-        lines.extend(('[ERROR] Next segment address is invalid.', f'Next segment address 0x{missing_descriptor:08x}'))
-    counts.extend([(8, 0, 0, 0)] * len(failures))
-    totals = segment_totals(descriptors, counts)
-    lines.extend(summary_lines(totals, errors=len(by_segment) + len(failures) + (missing_descriptor is not None)))
-    return '\n'.join(lines)
+    if next_foot != extent:
+        return ('         ^^^^^^^^                         ^^^^^^^^',
+                '[ERROR] Foot size is mismatched with the size of this chunk.')
+    if not head & PREVIOUS_IN_USE:
+        return ('                     ^', '[ERROR] PINUSE bit is not set for this chunk.')
+    if following != top and not next_head & CURRENT_IN_USE:
+        return ('                   ^', '[ERROR] CINUSE bit is not set for the next chunk.')
+    for target, word, label, opposite, column, opposite_column in (
+        (forward, 3, 'Forward', 'Back', '                          ^^^^^^^^', '                                   ^^^^^^^^'),
+        (back, 2, 'Back', 'Forward', '                                   ^^^^^^^^', '                          ^^^^^^^^'),
+    ):
+        record = read(target, CHUNK.size)
+        if record is None:
+            return (column, f'[ERROR] Invalid address for the {label}.')
+        linked = CHUNK.unpack(record)
+        if linked[word] != position:
+            return ('^^^^^^^^', f'[ERROR] The address of this chunk is mismatched with {opposite} of the {label} chunk.',
+                    f'{label} chunk', diagnostic_chunk_line(target, linked), opposite_column)
+    return None
 
 
-def stock_errors_by_segment(free_lists):
-    errors = free_lists['stock_first_errors']
-    if errors is None or any(issue != MISSING_MEMBERSHIP for issue in free_lists['findings']):
-        return None
-    return {row['segment_address']: row for row in errors}
+def stock_segment_report(read, listed, index, descriptor, top, designated, least, mode):
+    view = mode != 'check'
+    lines = list(segment_header(index, descriptor)) if view else []
+    base, end = descriptor['address'], descriptor['address'] + descriptor['size']
+    position = first_chunk_address(base)
+    in_use, free = 8, 0
+    max_in_use = max_free = 0
+    previous = None
+    after_top = False
+    next_foot = next_head = 0
+    failed = False
 
+    while True:
+        record = read(position, CHUNK.size) if position + CHUNK.size <= end else None
+        if record is None:
+            lines.extend(('[ERROR] Invalid address for the chunk.', f'Chunk address 0x{position:08x}'))
+            failed = True
+            break
+        header = CHUNK.unpack(record)
+        _, head, forward, back = header
+        extent = head & ~3
+        following = position + extent
+        if not extent or following > end:
+            raise ValueError('A saved heap chunk has an invalid extent. Use the JSON report for diagnostics.')
+        if view and following < end:
+            next_record = read(following, CHUNK.size)
+            if next_record is not None:
+                next_foot, next_head = struct.unpack_from('<2I', next_record)
+        if head == FENCEPOST_HEAD:
+            if view:
+                payload = f'{forward:08x} {back:08x} {next_foot:08x}'
+                lines.append(f'{position + 8:08x} 00000010 [C|P] : {payload} : 0000001b -------- <= FENCEPOST')
+            in_use += 24
+            break
+        if view:
+            management = ('-------- <= TOP_FOOT' if after_top else
+                          f'{(0x1b if next_head == FENCEPOST_HEAD else next_head):08x}')
+            lines.append(chunk_line(position, extent, header, f'{next_foot:08x}', management))
+        if head & CURRENT_IN_USE or after_top:
+            in_use += extent
+            max_in_use = max(max_in_use, extent)
+        else:
+            free += extent
+            max_free = max(max_free, extent)
+        if after_top:
+            break
+        if listed is not None and position != top:
+            detail = stock_chunk_error(read, listed, position, header, previous, top, designated, least)
+            if detail is not None:
+                if not view and detail:
+                    lines.append(diagnostic_chunk_line(position, header))
+                lines.extend(detail)
+                failed = True
+                break
+        previous = head
+        after_top = position == top
+        position = following
 
-def stock_segment_text(segments, index, descriptor, top, mode, error):
-    position = None
-    details = []
-    if error is not None:
-        diagnostic = STOCK_CHUNK_DIAGNOSTICS.get(error['message'])
-        if diagnostic is None:
-            return None
-        messages, include_following = diagnostic
-        position = descriptor['address'] + error['offset']
-        header = struct.unpack_from('<4I', saved_bytes(segments, position, 16))
-        extent = header[1] & ~3
-        if mode == 'check':
-            details.append(chunk_line(position, extent, header))
-        details.extend(messages)
-        if include_following:
-            following = position + extent
-            next_header = struct.unpack_from('<4I', saved_bytes(segments, following, 16))
-            next_extent = next_header[1] & ~3
-            if next_header[1] == FENCEPOST_HEAD or next_extent < 4:
-                return None
-            details.extend((chunk_line(following, next_extent, next_header), '                     ^'))
-    if mode == 'check':
-        return details, position
-    lines = list(segment_lines(segments, index, descriptor, top, stop_after=position))
-    if error is not None:
-        lines.extend(details)
+    if view:
         lines.append('')
-    return lines, position
-
-
-def stock_error_text(raw, segments, report, top, mode):
-    descriptors = report['segments']
-    by_segment = stock_errors_by_segment(report['free_lists'])
-    if not by_segment:
-        return None
-    lines = []
-    counts = []
-    if mode == 'both':
-        lines.extend([*state_lines(raw), ''])
-    for index, descriptor in enumerate(descriptors):
-        base, size = descriptor['address'], descriptor['size']
-        section = stock_segment_text(segments, index, descriptor, top, mode, by_segment.get(base))
-        if section is None:
-            return None
-        section_lines, position = section
-        lines.extend(section_lines)
-        # ChunksDump includes the chunk that caused the check failure.
-        counts.append(segment_counts(segments, base, size, top, stop_after=position))
-    lines.extend(summary_lines(segment_totals(descriptors, counts), errors=len(by_segment)))
-    return '\n'.join(lines)
+    return lines, (in_use, free, max_in_use, max_free), failed
 
 
 def heap_sdk_text(core, libraries, address=None, *, mode='both'):
@@ -251,29 +295,28 @@ def heap_sdk_text(core, libraries, address=None, *, mode='both'):
     raw = saved_bytes(segments, address, STATE_SIZE)
     if raw is None:
         return '[ERROR] Invalid address for the malloc_state.  Is this a full dump?\n'
-    top, _, magic = struct.unpack_from('<3I', raw, 24)
+    least, designated, top, _, magic = struct.unpack_from('<5I', raw, 16)
     if magic != STATE_MAGIC:
         return '[ERROR] Invalid malloc_state.\n'
     if not top:
         return '\n'.join([*state_lines(raw), '', 'not initialized.', ''])
 
-    report = heap_report(core, None, address, bins=True)
-    if not report['complete'] or not report['free_lists']['complete']:
-        partial = truncated_segments_text(raw, address, top, segments, report, mode)
-        if partial is not None:
-            return partial
-        raise ValueError('SDK heap text requires a complete heap layout and list inventory. '
-                         'Use the JSON report for diagnostics.')
-    if mode != 'view' and report['free_lists']['stock_first_errors'] != []:
-        diagnostic = stock_error_text(raw, segments, report, top, mode)
-        if diagnostic is not None:
-            return diagnostic
-        raise ValueError('Exact SDK check text is unavailable for these heap findings. Use the JSON report for diagnostics.')
-    lines = []
-    if mode != 'check':
-        lines.extend(state_lines(raw))
-        lines.append('')
-        for index, descriptor in enumerate(report['segments']):
-            lines.extend(segment_lines(segments, index, descriptor, top))
-    lines.extend(summary_lines(report['totals']))
+    read, cached_bytes = cached_heap_read(raw, address, segments)
+    listed = stock_free_members(raw, address, read, cached_bytes) if mode != 'view' else None
+    lines = [*state_lines(raw), ''] if mode != 'check' else []
+    descriptors, counts = [], []
+    errors = 0
+    try:
+        for index, (base, size, flags) in enumerate(segment_descriptions(raw, address, read, stop_at_empty=True)):
+            descriptor = dict(address=base, size=size, flags=flags)
+            content, accounting, failed = stock_segment_report(read, listed, index, descriptor,
+                                                                top, designated, least, mode)
+            descriptors.append(descriptor)
+            counts.append(accounting)
+            lines.extend(content)
+            errors += failed
+    except MissingSegmentDescriptor as error:
+        lines.extend(('[ERROR] Next segment address is invalid.', f'Next segment address 0x{error.address:08x}'))
+        errors += 1
+    lines.extend(summary_lines(segment_totals(descriptors, counts), errors))
     return '\n'.join(lines)

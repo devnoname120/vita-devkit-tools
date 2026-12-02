@@ -30,7 +30,10 @@ struct vita_record {
 
 _Static_assert(sizeof(struct vita_record) == 32, "Vita record layout");
 enum { MAX_FORMAT = 0x10000, MAX_RECORDS = 2048, MAX_DATA = 128 * 1024,
-       MAX_AGG_DATA = 2 * MAX_DATA, MAX_TEXT = 1024 * 1024, VITA_CPUS = 4 };
+       MAX_AGG_DATA = 2 * MAX_DATA, MAX_TEXT = 1024 * 1024, VITA_CPUS = 4,
+       DEFAULT_STRSIZE = 256,
+       HISTOGRAM_SIDE_WIDTH = 40, HISTOGRAM_BAR_WIDTH = HISTOGRAM_SIDE_WIDTH + 1,
+       QUANTIZE_BUCKETS = 127, QUANTIZE_ZERO = 63, STOCK_SIGNIFICAND_BITS = 53 };
 #define AGG_SNAPSHOT UINT32_MAX
 #define AGG_RESULTS (UINT32_MAX - 1)
 #define TARGET_SYMBOLS (UINT32_MAX - 2)
@@ -40,6 +43,7 @@ enum { MAX_FORMAT = 0x10000, MAX_RECORDS = 2048, MAX_DATA = 128 * 1024,
 #define FORMAT_BUFFERED (UINT32_MAX - 6)
 #define AGG_PRINT (UINT32_MAX - 7)
 #define AGG_SORTED_RESULTS (UINT32_MAX - 8)
+#define FORMAT_SYSTEM (UINT32_MAX - 9)
 #define BUFFER_FRAME UINT32_MAX
 
 /* libdtrace already loads the CTF library. Keep formatter builds that link
@@ -50,6 +54,17 @@ enum { MAX_FORMAT = 0x10000, MAX_RECORDS = 2048, MAX_DATA = 128 * 1024,
 static void *formats[UINT16_MAX + 1];
 static unsigned char data[MAX_AGG_DATA + 1];
 static char text[MAX_TEXT];
+static char repaired_text[MAX_TEXT];
+static char histogram_text[MAX_TEXT];
+
+struct text_repair {
+    size_t original_size;
+    size_t position;
+    int exact;
+    int embedded_nul;
+    char *unique_tables;
+    size_t unique_position;
+};
 
 struct agg_layout {
     struct agg_layout *next;
@@ -61,6 +76,12 @@ struct printed_aggregation {
     dtrace_aggdesc_t *desc;
 };
 
+struct system_format {
+    struct system_format *next;
+    char *pattern;
+    void *format;
+};
+
 struct target_symbol {
     uint64_t begin, end, highest_end;
     char *module, *name;
@@ -69,18 +90,24 @@ struct target_symbol {
 
 struct consumer {
     struct agg_layout *layouts;
+    struct system_format *system_formats;
     dtrace_eprobedesc_t *event;
     const char *pattern;
     size_t pending;
+    size_t strsize;
     struct target_symbol *symbols;
     size_t symbol_count;
+    struct target_symbol *modules;
+    size_t module_count;
     unsigned char options[MAX_FORMAT];
     unsigned int cpus;
     uint32_t pending_cpu;
     int buffered;
     int buffered_registered;
     int sorted_results;
+    int has_histograms;
     size_t *buffered_text_size;
+    struct text_repair *plain_repair;
 };
 
 /* The formatter process opens one vectored libdtrace session. Its user
@@ -248,9 +275,25 @@ static const struct target_symbol *find_symbol(const struct consumer *state, uin
     return NULL;
 }
 
+static const struct target_symbol *find_module(const struct consumer *state, uint32_t pid, uint64_t address)
+{
+    const struct target_symbol *match = NULL;
+    for (size_t i = 0; i < state->module_count; ++i) {
+        const struct target_symbol *row = &state->modules[i];
+        if (row->pid != pid || address < row->begin || address >= row->end)
+            continue;
+        if (match && strcmp(match->module, row->module))
+            return NULL;
+        match = row;
+    }
+    return match;
+}
+
 static int lookup_symbol(void *context, GElf_Addr address, GElf_Sym *symbol, dtrace_syminfo_t *info)
 {
     const struct target_symbol *row = find_symbol(context, 0, address);
+    if (!row && !symbol)
+        row = find_module(context, 0, address);
     if (row) {
         if (symbol) {
             *symbol = (GElf_Sym) {
@@ -259,7 +302,8 @@ static int lookup_symbol(void *context, GElf_Addr address, GElf_Sym *symbol, dtr
             };
         }
         if (info) {
-            *info = (dtrace_syminfo_t) { .dts_object = row->module, .dts_name = row->name };
+            *info = (dtrace_syminfo_t) { .dts_object = row->module,
+                                        .dts_name = row->name[0] ? row->name : NULL };
         }
         return 0;
     }
@@ -273,8 +317,12 @@ int dtrace_uaddr2str(dtrace_hdl_t *dt, pid_t pid, uint64_t address, char *output
 {
     (void)dt;
     const struct target_symbol *row = pid ? find_symbol(&consumer, (uint32_t)pid, address) : NULL;
-    if (!row)
+    if (!row) {
+        row = pid ? find_module(&consumer, (uint32_t)pid, address) : NULL;
+        if (row)
+            return snprintf(output, capacity, "%s`0x%" PRIx64, row->module, address);
         return snprintf(output, capacity, "0x%" PRIx64, address);
+    }
     if (address == row->begin)
         return snprintf(output, capacity, "%s`%s", row->module, row->name);
     return snprintf(output, capacity, "%s`%s+0x%" PRIx64, row->module, row->name, address - row->begin);
@@ -312,28 +360,43 @@ static int read_symbols(struct consumer *consumer, uint32_t count, int scoped)
     consumer->symbols = calloc(count, sizeof(consumer->symbols[0]));
     if (!consumer->symbols)
         return 1;
+    /* An empty symbol name carries a module-only range in the same map.
+       Keep those rows out of the normal symbol interval index. */
+    consumer->modules = consumer->symbols + count;
+    const struct target_symbol *previous = NULL;
     for (uint32_t i = 0; i < count; ++i) {
-        struct target_symbol *row = &consumer->symbols[i];
+        struct target_symbol row = {0};
         uint64_t bounds[2];
         uint32_t lengths[2];
-        if ((scoped && fread(&row->pid, sizeof(row->pid), 1, stdin) != 1) ||
+        if ((scoped && fread(&row.pid, sizeof(row.pid), 1, stdin) != 1) ||
             fread(bounds, sizeof(bounds), 1, stdin) != 1 || bounds[0] >= bounds[1] ||
             fread(lengths, sizeof(lengths), 1, stdin) != 1)
             return 1;
-        if (i && (row[-1].pid > row->pid || (row[-1].pid == row->pid && bounds[0] <= row[-1].begin)))
+        if (previous && (previous->pid > row.pid || (previous->pid == row.pid && bounds[0] < previous->begin)))
             return 1;
-        row->begin = bounds[0];
-        row->end = bounds[1];
-        row->highest_end = bounds[1];
-        if (i && row[-1].pid == row->pid && row[-1].highest_end > row->highest_end)
-            row->highest_end = row[-1].highest_end;
-        consumer->symbol_count = i + 1;
-        row->module = read_string(lengths[0]);
-        if (!row->module)
+        row.begin = bounds[0];
+        row.end = bounds[1];
+        row.highest_end = row.end;
+        row.module = read_string(lengths[0]);
+        row.name = row.module ? read_string(lengths[1]) : NULL;
+        const struct target_symbol *last = consumer->symbol_count ?
+            &consumer->symbols[consumer->symbol_count - 1] : NULL;
+        if (!row.name || (row.name[0] && last && last->pid == row.pid && last->begin >= row.begin)) {
+            free(row.module);
+            free(row.name);
             return 1;
-        row->name = read_string(lengths[1]);
-        if (!row->name)
-            return 1;
+        }
+        if (row.name[0]) {
+            if (last && last->pid == row.pid && last->highest_end > row.highest_end)
+                row.highest_end = last->highest_end;
+            struct target_symbol *target = &consumer->symbols[consumer->symbol_count++];
+            *target = row;
+            previous = target;
+        } else {
+            *--consumer->modules = row;
+            ++consumer->module_count;
+            previous = consumer->modules;
+        }
     }
     return acknowledge();
 }
@@ -389,8 +452,10 @@ static int snapshot(dtrace_hdl_t *dt, struct consumer *consumer, const struct re
             return 1;
         /* llquantize is absent from the Vita SDK. Oracle's reducer divides
            by the parameter word, which is zero in a new per-CPU slot. */
-        if (consumer->cpus > 1 && row->desc.dtagd_rec[header[2] - 1].dtrd_action == DTRACEAGG_LLQUANTIZE)
+        unsigned action = row->desc.dtagd_rec[header[2] - 1].dtrd_action;
+        if (consumer->cpus > 1 && action == DTRACEAGG_LLQUANTIZE)
             return 1;
+        consumer->has_histograms |= action == DTRACEAGG_QUANTIZE || action == DTRACEAGG_LQUANTIZE;
         /* A compiler statement pointer is meaningful only in the compiler
            process. The aggregate payload already contains its variable ID. */
         for (uint32_t record = 0; record < header[2]; ++record)
@@ -424,28 +489,137 @@ static int write_aggregation(const dtrace_aggdata_t *row, void *arg)
     return DTRACE_AGGWALK_NEXT;
 }
 
-static int format_option(dtrace_hdl_t *dt, const struct request *request)
+static int format_option(dtrace_hdl_t *dt, struct consumer *consumer, const struct request *request)
 {
     const char *const names[] = {
-        [12] = "quiet", [19] = "stackindent", [20] = "rawbytes",
+        [6] = "strsize", [12] = "quiet", [19] = "stackindent", [20] = "rawbytes",
         [23] = "aggsortkey", [24] = "aggsortrev", [25] = "aggsortpos", [26] = "aggsortkeypos",
     };
-    uint32_t value;
+    uint64_t value;
     uint32_t option = request->count;
     if (option >= sizeof(names) / sizeof(names[0]) || !names[option])
         return 1;
-    if (!request->data_size && (option == 19 || option >= 23))
-        return dtrace_setopt(dt, names[option], "unset") || acknowledge();
-    if (request->data_size != sizeof(value) || fread(&value, sizeof(value), 1, stdin) != 1)
+    if (!request->data_size) {
+        if (option == 6) {
+            consumer->strsize = DEFAULT_STRSIZE;
+            return acknowledge();
+        }
+        if (option == 19 || option >= 23)
+            return dtrace_setopt(dt, names[option], "unset") || acknowledge();
         return 1;
+    }
+    if (request->data_size != sizeof(value) || fread(&value, sizeof(value), 1, stdin) != 1 ||
+        value >= (UINT64_C(1) << 63))
+        return 1;
+    if (option == 6) {
+        if (!value || value > MAX_TEXT)
+            return 1;
+        consumer->strsize = (size_t)value;
+        return acknowledge();
+    }
     /* Positions beyond the largest input tuple or join fall back to zero. */
     if ((option == 25 || option == 26) && value >= MAX_RECORDS)
         value = 0;
-    char number[16];
-    snprintf(number, sizeof(number), "%" PRIu32, value);
+    char number[32];
+    snprintf(number, sizeof(number), "%" PRIu64, value);
     int boolean = option == 12 || option == 20;
     const char *argument = boolean ? (value ? "true" : "false") : number;
     return dtrace_setopt(dt, names[option], argument) || acknowledge();
+}
+
+struct system_sink {
+    char *buffer;
+    size_t capacity;
+    size_t used;
+};
+
+static ssize_t save_system_text(void *cookie, const char *bytes, size_t size)
+{
+    struct system_sink *sink = cookie;
+    size_t valid = strnlen(bytes, size);
+    if (sink->used < sink->capacity) {
+        size_t room = sink->capacity - sink->used;
+        size_t copy = valid < room ? valid : room;
+        memcpy(sink->buffer + sink->used, bytes, copy);
+        sink->used += copy;
+    }
+    return (ssize_t)size;
+}
+
+static void *system_format_handle(dtrace_hdl_t *dt, struct consumer *consumer, const char *pattern)
+{
+    for (struct system_format *row = consumer->system_formats; row; row = row->next) {
+        if (strcmp(row->pattern, pattern) == 0)
+            return row->format;
+    }
+    void *format = dtrace_printf_create(dt, pattern);
+    if (!format)
+        return NULL;
+    struct system_format *row = malloc(sizeof(*row));
+    char *copy = row ? strdup(pattern) : NULL;
+    if (!row || !copy) {
+        free(copy);
+        free(row);
+        return format;
+    }
+    row->next = consumer->system_formats;
+    row->pattern = copy;
+    row->format = format;
+    consumer->system_formats = row;
+    return format;
+}
+
+static int format_system(dtrace_hdl_t *dt, struct consumer *consumer, const struct request *request)
+{
+    uint32_t pattern_size;
+    char pattern[MAX_FORMAT];
+    dtrace_recdesc_t native[MAX_RECORDS];
+    if (!request->count || request->count > MAX_RECORDS || request->data_size < sizeof(uint32_t) ||
+        fread(&pattern_size, sizeof(pattern_size), 1, stdin) != 1 ||
+        !pattern_size || pattern_size > sizeof(pattern) ||
+        fread(pattern, 1, pattern_size, stdin) != pattern_size ||
+        memchr(pattern, 0, pattern_size) != pattern + pattern_size - 1 ||
+        read_layout(native, request->count, request->data_size) ||
+        fread(data, 1, request->data_size, stdin) != request->data_size) {
+        fputs("Invalid DTrace system format request\n", stderr);
+        return 1;
+    }
+    for (uint32_t i = 0; i < request->count; ++i) {
+        if (native[i].dtrd_action != DTRACEACT_SYSTEM)
+            return 1;
+    }
+    data[request->data_size] = 0;
+    void *format = system_format_handle(dt, consumer, pattern);
+    if (!format) {
+        fprintf(stderr, "DTrace system format failed: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
+        return 1;
+    }
+    size_t limit = consumer->strsize ? consumer->strsize - 1 : 0;
+    if (limit >= sizeof(text))
+        limit = sizeof(text) - 1;
+    struct system_sink sink = { .buffer = text, .capacity = limit, .used = 0 };
+    FILE *output = fopencookie(&sink, "w", (cookie_io_functions_t){ .write = save_system_text });
+    if (!output) {
+        perror("fopencookie");
+        return 1;
+    }
+    setvbuf(output, NULL, _IONBF, 0);
+    /* Strictly format into memory without ever calling dtrace_system() or system(). */
+    const dtrace_probedata_t probe = { .dtpda_handle = dt, .dtpda_data = (char *)data };
+    int consumed = dtrace_fprintf(dt, output, format, &probe, native, request->count,
+                                  data, request->data_size);
+    if (fclose(output) != 0) {
+        perror("DTrace formatted system output");
+        return 1;
+    }
+    if (consumed < 0 || (uint32_t)consumed > request->count ||
+        (consumed == 0 ? request->count != 1 : (uint32_t)consumed != request->count)) {
+        fprintf(stderr, "DTrace system formatting failed: %s\n", dtrace_errmsg(dt, dtrace_errno(dt)));
+        return 1;
+    }
+    uint32_t reply[] = { consumed ? (uint32_t)consumed : 1, (uint32_t)sink.used };
+    return fwrite(reply, sizeof(reply), 1, stdout) != 1 ||
+           fwrite(text, 1, sink.used, stdout) != sink.used || fflush(stdout) != 0;
 }
 
 static int format_type(dtrace_hdl_t *dt, const struct request *request)
@@ -467,6 +641,256 @@ static int format_type(dtrace_hdl_t *dt, const struct request *request)
            fwrite(name, 1, length, stdout) != length || fflush(stdout) != 0;
 }
 
+typedef unsigned __int128 histogram_integer;
+
+static unsigned histogram_bits(histogram_integer value)
+{
+    uint64_t high = value >> 64;
+    uint64_t low = value;
+    if (high)
+        return 128 - __builtin_clzll(high);
+    return low ? 64 - __builtin_clzll(low) : 0;
+}
+
+static histogram_integer divide_nearest_even(histogram_integer numerator, histogram_integer denominator)
+{
+    histogram_integer quotient = numerator / denominator;
+    histogram_integer twice_remainder = 2 * (numerator % denominator);
+    return quotient + (twice_remainder > denominator ||
+                       (twice_remainder == denominator && (quotient & 1)));
+}
+
+static histogram_integer round_stock_integer(histogram_integer value)
+{
+    unsigned bits = histogram_bits(value);
+    if (bits <= STOCK_SIGNIFICAND_BITS)
+        return value;
+    unsigned shift = bits - STOCK_SIGNIFICAND_BITS;
+    return divide_nearest_even(value, (histogram_integer)1 << shift) << shift;
+}
+
+static unsigned histogram_depth(uint64_t magnitude, unsigned width, histogram_integer total)
+{
+    /* Emulate the stock CLI's 53-bit x87 arithmetic with integer rounding.
+       Ratios below a quarter round to zero and need no significand scaling. */
+    histogram_integer numerator = round_stock_integer((histogram_integer)magnitude * width);
+    if (!numerator || numerator * 4 < total)
+        return 0;
+    unsigned top_bit = STOCK_SIGNIFICAND_BITS - 1;
+    unsigned shift = top_bit + histogram_bits(total) - histogram_bits(numerator);
+    histogram_integer scaled = numerator << shift;
+    if (scaled < total << top_bit) {
+        ++shift;
+        scaled <<= 1;
+    }
+    histogram_integer ratio = divide_nearest_even(scaled, total);
+    return round_stock_integer(ratio + ((histogram_integer)1 << (shift - 1))) >> shift;
+}
+
+static uint64_t histogram_word(const char *words, size_t index)
+{
+    uint64_t word;
+    memcpy(&word, words + index * sizeof(word), sizeof(word));
+    return word;
+}
+
+static uint64_t histogram_magnitude(uint64_t word)
+{
+    return word > INT64_MAX ? -word : word;
+}
+
+static void format_histogram_label(char field[32], size_t index, uint64_t geometry, uint32_t divisor)
+{
+    if (!geometry) {
+        int distance = (int)index - QUANTIZE_ZERO;
+        int64_t value = distance ? INT64_C(1) << (abs(distance) - 1) : 0;
+        snprintf(field, 32, "%16" PRId64, distance < 0 ? -value : value);
+        return;
+    }
+    uint32_t base = (uint32_t)geometry;
+    uint32_t step = geometry >> 48;
+    size_t levels = (uint16_t)(geometry >> 32);
+    uint32_t bits = index ? base + (uint32_t)(index - 1) * step : base / divisor;
+    int32_t value;
+    memcpy(&value, &bits, sizeof(value));
+    if (!index || index == levels + 1) {
+        char relation[16];
+        snprintf(relation, sizeof(relation), "%s %" PRId32, index ? ">=" : "<", value);
+        snprintf(field, 32, "%16s", relation);
+    } else {
+        snprintf(field, 32, "%16" PRId32, value);
+    }
+}
+
+static const char *repair_histogram(const dtrace_bufdata_t *chunk, size_t length)
+{
+    static const char heading[] = "\n           value  ------------- Distribution ------------- count    \n";
+    const dtrace_recdesc_t *record = chunk->dtbda_recdesc;
+    const dtrace_aggdata_t *aggregate = chunk->dtbda_aggdata;
+    if (!(chunk->dtbda_flags & DTRACE_BUFDATA_AGGVAL) || !aggregate || !record || !aggregate->dtada_normal ||
+        (record->dtrd_action != DTRACEAGG_LQUANTIZE && record->dtrd_action != DTRACEAGG_QUANTIZE) ||
+        record->dtrd_size < sizeof(uint64_t) || record->dtrd_size % sizeof(uint64_t) ||
+        record->dtrd_offset > aggregate->dtada_size ||
+        record->dtrd_size > aggregate->dtada_size - record->dtrd_offset)
+        return NULL;
+    const char *payload = chunk->dtbda_buffered;
+    size_t prefix = 0;
+    /* A keyless default printa can place its leading separator in the
+       same typed value callback as the table. */
+    while (prefix + 1 < length && payload[prefix] == '\n' && payload[prefix + 1] == '\n')
+        ++prefix;
+    size_t position = prefix + sizeof(heading) - 1;
+    if (position >= length || memcmp(payload + prefix, heading, sizeof(heading) - 1))
+        return NULL;
+
+    const char *words = aggregate->dtada_data + record->dtrd_offset;
+    size_t buckets = record->dtrd_size / sizeof(uint64_t);
+    uint64_t geometry = 0;
+    if (record->dtrd_action == DTRACEAGG_LQUANTIZE) {
+        geometry = histogram_word(words, 0);
+        size_t levels = (uint16_t)(geometry >> 32);
+        if (!levels || !(geometry >> 48) || buckets != levels + 3)
+            return NULL;
+        words += sizeof(uint64_t);
+        --buckets;
+    } else if (buckets != QUANTIZE_BUCKETS) {
+        return NULL;
+    }
+
+    size_t first = 0, last = buckets - 1;
+    while (first < buckets && !histogram_word(words, first))
+        ++first;
+    if (first == buckets || (!geometry && first == last)) {
+        first = geometry ? 0 : QUANTIZE_ZERO - 1;
+        last = first + 2;
+    } else {
+        if (first)
+            --first;
+        while (last > first && !histogram_word(words, last))
+            --last;
+        if (last + 1 < buckets)
+            ++last;
+    }
+
+    int positives = 0, negatives = 0;
+    histogram_integer total = 0;
+    for (size_t i = first; i <= last; ++i) {
+        uint64_t word = histogram_word(words, i);
+        positives |= word > 0 && word <= INT64_MAX;
+        negatives |= word > INT64_MAX;
+        total = round_stock_integer(total + histogram_magnitude(word));
+    }
+    unsigned left = negatives ? (positives ? HISTOGRAM_SIDE_WIDTH / 2 : HISTOGRAM_SIDE_WIDTH) : 0;
+    uint32_t divisor = (uint32_t)aggregate->dtada_normal;
+    if (geometry && !first && !divisor)
+        return NULL;
+    memcpy(histogram_text, payload, length);
+    /* Keep this callback's byte count and allow a rewrite only after the
+       labels, signed distribution layout and count fields all match. */
+    for (size_t i = first; i <= last; ++i) {
+        char linked_label[32], stock_label[32], count_text[32];
+        format_histogram_label(linked_label, i, geometry, 1);
+        format_histogram_label(stock_label, i, geometry, divisor);
+        size_t label_length = strlen(linked_label);
+        uint64_t word = histogram_word(words, i);
+        uint64_t count_bits = word / aggregate->dtada_normal;
+        int64_t count;
+        memcpy(&count, &count_bits, sizeof(count));
+        snprintf(count_text, sizeof(count_text), " %-9" PRId64 "\n", count);
+        size_t count_length = strlen(count_text);
+        size_t bar = position + label_length + 1;
+        size_t next = bar + HISTOGRAM_BAR_WIDTH + count_length;
+        if (next > length || payload[bar - 1] != ' ' || payload[bar + left] != '|' ||
+            (memcmp(payload + position, linked_label, label_length) &&
+             memcmp(payload + position, stock_label, label_length)) ||
+            memcmp(payload + bar + HISTOGRAM_BAR_WIDTH, count_text, count_length) ||
+            strspn(payload + bar, " @") != left ||
+            strspn(payload + bar + left + 1, " @") != HISTOGRAM_SIDE_WIDTH - left + 1)
+            return NULL;
+
+        int negative = word > INT64_MAX;
+        unsigned width = negative ? left : HISTOGRAM_SIDE_WIDTH - left;
+        unsigned depth = histogram_depth(histogram_magnitude(word), width, total);
+        if (depth > width)
+            return NULL;
+        memcpy(histogram_text + position, stock_label, label_length);
+        memset(histogram_text + bar, ' ', HISTOGRAM_BAR_WIDTH);
+        histogram_text[bar + left] = '|';
+        memset(histogram_text + bar + (negative ? left - depth : left + 1), '@', depth);
+        position = next;
+    }
+    return position == length && memcmp(histogram_text, payload, length) ? histogram_text : NULL;
+}
+
+static size_t skip_text_padding(const struct text_repair *repair, size_t position)
+{
+    while (position < repair->original_size && (!text[position] || text[position] == ' '))
+        ++position;
+    return position;
+}
+
+static int align_padded_output(struct text_repair *repair, const char *payload, size_t length,
+                               const char *replacement)
+{
+    /* The callback stream consists of ordered prefixes of the plain
+       writes. A full match ignoring spaces and NULs proves only padding
+       was lost and gives each remaining byte its original position. */
+    size_t position = repair->position;
+    if (replacement) {
+        /* A proven histogram chunk starts with a newline and must match
+           in full before the presentation fields can be replaced. */
+        position = skip_text_padding(repair, position);
+        if (length > repair->original_size - position || memcmp(text + position, payload, length))
+            return 0;
+        memcpy(repaired_text + position, replacement, length);
+        repair->position = position + length;
+        return 1;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if (payload[i] == ' ')
+            continue;
+        position = skip_text_padding(repair, position);
+        if (position == repair->original_size || text[position] != payload[i])
+            return 0;
+        ++position;
+    }
+    repair->position = position;
+    return 1;
+}
+
+static void repair_plain_chunk(struct text_repair *repair, const char *payload, size_t length,
+                               const char *replacement)
+{
+    if (!repair)
+        return;
+    if (repair->exact && repair->embedded_nul) {
+        repair->exact = align_padded_output(repair, payload, length, replacement);
+    } else if (repair->exact) {
+        size_t position = repair->position;
+        if (length > repair->original_size - position || memcmp(payload, text + position, length)) {
+            repair->exact = 0;
+        } else {
+            if (replacement)
+                memcpy(repaired_text + position, replacement, length);
+            repair->position += length;
+        }
+    }
+    if (!repair->unique_tables || repair->unique_position == SIZE_MAX || !replacement)
+        return;
+    /* AGGVAL flushes the complete ASCII histogram even if another chunk
+       has an embedded NUL and its published string loses the suffix. */
+    const char *match = memmem(text, repair->original_size, payload, length);
+    if (!match || memmem(match + 1, repair->original_size - (match - text) - 1, payload, length))
+        return;
+    size_t position = match - text;
+    if (position < repair->unique_position) {
+        repair->unique_position = SIZE_MAX;
+        return;
+    }
+    memcpy(repair->unique_tables + position, replacement, length);
+    repair->unique_position = position + length;
+}
+
 static int buffered_output(const dtrace_bufdata_t *chunk, void *arg)
 {
     struct consumer *consumer = arg;
@@ -478,16 +902,23 @@ static int buffered_output(const dtrace_bufdata_t *chunk, void *arg)
         return aggregate && write_aggregation(aggregate, consumer) == DTRACE_AGGWALK_NEXT ?
                DTRACE_HANDLE_OK : DTRACE_HANDLE_ABORT;
     }
-    size_t length = strlen(chunk->dtbda_buffered);
+    const char *payload = chunk->dtbda_buffered;
+    size_t length = strlen(payload);
     if (length > sizeof(text))
         return DTRACE_HANDLE_ABORT;
+    const char *replacement = repair_histogram(chunk, length);
+    repair_plain_chunk(consumer->plain_repair, payload, length, replacement);
+    if (replacement)
+        payload = replacement;
     if (consumer->buffered_text_size) {
         size_t *used = consumer->buffered_text_size;
         if (length > sizeof(text) - *used)
             return DTRACE_HANDLE_ABORT;
-        memcpy(text + *used, chunk->dtbda_buffered, length);
+        memcpy(text + *used, payload, length);
         *used += length;
     }
+    if (!consumer->buffered)
+        return DTRACE_HANDLE_OK;
     uint64_t variable = aggregate ? aggregate->dtada_desc->dtagd_varid : 0;
     uint32_t header[] = {
         BUFFER_FRAME, length, (chunk->dtbda_probe ? 1 : 0) | (record ? 2 : 0) | (aggregate ? 4 : 0),
@@ -506,7 +937,7 @@ static int buffered_output(const dtrace_bufdata_t *chunk, void *arg)
     }
     return fwrite(header, sizeof(header), 1, stdout) != 1 ||
            fwrite(data_prefix, sizeof(data_prefix), 1, stdout) != 1 ||
-           fwrite(chunk->dtbda_buffered, 1, length, stdout) != length
+           fwrite(payload, 1, length, stdout) != length
         ? DTRACE_HANDLE_ABORT : DTRACE_HANDLE_OK;
 }
 
@@ -618,6 +1049,17 @@ static int consume_action(dtrace_hdl_t *dt, FILE *output, struct consumer *consu
     return result < 0 || consumer->pending ? -1 : (int)request->count;
 }
 
+static int has_histogram_row(const dtrace_aggdata_t *row, void *arg)
+{
+    const dtrace_aggdesc_t *desc = row->dtada_desc;
+    if (desc->dtagd_nrecs) {
+        dtrace_actkind_t kind = desc->dtagd_rec[desc->dtagd_nrecs - 1].dtrd_action;
+        if (kind == DTRACEAGG_QUANTIZE || kind == DTRACEAGG_LQUANTIZE)
+            *(int *)arg = 1;
+    }
+    return DTRACE_AGGWALK_NEXT;
+}
+
 static int render(dtrace_hdl_t *dt, struct consumer *consumer, const struct request *request)
 {
     char pattern[MAX_FORMAT];
@@ -632,6 +1074,11 @@ static int render(dtrace_hdl_t *dt, struct consumer *consumer, const struct requ
         return 1;
     }
     data[request->data_size] = 0;
+    // The formatter consumes data and must not dispatch host command records.
+    for (uint32_t i = 0; i < request->count; ++i) {
+        if (native[i].dtrd_action == DTRACEACT_SYSTEM)
+            return 1;
+    }
     unsigned action = native[0].dtrd_action;
     if (action == DTRACEACT_STACK || action == DTRACEACT_USTACK || action == DTRACEACT_JSTACK ||
         action == DTRACEACT_DIFEXPR) {
@@ -654,6 +1101,11 @@ static int render(dtrace_hdl_t *dt, struct consumer *consumer, const struct requ
                 native[i].dtrd_arg = DIF_SUBR_MAX + 1 + libaction;
         }
     }
+    int repair_histograms = 0;
+    if (action == DTRACEACT_PRINTA && consumer->has_histograms &&
+        (dtrace_aggregate_walk(dt, has_histogram_row, &repair_histograms) ||
+         (repair_histograms && register_buffered(dt, consumer))))
+        repair_histograms = 0;
     size_t used = 0;
     /* The callback supplies a C string. Keep the complete ordinary text of
        explicit formats, including a NUL written by a %c conversion. */
@@ -675,7 +1127,24 @@ static int render(dtrace_hdl_t *dt, struct consumer *consumer, const struct requ
         consumed = consume_action(dt, output, consumer, native, request,
                                   request->format_size ? pattern : NULL);
     }
-    if (consumer->buffered && (!plain || (consumed > 0 && (uint32_t)consumed <= request->count))) {
+    struct text_repair repair = {0};
+    if (repair_histograms && consumed > 0 && (uint32_t)consumed <= request->count) {
+        if (fflush(output)) {
+            fclose(output);
+            return 1;
+        }
+        repair = (struct text_repair){ .original_size = used, .exact = 1,
+                                       .embedded_nul = memchr(text, 0, used) != NULL };
+        if (repair.embedded_nul) {
+            repair.unique_tables = malloc(used);
+            if (repair.unique_tables)
+                memcpy(repair.unique_tables, text, used);
+        }
+        memcpy(repaired_text, text, used);
+        consumer->plain_repair = &repair;
+    }
+    if ((consumer->buffered || consumer->plain_repair) &&
+        (!plain || (consumed > 0 && (uint32_t)consumed <= request->count))) {
         struct request replay = *request;
         if (action == DTRACEACT_PRINTF)
             replay.count = consumed;
@@ -683,9 +1152,21 @@ static int render(dtrace_hdl_t *dt, struct consumer *consumer, const struct requ
         int replayed = consume_action(dt, NULL, consumer, native, &replay,
                                       request->format_size ? pattern : NULL);
         consumer->buffered_text_size = NULL;
-        if (!plain || replayed < 0)
+        if (replayed < 0) {
+            repair.exact = 0;
+            repair.unique_position = SIZE_MAX;
+        }
+        if (!plain || (consumer->buffered && replayed < 0))
             consumed = replayed;
     }
+    consumer->plain_repair = NULL;
+    if (repair.exact && repair.embedded_nul)
+        repair.position = skip_text_padding(&repair, repair.position);
+    if (repair.exact && repair.position == used)
+        memcpy(text, repaired_text, used);
+    else if (repair.unique_tables && repair.unique_position != SIZE_MAX)
+        memcpy(text, repair.unique_tables, used);
+    free(repair.unique_tables);
     int closed = output ? fclose(output) : 0;
     if (closed != 0) {
         perror("DTrace formatted output");
@@ -706,6 +1187,7 @@ int main(int argc, char **argv)
     if (argc != 1 && !per_cpu)
         return 2;
     consumer.cpus = per_cpu ? VITA_CPUS : 1;
+    consumer.strsize = DEFAULT_STRSIZE;
     int error;
     dtrace_hdl_t *dt = dtrace_vopen(DTRACE_VERSION, DTRACE_O_NOSYS | DTRACE_O_ILP32, &error, &device, &consumer);
     if (!dt) {
@@ -737,7 +1219,9 @@ int main(int argc, char **argv)
             result = request.count || request.data_size ||
                      results(dt, &consumer, request.format_size == AGG_SORTED_RESULTS);
         else if (request.format_size == FORMAT_OPTION)
-            result = format_option(dt, &request);
+            result = format_option(dt, &consumer, &request);
+        else if (request.format_size == FORMAT_SYSTEM)
+            result = format_system(dt, &consumer, &request);
         else if (request.format_size == FORMAT_TYPE)
             result = format_type(dt, &request);
         else if (request.format_size == FORMAT_BUFFERED)
@@ -759,9 +1243,19 @@ int main(int argc, char **argv)
         consumer.layouts = row->next;
         free(row);
     }
+    while (consumer.system_formats) {
+        struct system_format *row = consumer.system_formats;
+        consumer.system_formats = row->next;
+        free(row->pattern);
+        free(row);
+    }
     for (size_t i = 0; i < consumer.symbol_count; ++i) {
         free(consumer.symbols[i].module);
         free(consumer.symbols[i].name);
+    }
+    for (size_t i = 0; i < consumer.module_count; ++i) {
+        free(consumer.modules[i].module);
+        free(consumer.modules[i].name);
     }
     free(consumer.symbols);
     return result || ferror(stdin);

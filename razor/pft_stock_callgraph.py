@@ -1,7 +1,9 @@
 """Project selected complete frames onto the stock Razor hierarchy."""
 
-from collections import Counter
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import accumulate
 from struct import unpack_from
 from typing import Optional
 
@@ -22,25 +24,61 @@ class Frame:
     veneer_interruption: Optional[tuple] = None
 
 
+class AddressIntervals:
+    """Find candidates without scanning the entire executable catalog."""
+
+    def __init__(self, intervals):
+        self.rows = sorted(intervals, key=lambda row: row[0])
+        self.starts = [start for start, _, _ in self.rows]
+        # Prefix maxima keep long intervals visible when shorter ones overlap.
+        self.max_stops = list(accumulate((stop for _, stop, _ in self.rows), max))
+
+    def overlaps(self, start, stop):
+        last = bisect_left(self.starts, stop)
+        first = bisect_right(self.max_stops, start, hi=last)
+        return {item for _, end, item in self.rows[first:last] if start < end}
+
+    def containing(self, start, stop):
+        last = bisect_right(self.starts, start)
+        first = bisect_left(self.max_stops, stop, hi=last)
+        return (item for _, end, item in self.rows[first:last] if stop <= end)
+
+    def contains(self, start, stop):
+        last = bisect_right(self.starts, start)
+        return last > 0 and stop <= self.max_stops[last - 1]
+
+
 class StockCallgraph:
     """Use the exact native EXEM ranges and witnessed direct call links."""
 
     def __init__(self, document, selected, *, scheduler_runs=None, range_effects=False):
         self.images = list(document.cpu_executables())
-        self.symbols = [(index, address, name, size) for index, (_, image) in enumerate(self.images)
-                        for address, name, size in image['symbols'] if size]
+        symbols = [(index, address, name, size) for index, (_, image) in enumerate(self.images)
+                   for address, name, size in image['symbols'] if size]
         try:
             address = int(selected, 0) & ~1
         except ValueError:
             address = None
-        matches = {row for row in self.symbols if row[1] == address or (address is None and row[2] == selected)}
+        matches = {row for row in symbols if row[1] == address or (address is None and row[2] == selected)}
         if len(matches) != 1:
             raise ValueError('Stock callgraph requires one exact named function in the native archive')
         self.selected, = matches
+        self.symbol_ranges = AddressIntervals((row[1], row[1] + row[3], row) for row in symbols)
+        self.image_ranges = AddressIntervals(
+            (region['address'], region['address'] + region['bytes'], (index, region['file_offset'] - region['address']))
+            for index, (_, image) in enumerate(self.images) for region in image.get('regions', ()))
+        self.mode_ranges = []
+        for _, image in self.images:
+            modes = defaultdict(list)
+            for start, length, kind in image.get('instruction_ranges', ()):
+                modes[kind].append((start, start + length, None))
+            self.mode_ranges.append({kind: AddressIntervals(intervals) for kind, intervals in modes.items()})
         self.roots, self.threads, self.frames = [], {}, {}
         self.scheduler_runs = scheduler_runs if scheduler_runs is not None else {}
         self.saved_runs = Counter()
-        self.syscall_edges = {} if range_effects else None
+        self.range_effects = range_effects
+        self.syscall_edges = {}
+        self.interrupt_pa_ticks = defaultdict(list)
 
     def observe_run(self, owner, run):
         self.saved_runs[owner, run] += 1
@@ -60,6 +98,12 @@ class StockCallgraph:
             return [start, stop]
         return None
 
+    def observe_interrupt(self, call, offset, clock, schedule):
+        if self.range_effects and call in self.frames and clock is not None:
+            point = clock.endpoints(offset, offset, schedule)
+            if point is not None:
+                self.interrupt_pa_ticks[call].append(point[0])
+
     def mark_veneer_resume(self, call_id, interruption):
         frame = self.frames.get(call_id)
         if frame is not None and frame.named:
@@ -76,34 +120,45 @@ class StockCallgraph:
         return observed[0], (*schedule, event['core'])
 
     def mapping(self, address, size):
-        match = None
-        for index, (_, image) in enumerate(self.images):
-            for region in image['regions']:
-                offset = address - region['address']
-                if 0 <= offset <= region['bytes'] - size:
-                    if match is not None:
-                        return None
-                    match = index, region['file_offset'] + offset
-        return match
+        matches = self.image_ranges.containing(address, address + size)
+        match = next(matches, None)
+        if match is not None and next(matches, None) is None:
+            index, relative_file_offset = match
+            return index, relative_file_offset + address
+        return None
 
     def names(self, start, stop):
-        return {row for row in self.symbols if row[1] < stop and start < row[1] + row[3]}
+        return self.symbol_ranges.overlaps(start, stop)
 
     def instruction_mode(self, index, address, size, mode):
-        return any(kind == mode and start <= address and address + size <= start + length
-                   for start, length, kind in self.images[index][1]['instruction_ranges'])
+        ranges = self.mode_ranges[index].get(mode)
+        return ranges is not None and ranges.contains(address, address + size)
 
-    def edge(self, event, direct_target):
+    def edge(self, event, direct_target, *, packet_target=None):
         site, target = event['call_site'], event['target']
-        if (direct_target != target or event['return_address'] != site + 4 or 'source_segment' in event
-                or 'unmapped_entry_offset' in event):
+        if 'source_segment' in event or 'unmapped_entry_offset' in event:
             return None
-        source, dest = self.mapping(site, 4), self.mapping(target, 2)
+        register_link = direct_target in (None, -1) and packet_target is not None and packet_target == target
+        width = 2 if register_link else 4
+        if event['return_address'] != site + width or not (register_link or direct_target == target):
+            return None
+        source, dest = self.mapping(site, width), self.mapping(target, 2)
         if source is None or dest is None:
             return None
-        thumb_source = self.instruction_mode(source[0], site, 4, CODE_THUMB)
+        thumb_source = self.instruction_mode(source[0], site, width, CODE_THUMB)
         blob = self.images[source[0]][0]
-        if thumb_source:
+        if register_link:
+            if not thumb_source or site % 2:
+                return None
+            word, = unpack_from('<H', blob, source[1])
+            if word & 0xff87 != 0x4780 or (word >> 3 & 15) > 12:
+                return None
+            modes = [(mode, size) for mode, size in ((CODE_ARM, 4), (CODE_THUMB, 2))
+                     if target % size == 0 and self.instruction_mode(dest[0], target, size, mode)]
+            if len(modes) != 1:
+                return None
+            (target_mode, target_size), = modes
+        elif thumb_source:
             first, second = unpack_from('<HH', blob, source[1])
             word = first << 16 | second
             if word & 0xF800D001 == 0xF000C000:
@@ -125,13 +180,13 @@ class StockCallgraph:
         if (self.mapping(target, target_size) is None
                 or not self.instruction_mode(dest[0], target, target_size, target_mode)):
             return None
-        before, after = self.names(site, site + 4), self.names(target, target + target_size)
+        before, after = self.names(site, site + width), self.names(target, target + target_size)
         if len(before) == len(after) == 1:
             caller, = before
             callee, = after
             caller_span = self.mapping(caller[1], caller[3])
             callee_span = self.mapping(callee[1], callee[3])
-            if (caller[0] == source[0] and caller[1] <= site and site + 4 <= caller[1] + caller[3]
+            if (caller[0] == source[0] and caller[1] <= site and site + width <= caller[1] + caller[3]
                     and callee[:2] == (dest[0], target) and caller_span is not None and callee_span is not None
                     and caller_span[0] == source[0] and callee_span[0] == dest[0]):
                 return callee, True
@@ -140,7 +195,7 @@ class StockCallgraph:
             return (source[0], target, None, 0), False
         return None
 
-    def observe(self, event, direct_target=None, *, clock=None, schedule=None):
+    def observe(self, event, direct_target=None, *, clock=None, schedule=None, packet_target=None):
         kind = event['kind']
         owner = event.get('pid'), event.get('tid')
         if kind == 'call':
@@ -148,7 +203,7 @@ class StockCallgraph:
             selected = event['target'] == self.selected[1]
             if (parent is None and not selected) or None in owner:
                 return
-            edge = self.edge(event, direct_target)
+            edge = self.edge(event, direct_target, packet_target=packet_target)
             frame = Frame(event, None, False, problem='unsupported_call_edge') if edge is None else Frame(event, *edge)
             if frame.named:
                 frame.entry_point = self.clock_point(event, clock, schedule)
@@ -319,24 +374,43 @@ class StockCallgraph:
 
     def named_leaf_with_unnamed_calls(self, frame):
         """Coalesce complete mapped unnamed descendants into the named stock frame."""
-        if not frame.named:
+        if not frame.named or not frame.children or frame.entry_point is None or frame.return_point is None:
+            return None
+        first, run = frame.entry_point
+        last, returned_run = frame.return_point
+        if run != returned_run or not run[0] <= first < last <= run[1]:
             return None
         segment = frame.entry['segment']
-        owner = tuple(frame.entry[k] for k in ('pid', 'tid', 'core', 'context_id'))
-        pending, elided = [frame], []
+        owner_fields = ('pid', 'tid', 'core', 'context_id')
+        owner = tuple(frame.entry.get(k) for k in owner_fields)
+        if owner[2] != run[2]:
+            return None
+        pending, elided, handlers = [frame], [], []
         while pending:
             node = pending.pop()
-            if not self.completed(node):
+            if not self.paired(node):
                 return None
             result = node.returned
-            if (result.get('cycle_source') or result.get('exclusive_syscalls')
-                    or any(event['segment'] != segment or tuple(event[k] for k in ('pid', 'tid', 'core', 'context_id'))
+            source = result.get('cycle_source')
+            if (source not in (None, 'ptm_exception_boundaries') or result.get('exclusive_interrupts')
+                    or (source is None and 'stock_clock_inclusive_pa_ticks' not in result)
+                    or any(event['segment'] != segment or tuple(event.get(k) for k in owner_fields)
                            != owner for event in (node.entry, result))):
+                return None
+            syscalls = result.get('exclusive_syscalls', 0)
+            if syscalls:
+                span = self.syscall_interval(node.entry['call_id'])
+                if (source is None or syscalls != 1 or span is None or not first <= span[0] < span[1] <= last):
+                    return None
+                handlers.append(span)
+            elif source is not None and not any(
+                    child.returned is not None and child.returned.get('cycle_source') == source
+                    for child in node.children):
                 return None
             previous, stop = node.entry['trace_offset'], result['trace_offset']
             cycles = result['exclusive_cycles']
             for child in node.children:
-                if (child.named or child.function is None or not self.completed(child)
+                if (child.named or child.function is None or not self.paired(child)
                         or child.returned.get('cycles') is None
                         or not previous <= child.entry['trace_offset'] <= child.returned['trace_offset'] <= stop):
                     return None
@@ -346,7 +420,18 @@ class StockCallgraph:
                 return None
             elided.extend(node.children)
             pending.extend(node.children)
-        return self.row(frame, [], elided)
+        ticks = last - first
+        if handlers:
+            handlers.sort()
+            if any(right > after for (_, right), (after, _) in zip(handlers, handlers[1:])):
+                return None
+            ticks -= sum(stop - start for start, stop in handlers)
+        else:
+            if any(node.returned.get('cycle_source') for node in (frame, *elided)):
+                return None
+        if frame.returned.get('stock_clock_inclusive_pa_ticks', ticks) != ticks:
+            return None
+        return self.row(frame, [], elided, inclusive=ticks)
 
     def witnessed_scheduler_runs(self, owner, entry, returned, *, allow_migration=False):
         first, departed = entry
@@ -526,6 +611,71 @@ class StockCallgraph:
         row.update(inclusive_interrupts=interrupts, exclusive_interrupts=interrupts)
         return row
 
+    def witnessed_syscall_subtree(self, frame):
+        """Compose complete named children with the same closed native syscall timers."""
+        if not frame.named or not self.paired(frame) or frame.entry_point is None or frame.return_point is None:
+            return None
+        first, entered = frame.entry_point
+        last, returned = frame.return_point
+        event = frame.returned
+        if not entered[0] <= first <= entered[1] or not returned[0] <= last <= returned[1] or first >= last:
+            return None
+        leaf = self.clean_subtree(frame) or self.named_leaf_with_unnamed_calls(frame)
+        if leaf is None and not frame.children:
+            if self.completed(frame, irq=True) and not event.get('exclusive_syscalls'):
+                leaf = self.row(frame, [], [])
+                leaf.update(inclusive_interrupts=1, exclusive_interrupts=1)
+            elif self.completed(frame) and event.get('exclusive_syscalls') == 1:
+                leaf = self.syscall_row(frame)
+        if leaf is not None:
+            # An enclosing anonymous call can report the same timer as the
+            # actual syscall owner. One native interval must count once.
+            observed = {tuple(interval) for call in (leaf['call_id'], *leaf['elided_call_ids'])
+                        if (interval := self.syscall_interval(call)) is not None}
+            if len(observed) == leaf['inclusive_syscalls'] and all(first <= a < b <= last for a, b in observed):
+                return leaf, sorted(observed)
+            return None
+
+        if (not frame.children or event.get('exclusive_syscalls') or event.get('cycle_source') not in
+                ('ptm_exception_boundaries', 'ptm_scheduled_syscall')):
+            return None
+        owner = frame.entry['pid'], frame.entry['tid']
+        runs = self.witnessed_scheduler_runs(owner, frame.entry_point, frame.return_point)
+        if entered == returned and self.saved_runs[owner, entered] == 1:
+            runs = [entered]
+        if runs is None:
+            return None
+        children, handlers = [], []
+        previous, cycles = first, event['exclusive_cycles']
+        for child in frame.children:
+            proof = self.witnessed_syscall_subtree(child)
+            if proof is None or (child.entry['pid'], child.entry['tid']) != owner:
+                return None
+            begin, source = child.entry_point
+            end, dest = child.return_point
+            child_cycles = child.returned.get('cycles')
+            if child_cycles is None or source not in runs or dest not in runs or not previous <= begin < end <= last:
+                return None
+            row, intervals = proof
+            children.append(row)
+            handlers.extend(intervals)
+            previous, cycles = end, cycles + child_cycles
+        handlers.sort()
+        if (cycles != event['cycles'] or not handlers
+                or any(right > following for (_, right), (following, _) in zip(handlers, handlers[1:]))
+                or any(not any(a <= before[1] < after[0] <= b for a, b in handlers)
+                       for before, after in zip(runs, runs[1:]))):
+            return None
+        # Each off-core interval is inside a closed syscall timer. This
+        # subtraction covers both once and keeps recorded on-core IRQ time.
+        inclusive = last - first - sum(b - a for a, b in handlers)
+        row = self.row(frame, children, [], inclusive=inclusive)
+        if row['exclusive_pa_ticks'] < 0:
+            return None
+        interrupts = event.get('exclusive_interrupts', 0) + sum(child.get('inclusive_interrupts', 0) for child in children)
+        row.update(inclusive_interrupts=interrupts, exclusive_interrupts=interrupts)
+        return row, handlers
+
     def report(self):
         rows, excluded = [], []
         for frame in self.roots:
@@ -535,10 +685,16 @@ class StockCallgraph:
                 row = self.scheduled_subtree(frame)
                 if row is None and (waits := self.marked_rate_waits(frame)):
                     row = self.scheduled_subtree(frame, rate_waits=waits)
-                if row is None and self.syscall_edges is not None and (waits := self.witnessed_wait_rows(frame)):
+                if row is None and self.range_effects and (waits := self.witnessed_wait_rows(frame)):
                     row = self.scheduled_subtree(frame, rate_waits=waits, witnessed_syscalls=True)
                 if row is None:
                     row = self.recovered_veneer_subtree(frame)
+                if row is None:
+                    row = self.named_leaf_with_unnamed_calls(frame)
+                if row is None and frame.children:
+                    proof = self.witnessed_syscall_subtree(frame)
+                    if proof is not None:
+                        row, _ = proof
             if row is not None:
                 rows.append(row)
                 continue
@@ -563,7 +719,9 @@ class StockCallgraph:
                                  tid=frame.entry['tid'], reason=reason))
         _, address, name, _ = self.selected
         result = dict(address=address, name=name, invocations=rows, unresolved=excluded)
-        if self.syscall_edges is not None:
+        if self.range_effects:
             result['syscall_intervals'] = {call: span for call in self.syscall_edges
                                            if (span := self.syscall_interval(call)) is not None}
+            if self.interrupt_pa_ticks:
+                result['interrupt_pa_ticks'] = dict(self.interrupt_pa_ticks)
         return result

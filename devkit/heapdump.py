@@ -9,8 +9,8 @@ import sys
 import time
 from types import SimpleNamespace
 
-from core_heap import (ADDRESS_LIMIT, STATE_SIZE, exported_mspaces, heap_report,
-                       mspace_address, segment_descriptions, state_top)
+from core_heap import (ADDRESS_LIMIT, STATE_SIZE, MissingSegmentDescriptor, exported_mspaces, heap_report,
+                       mspace_address, segment_descriptions, state_top, stock_mspace_address)
 from core_heap_text import SDK_HEAP_MODES, heap_sdk_text
 from core_libraries import decode_libraries
 from dbgp import DBGP, MODULE, DebugPort
@@ -44,10 +44,13 @@ class LiveReads:
         finally:
             self.port.pipe.timeout = timeout
 
-    def read(self, address, size):
+    def mapped(self, address, size):
         end = address + size
-        if not 0 < address < end <= ADDRESS_LIMIT or not any(
-                row['base'] <= address and end <= row['base'] + row['size'] for row in self.blocks):
+        return 0 < address < end <= ADDRESS_LIMIT and any(
+            row['base'] <= address and end <= row['base'] + row['size'] for row in self.blocks)
+
+    def read(self, address, size):
+        if not self.mapped(address, size):
             raise ValueError('The heap range is outside the selected process memory blocks')
         if size > self.remaining:
             raise ValueError('The heap snapshot reached its byte limit')
@@ -55,19 +58,33 @@ class LiveReads:
         return b''.join(self.call(self.port.read, address + offset, min(READ_SIZE, size - offset))
                         for offset in range(0, size, READ_SIZE))
 
-    def capture(self, address):
+    def capture(self, address, *, sdk_text=False):
         segments = []
+        capture = SimpleNamespace(segments=segments)
 
         def remember(start, size):
+            if sdk_text and not self.mapped(start, size):
+                return None
             data = self.read(start, size)
             segments.append(SimpleNamespace(address=start, data=data))
             return data
 
         raw = remember(address, STATE_SIZE)
-        if state_top(raw, address):
-            for base, size, _ in segment_descriptions(raw, address, remember):
-                remember(base, size)
-        return SimpleNamespace(segments=segments)
+        try:
+            top = state_top(raw, address)
+        except ValueError:
+            if not sdk_text:
+                raise
+            return capture
+        if top:
+            try:
+                for base, size, _ in segment_descriptions(raw, address, remember, stop_at_empty=sdk_text):
+                    if remember(base, size) is None:
+                        break
+            except MissingSegmentDescriptor:
+                if not sdk_text:
+                    raise
+        return capture
 
 
 def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interrupted, bins=False, sdk_text=None):
@@ -78,6 +95,9 @@ def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interru
         raise ValueError(f'PID {pid:#x} is absent from the process snapshot')
     if not process['attributes'] & 0x10000:
         raise ValueError(f'PID {pid:#x} is not marked as debuggable')
+    if sdk_text and addresses and not any(addresses):
+        return dict(pid=pid, name=process['name'], mspaces=[dict(address=0, source='supplied address')],
+                    reports=[heap_sdk_text(SimpleNamespace(segments=[]), None, 0, mode=sdk_text)])
     port = DebugPort(pipe, pid)
     port.attach()
     resume = False
@@ -95,7 +115,7 @@ def inspect(pipe, pid, addresses, *, listing, check, max_bytes, seconds, interru
                 selected.setdefault(address, 'SceLibc export')
         if not listing:
             reads.blocks = reads.call(port.memory_blocks)
-            samples = [(address, reads.capture(address)) for address in selected]
+            samples = [(address, reads.capture(address, sdk_text=bool(sdk_text))) for address in selected]
     finally:
         try:
             port.detach(resume)
@@ -117,7 +137,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('socket', type=Path, help='control socket of deci4p_host.py')
     parser.add_argument('pid', type=lambda value: int(value, 0), help='the exact debuggable process ID')
-    parser.add_argument('--mspace', action='append', type=mspace_address, default=[], metavar='ADDRESS',
+    parser.add_argument('--mspace', action='append', default=[], metavar='ADDRESS',
                         help='report an application-supplied mspace address; repeat to select multiple')
     parser.add_argument('--list', action='store_true', help='list exported and explicitly supplied addresses')
     parser.add_argument('--check', action='store_true', help='include adjacent chunk consistency checks')
@@ -136,6 +156,11 @@ def main():
         parser.error('--check, --bins and --sdk-text require reading a selected heap')
     if args.sdk_text and (args.check or args.bins):
         parser.error('--sdk-text selects text output and its own check mode')
+    try:
+        parse_address = stock_mspace_address if args.sdk_text else mspace_address
+        addresses = [parse_address(value) for value in args.mspace]
+    except ValueError as error:
+        parser.error(f'--mspace: {error}')
     cancelled = 0
 
     def stop(signum, frame):
@@ -145,7 +170,7 @@ def main():
     handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         with Pipe(args.socket, DBGP, timeout=min(5, args.seconds)) as pipe:
-            result = inspect(pipe, args.pid, args.mspace, listing=args.list, check=args.check,
+            result = inspect(pipe, args.pid, addresses, listing=args.list, check=args.check,
                              max_bytes=args.max_bytes, seconds=args.seconds, interrupted=lambda: bool(cancelled),
                              bins=args.bins, sdk_text=args.sdk_text)
         if args.sdk_text:

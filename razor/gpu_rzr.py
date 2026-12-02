@@ -16,7 +16,8 @@ from rzr import (CG_ASSOCIATIONS_V1, CG_ASSOCIATIONS_V2, CG_DEBUG_DATA, CG_DESCR
                  FILE, FILETIME_EPOCH, GPU, GPU_FRAGMENT_SELECTION, GPU_FRAME, GPU_PMON, GPU_REPLAY_DATA,
                  GPU_REPLAY_FIRST, GPU_REPLAY_HEADER, GPU_REPLAY_INFO, GPU_REPLAY_LIMIT,
                  GPU_REPLAY_LIST, GPU_REPLAY_METADATA, GPU_SHADER_SELECTION, GPU_TRACE, GPU_TRACE_DATA, GPU_TRACE_RAW,
-                 GPU_VERTEX_SELECTION, HEAP, SGX, DataStore, Document, chunk, document_header, document_metadata)
+                 GPU_VERTEX_SELECTION, HEAP, SGX, DataStore, Document, cg_association_slot, chunk, document_header,
+                 document_metadata)
 from sgx_capture import sections
 from shader_debug import read_sdb, sdb_xml
 
@@ -102,10 +103,12 @@ def check_snapshot(sgx):
 def cg_records(store, associations):
     records = []
     for stage, program, ordinal, name, xml in associations:
-        descriptor = struct.pack('<IIH2x', int(stage == 'fragment'), program, ordinal)
+        flags = int(stage == 'fragment') | (2 if xml is None else 0)
+        descriptor = struct.pack('<IIH2x', flags, program, ordinal)
+        data = bytes(4) if xml is None else xml + b'\0'
         records.extend((store.value(CG_DESCRIPTOR_V2, descriptor),
                         store.value(CG_FILENAME, name.encode('utf-8') + b'\0'),
-                        store.value(CG_DEBUG_DATA, xml + b'\0')))
+                        store.value(CG_DEBUG_DATA, data)))
     return records
 
 
@@ -133,6 +136,38 @@ def copy_record(document, store, record, tag=None, depth=0):
     return store.value_parts(wire_tag, parts) if record.reference else chunk(wire_tag, *parts)
 
 
+def upgrade_legacy_cg(document, store, section):
+    from sgx_capture import Capture
+    from shader_perf import captured_native_program_guids
+
+    sources = list(document.cg_sources())
+    if not sources:
+        return [], set()
+    targets = {}
+    for (stage, program), guid in captured_native_program_guids(Capture(document.sgx())).items():
+        if guid is not None:
+            targets.setdefault((stage, *guid), []).append(program)
+    records = iter(document.children(section))
+    upgraded, slots = [], set()
+    for source, _ in sources:
+        next(records)  # The legacy index is diagnostic only.
+        filename, debug = next(records), next(records)
+        stage = source['stage']
+        matches = targets.get((stage, source.get('source_guid'), source.get('binary_guid')))
+        if not matches:
+            raise ValueError(f'Cannot resolve legacy Cg association {source["path"]!r} by stage and GUIDs')
+        path_record = copy_record(document, store, filename)
+        debug_record = copy_record(document, store, debug)
+        for program in matches:
+            slot = stage, program, 0
+            if slot in slots:
+                raise ValueError('Multiple legacy Cg associations resolve to the same native slot')
+            slots.add(slot)
+            descriptor = struct.pack('<IIH2x', int(stage == 'fragment'), program, 0)
+            upgraded.extend((store.value(CG_DESCRIPTOR_V2, descriptor), path_record, debug_record))
+    return upgraded, slots
+
+
 def edit_archive(document, traces, removed, filetime, associations=(), *, clear_sources=False):
     gpu = document.find(GPU)
     if gpu is None:
@@ -143,7 +178,11 @@ def edit_archive(document, traces, removed, filetime, associations=(), *, clear_
         return document.data
     if (traces or associations) and not any(entry.tag == SGX for entry in document.walk([gpu])):
         raise ValueError('Embedded replay traces and Cg associations require an SGX snapshot')
-    groups = [entry for entry in document.children(gpu) if entry.tag == GPU_REPLAY_LIST]
+    gpu_records = list(document.children(gpu))
+    cg_tags = (CG_ASSOCIATIONS_V1, CG_ASSOCIATIONS_V2)
+    if associations and not clear_sources and sum(entry.tag in cg_tags for entry in gpu_records) > 1:
+        raise ValueError('Multiple Cg association lists')
+    groups = [entry for entry in gpu_records if entry.tag == GPU_REPLAY_LIST]
     if len(groups) > 1:
         raise ValueError('Multiple GPU replay trace lists')
     slots, other = {}, []
@@ -177,21 +216,20 @@ def edit_archive(document, traces, removed, filetime, associations=(), *, clear_
     replacement = chunk(GPU_REPLAY_LIST, *updated_slots) if updated_slots else b''
     children = []
     association_added = False
-    for entry in document.children(gpu):
+    for entry in gpu_records:
         if entry.tag == GPU_REPLAY_LIST:
             children.append(replacement)
-        elif clear_sources and entry.tag in (CG_ASSOCIATIONS_V1, CG_ASSOCIATIONS_V2):
+        elif clear_sources and entry.tag in cg_tags:
             continue
-        elif associations and entry.tag == CG_ASSOCIATIONS_V1:
-            raise ValueError('Adding indexed Cg sources requires a current-format association list')
-        elif associations and entry.tag == CG_ASSOCIATIONS_V2:
-            if association_added:
-                raise ValueError('Multiple indexed Cg association lists')
-            existing = {(row['stage'], row['program_index'], row['association_index'])
-                        for row, _ in document.cg_sources() if row['version'] == 2}
+        elif associations and entry.tag in cg_tags:
+            if entry.tag == CG_ASSOCIATIONS_V1:
+                records, existing = upgrade_legacy_cg(document, store, entry)
+            else:
+                existing = {(row['stage'], row['program_index'], row['association_index'])
+                            for row, _ in document.cg_sources()}
+                records = [copy_record(document, store, row) for row in document.children(entry)]
             if any(tuple(source[:3]) in existing for source in associations):
                 raise ValueError('A Cg association with the same stage, program and index already exists')
-            records = [copy_record(document, store, row) for row in document.children(entry)]
             children.append(chunk(CG_ASSOCIATIONS_V2, *records, *cg_records(store, associations)))
             association_added = True
         else:
@@ -205,16 +243,19 @@ def edit_archive(document, traces, removed, filetime, associations=(), *, clear_
     return assemble(store, *roots)
 
 
-def cg_inputs(arguments):
+def cg_inputs(arguments, references=()):
     associations, seen = [], set()
-    for stage, program, ordinal, filename in arguments:
-        program, ordinal = int(program, 0), int(ordinal, 0)
-        slot = stage, program, ordinal
-        if stage not in ('vertex', 'fragment') or not 0 <= program < 1 << 31 or not 0 <= ordinal < 1 << 16:
-            raise ValueError('Cg association needs a stage and native program and association indices')
+    entries = [(entry, False) for entry in arguments] + [(entry, True) for entry in references]
+    for (stage, program, ordinal, filename), path_only in entries:
+        slot = cg_association_slot(stage, program, ordinal)
         if slot in seen:
             raise ValueError('Duplicate requested Cg association')
         seen.add(slot)
+        if path_only:
+            if not filename or '\0' in filename:
+                raise ValueError('Cg source reference requires a nonempty NUL-free path')
+            associations.append((*slot, filename, None))
+            continue
         file = Path(filename)
         xml = sdb_xml(file.read_bytes())
         read_sdb(xml)
@@ -235,6 +276,9 @@ def main():
     parser.add_argument('--cg-sdb', action='append', nargs=4, default=[],
                         metavar=('STAGE', 'PROGRAM', 'ASSOCIATION', 'SDB'),
                         help='write indexed Cg debug data for a native program and association ID')
+    parser.add_argument('--cg-reference', action='append', nargs=4, default=[],
+                        metavar=('STAGE', 'PROGRAM', 'ASSOCIATION', 'SOURCE_PATH'),
+                        help='write an indexed Cg source path without embedding the file')
     parser.add_argument('--clear-cg-sources', action='store_true',
                         help='omit existing Cg source associations from the new archive')
     args = parser.parse_args()
@@ -246,7 +290,7 @@ def main():
 
         source = map_input(args.capture)
         traces = [map_input(path) for path in args.replay_trace]
-        associations = cg_inputs(args.cg_sdb)
+        associations = cg_inputs(args.cg_sdb, args.cg_reference)
         if source[:4] == b'PMON':
             if traces or args.drop_replay or associations or args.clear_cg_sources:
                 raise ValueError('Replay slots and Cg sources require a native GPU snapshot')

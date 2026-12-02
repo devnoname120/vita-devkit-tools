@@ -1,4 +1,4 @@
-"""Native Razor GPU bookmark correlation, verified in PSP2Razor.dll.
+"""Native Razor GPU bookmark correlation, verified in the reference GPU analyzer.
 
 10204DA0/10202000 associate job intervals with B2 metadata through job end.
 102044A0 groups jobs into scenes per PID and numbers scenes per GPU frame.
@@ -23,7 +23,7 @@ def scene_job_details(job):
     flags = job.get('scene_flags')
     if flags is None:
         return {}
-    # PSP2Razor.dll 0x101dce00, string resources 1807–1813.
+    # the reference GPU analyzer 0x101dce00, string resources 1807–1813.
     if job['stage'] == 'TA':
         causes = ((0x04000000, 'mid_scene_flush'), (0x00400000, 'vdm_ring_overflow'),
                   (0x00800000, 'vertex_ring_overflow'), (0x01000000, 'fragment_ring_overflow'),

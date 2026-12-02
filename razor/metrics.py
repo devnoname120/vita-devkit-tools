@@ -2,7 +2,7 @@
 
 The catalog contains hardware facts extracted with IDA, not Sony binaries or
 documentation. Counted multi-bit signals are reconstructed as weighted bit
-counts, matching PSP2Razor.dll:101C6D70/101C7540. Sampled signals are masked
+counts, matching the reference GPU analyzer:101C6D70/101C7540. Sampled signals are masked
 values from the eight SGX selector windows, matching 101CE4A0/101C7540.
 """
 import ast

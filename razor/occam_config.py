@@ -82,7 +82,7 @@ CAPTURE_OPTIONS = {
 
 def config_path():
     config = os.environ.get('XDG_CONFIG_HOME')
-    return (Path(config) if config else Path.home() / '.config') / 'psp2-tooling' / 'occam.json'
+    return (Path(config) if config else Path.home() / '.config') / 'vita-devkit-tools' / 'occam.json'
 
 
 def last_capture_path():

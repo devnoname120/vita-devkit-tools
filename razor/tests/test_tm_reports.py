@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import gzip
 from hashlib import sha256
 from io import StringIO
 import json
@@ -11,11 +12,13 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import time
 import unittest
 from unittest.mock import Mock, patch
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_process_snapshot import STOCK_REPLY
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
@@ -24,8 +27,8 @@ from app_data import (CLOSEDIR, DEVICE, DEVICES, FILE_STAT, OPENDIR, RDRFP, READ
 from psp2ctrl_args import split_sdk_args
 from process_snapshot import PROCESS_LIST_REQUEST, format_process_table, parse_processes
 from psp2ctrl_fs_text import byte_size
-from tm_network import (HELLO, HELLO_MAGIC, TARGET_NAME, TSMP, TSMP_HEADER, encode_string, read_exact,
-                        read_packet, unit_packet)
+from tm_network import (HELLO, HELLO_MAGIC, SETTING_RESYNC_KEY, TARGET_NAME, TSMP, TSMP_HEADER,
+                        encode_string, read_exact, read_packet, unit_packet)
 from tm_reports import main
 from tm_targets import TargetRegistry
 
@@ -35,6 +38,513 @@ FIXTURE_CPID = '00112233445566778899aabbccddeeff'
 
 
 class TargetReportsTests(unittest.TestCase):
+    def test_interactive_touch_keeps_native_order_and_stops_at_a_refusal(self):
+        from app_data import CHSTAT
+
+        socket_path = Path('/fixture/control.sock')
+        path = 'ux0:/data/fixture root'
+        commands = f'touch "{path}/match *.bin"\ntouch "{path}/missing*"\ntouch "{path}/folder/"\n'
+        entries = {'entries': [{'name': name} for name in ('match z.bin', 'Match upper.bin',
+                                                         'match a.bin', 'match b.bin')]}
+        with (patch.object(sys, 'stdin', StringIO(commands)),
+              patch('deci4p_client.Pipe', return_value=nullcontext(None)) as pipe,
+              patch('app_data.AppData.listdir', return_value=entries) as listing,
+              patch('app_data.AppData.chstat', side_effect=[None, RdrfpError(CHSTAT, 0x1200d)]) as touch,
+              patch('app_data.time.time_ns', return_value=1_700_000_000_123_456_789),
+              redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(['--socket', str(socket_path), '--sdk-quoting', 'interactive']), 0)
+        self.assertEqual([call.args for call in pipe.call_args_list], [(socket_path, RDRFP)] * 3)
+        self.assertEqual([call.args for call in listing.call_args_list], [(path,), (path,), (path + '/folder',)])
+        self.assertEqual([call.args for call in touch.call_args_list],
+                         [(path + '/match z.bin',), (path + '/match a.bin',)])
+        ticks = VITA_UNIX_EPOCH_US + 1_700_000_000_123_456
+        self.assertEqual([call.kwargs for call in touch.call_args_list], [dict(atime_us=ticks, mtime_us=ticks)] * 2)
+        self.assertEqual(out.getvalue().replace('tm-reports> ', ''), f"[INFO]: Touched `{path}/match z.bin'\n")
+        self.assertEqual(err.getvalue(), '[ERROR]: RDRFP_ERROR_EACCES 0x1200d\n')
+
+    def test_touch_only_starts_a_temporary_owner_for_the_powered_on_default(self):
+        with TemporaryDirectory() as folder:
+            registry = TargetRegistry(Path(folder) / 'targets.sqlite3')
+            first, second = 'a' * 32, 'b' * 32
+            registry.register([
+                dict(hardware_id=first, name='First', host='first.invalid', port=8540, unit=1),
+                dict(hardware_id=second, name='Default', host='second.invalid', port=8541, unit=7),
+            ])
+            registry.default(second)
+            link = Mock()
+            link.power_state.side_effect = [0, 0x100]
+            owner_socket = Path('/fixture/owner.sock')
+            path = 'ux0:/data/sample'
+            argv = ['--registry', str(registry.path), 'touch', path]
+
+            def connect(identity, root, database, *, notify):
+                self.assertEqual((identity, database, notify), (second, registry.path, None))
+                self.assertTrue(root.is_dir())
+                return nullcontext(owner_socket)
+
+            with (patch.dict(os.environ, {'SOCK': ''}),
+                  patch('tm_reports.checked_cp_session', return_value=nullcontext((link, 19))) as cp,
+                  patch('managed_target.managed_target', side_effect=connect) as open_owner,
+                  patch('tm_reports.stock_file_operation', return_value=0) as operate,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(argv), 255)
+                open_owner.assert_not_called()
+                operate.assert_not_called()
+                self.assertEqual(main(argv), 0)
+            self.assertEqual(err.getvalue(), '[ERROR]: Target not powered on!\n')
+            self.assertEqual([call.args[0] for call in cp.call_args_list], [second, second])
+            self.assertEqual([call.args[1]['unit'] for call in cp.call_args_list], [7, 7])
+            self.assertEqual([call.args for call in link.power_state.call_args_list], [(19,), (19,)])
+            open_owner.assert_called_once()
+            self.assertFalse(open_owner.call_args.args[1].exists())
+            operate.assert_called_once_with(owner_socket, 'touch', [path])
+
+    def test_firmware_commands_preserve_registered_target_identity(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            first, second = 'a' * 32, 'b' * 32
+            registry.register([
+                dict(hardware_id=first, name='Main kit', host='main.invalid', port=8540, unit=1),
+                dict(hardware_id=second, name='Side kit', host='side.invalid', port=8541, unit=7),
+            ])
+            registry.default(first)
+            file = root / 'firmware.pup'
+            file.touch()
+            options = ['--registry', str(registry.path)]
+            with (patch.dict(os.environ, {'SOCK': ''}), patch('system_update.update_file', return_value={}) as update,
+                  patch('cp_firmware.recovery_file', return_value={}) as recover, redirect_stdout(StringIO()),
+                  redirect_stderr(StringIO()) as errors):
+                self.assertEqual(main([*options, 'update', str(file)]), 0)
+                update.assert_called_once_with(file, 'main.invalid', 8540, 1, expected_hardware_id=first)
+                self.assertEqual(main([*options, 'update-cp', '--usb-path', '2-3', str(file), 'SIDE KIT']), 0)
+                recover.assert_called_once_with('update-cp', file, usb_port='2-3', expected_hardware_id=second)
+                recover.reset_mock()
+                self.assertEqual(main([*options, 'recover-cp', str(file), 'SIDE KIT']), 255)
+                self.assertIn('CP mini-USB interface', errors.getvalue())
+                recover.assert_not_called()
+
+    def test_pfs_map_uses_saved_default_wake_flag_and_rejects_invalid_options(self):
+        with TemporaryDirectory() as folder:
+            mountpoint = Path(folder).resolve()
+            registry = mountpoint / 'targets.sqlite3'
+            with (patch.dict(os.environ, {'SOCK': ''}), patch('pfs_map.map_pfs') as start,
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                options = ['--registry', str(registry), 'map', str(mountpoint)]
+                expected = [str(mountpoint), '--target=', '--registry', str(registry)]
+                self.assertEqual(main(options), 0)
+                start.assert_called_once_with([*expected, '--power-on'], mountpoint)
+                start.reset_mock()
+                self.assertEqual(main([*options, 'NOPOWERON']), 0)
+                start.assert_called_once_with(expected, mountpoint)
+                start.reset_mock()
+                self.assertEqual(main([*options, 'incorrect']), 255)
+                start.assert_not_called()
+                self.assertIn('Invalid option', errors.getvalue())
+
+    def test_pfs_prompt_retries_unmount_and_releases_before_closing(self):
+        with TemporaryDirectory() as folder:
+            mountpoint = Path(folder).resolve()
+            socket = '/tmp/pfs-owner.sock'
+            process = Mock()
+            process.poll.return_value = None
+            commands = f'map "{mountpoint}"\nunmap\nunmap\nmap "{mountpoint}"\n'
+            with (patch('pfs_map.map_pfs', return_value=process) as start,
+                  patch('pfs_map.unmap_pfs', side_effect=[OSError('mount busy'), mountpoint, mountpoint]) as stop,
+                  patch.object(sys, 'stdin', StringIO(commands)),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                self.assertEqual(main(['--socket', socket, 'interactive']), 0)
+                self.assertEqual(start.call_count, 2)
+                start.assert_called_with([socket, str(mountpoint)], mountpoint)
+                self.assertEqual([call.kwargs for call in stop.call_args_list],
+                                 [{'expected': None}, {'expected': None}, {'expected': mountpoint}])
+                self.assertEqual(process.wait.call_count, 2)
+                self.assertIn('mount busy', errors.getvalue())
+
+    def test_controller_stream_routes_stock_filters_and_keeps_binary_out_of_the_prompt(self):
+        socket_path = '/tmp/controller-owner.sock'
+        with (patch('controller_capture.main') as controller, redirect_stderr(StringIO()) as errors,
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(main(['--socket', socket_path, 'recordex', 'TOUCH', 'filter=19', 'FILTER=999']), 0)
+            controller.assert_called_once_with(['record', '--sdk-filters', '--channels', '2', '--filter', '19',
+                                                '--deadzone', '32', '--extended', '--socket', socket_path, '-'])
+            self.assertIn('using the current noise reduction : 19', errors.getvalue())
+            self.assertEqual(output.getvalue(), '')
+            controller.reset_mock()
+            with patch.object(sys, 'stdin', StringIO('record controller\nplayback\n')):
+                self.assertEqual(main(['--socket', socket_path, 'interactive']), 0)
+            controller.assert_not_called()
+            self.assertIn('Use --output FILE inside the prompt', errors.getvalue())
+            self.assertIn('Use --input FILE inside the prompt', errors.getvalue())
+
+    def test_stock_monitor_routes_default_or_literal_selectors_to_passive_observers(self):
+        primary, extra, database = map(Path, ('/tmp/primary.sock', '/tmp/extra.sock', '/tmp/registry.sqlite3'))
+        event = {'kind': 'target_name_state', 'name': 'Fixture'}
+
+        def observe(paths, timeout, seconds, emit, **options):
+            self.assertEqual((paths, timeout, seconds), ((primary, extra), 5, None))
+            self.assertEqual(options['registry'].path, database)
+            self.assertIs(options['registry'], options['name_registry'])
+            self.assertIs(options['registry'], options['progress_registry'])
+            self.assertTrue(options['event_viewer'] and options['follow_registered']
+                            and options['restrict_initial_owners'])
+            emit(event)
+
+        options = ['--socket', str(primary), '--target-socket', str(extra), '--registry', str(database)]
+        for selectors, expected in (([], ('',)), (['Side kit', '*'], ['Side kit', '*'])):
+            with (self.subTest(selectors=selectors),
+                  patch.object(sys, 'stdin', Mock(isatty=Mock(return_value=True))),
+                  patch('tm_network.monitor_target_sessions', side_effect=observe) as monitor,
+                  redirect_stdout(StringIO()) as out):
+                self.assertEqual(main([*options, 'monitor', *selectors]), 255)
+                self.assertEqual(monitor.call_args.kwargs['passive_selectors'], expected)
+                self.assertEqual(json.loads(out.getvalue()), event)
+
+    def test_stock_monitor_shares_native_observer_sources_and_closes_them(self):
+        from contextlib import closing
+
+        from event_filters import FilterState
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            sockets = (root / 'owner.sock',)
+            registry_path = root / 'targets.sqlite3'
+            filter_path, journal = root / 'filters.sqlite3', root / 'relay.jsonl'
+            journal.write_text('{"prior":true}\n')
+            with closing(FilterState(filter_path)) as writer:
+                writer.replace(41, [(10, 2, False)])
+
+            def observe(paths, timeout, seconds, emit, **options):
+                self.assertEqual((paths, timeout, seconds), (sockets, 5, None))
+                self.assertEqual(options['passive_selectors'], ['First kit', 'Second kit'])
+                self.assertTrue(options['connection_callbacks'] and options['follow_registered'])
+                self.assertEqual(options['relay_session'].tell(), journal.stat().st_size)
+                self.assertEqual(options['server_progress_log'].tell(), 0)
+                self.assertIsNone(options['progress_registry'])
+                state, target_id = options['filter_events']
+                self.assertEqual(target_id, 41)
+                self.assertEqual(state.get(target_id)['revision'], 1)
+
+            argv = ['--socket', str(sockets[0]), '--registry', str(registry_path), 'monitor', 'First kit',
+                    '--connection-callbacks', '--relay-session-events', str(journal),
+                    '--server-progress-events', str(journal), 'Second kit',
+                    '--event-viewer-filter-events', str(filter_path), '0x29']
+            with (patch.object(sys, 'stdin', Mock(isatty=Mock(return_value=True))),
+                  patch('tm_network.monitor_target_sessions', side_effect=observe) as monitor):
+                self.assertEqual(main(argv), 255)
+            self.assertTrue(monitor.call_args.kwargs['relay_session'].closed)
+            self.assertTrue(monitor.call_args.kwargs['server_progress_log'].closed)
+
+    def test_stock_cache_size_bootstraps_and_updates_selected_console_caches(self):
+        main_id, side_id = 'a' * 32, 'b' * 32
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            database = TargetRegistry(root / 'targets.sqlite3')
+            database.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(((main_id, 'Main'), (side_id, 'Side')), 1)])
+            database.default(main_id)
+            sessions, created = {}, []
+
+            @contextmanager
+            def managed(identity, _host0, _registry, *, notify, console_cache_size):
+                self.assertIsNone(notify)
+                created.append((identity, console_cache_size))
+                socket = root / (identity[0] + '.sock')
+                sessions[socket] = identity
+                try:
+                    yield socket
+                finally:
+                    sessions.pop(socket)
+
+            def metadata(paths, _timeout):
+                identity = sessions[paths[0]]
+                return {identity: [dict(hardware_id=identity)]}
+
+            commands = ('cache-size 0 @\nconnect Main\ncache-size 0x1001 Main\n'
+                        'connect Side\ncache-size -1 @\n')
+            with (patch.dict(os.environ, {'SOCK': ''}), patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('managed_target.managed_target', side_effect=managed),
+                  patch('tm_network.target_sessions', side_effect=metadata),
+                  patch('title_lifecycle.command', return_value='4097') as control,
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--registry', str(database.path), '--host0', str(root),
+                                       '--sdk-quoting', 'interactive']), 0)
+                control.assert_called_once_with(root / 'a.sock', 'cache-size 4097')
+            self.assertEqual(created, [(main_id, 4096), (side_id, 4096)])
+            self.assertEqual(sessions, {})
+            self.assertEqual(out.getvalue().replace('tm-reports> ', ''), '')
+            self.assertEqual(err.getvalue(), '[ERROR]: Invalid arg: -1\n')
+
+    def test_stock_relay_logging_commands_control_the_existing_packet_log(self):
+        from tm_relay import RelayServer, serve_cp_control
+
+        with TemporaryDirectory(dir='/tmp') as folder, RelayServer(('127.0.0.1', 0)) as relay:
+            root = Path(folder).resolve()
+            socket = root / 'relay.sock'
+            first, second, capture = (root / name for name in ('first file.pcap', 'second.pcap', 'capture.pcap'))
+            options = ['--relay-control', str(socket)]
+            with (serve_cp_control(relay, socket), redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main([*options, 'set-logging-level', '42']), 0)
+                self.assertEqual(main([*options, 'get-logging-level']), 0)
+                self.assertEqual(main([*options, 'set-logging-level', '0xFFFFFFFF']), 0)
+                self.assertEqual(main([*options, 'get-logging-level']), 0)
+                self.assertEqual(main([*options, 'pcap', str(first), str(second), '0']), 255)
+                self.assertFalse(first.exists())
+                self.assertEqual(main([*options, 'pcap', str(first), str(second), '0x2']), 0)
+                self.assertEqual(main([*options, 'pcap']), 0)
+
+                def key(_count):
+                    relay.packet_log.packet(('127.0.0.1', 12000), ('127.0.0.1', 8540), b'prompt fixture')
+                    return 'x'
+
+                with patch.object(sys, 'stdin', StringIO()) as stdin, patch.object(stdin, 'read', side_effect=key):
+                    self.assertEqual(main([*options, 'netlog', str(capture)]), 0)
+                self.assertEqual(main([*options, 'set-logging-level', 'service']), 255)
+            self.assertTrue(first.is_file())
+            self.assertTrue(capture.read_bytes().endswith(b'prompt fixture'))
+            self.assertEqual(out.getvalue().splitlines(), [
+                '[INFO] Logging level outside of acceptible range, using maximum value of 6',
+                'LOG_LEVEL_MAX (6)',
+                '[INFO] Logging level outside of acceptible range, using minimum value of 0',
+                'LOG_LEVEL_NONE (0)',
+                'Press any key to end...',
+            ])
+            self.assertEqual(err.getvalue().splitlines(), [
+                '[ERROR]: Invalid size', '[ERROR]: Invalid argument, expected integer : service',
+            ])
+
+    def test_force_disconnect_uses_owned_and_temporary_paths_in_stock_order(self):
+        identities = ['a' * 32, 'b' * 32, 'c' * 32]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            database = TargetRegistry(root / 'targets.sqlite3')
+            database.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(zip(identities, ('Main', 'Side', 'Fault')), 1)])
+            database.default(identities[0])
+            root_socket = root / 'owner.sock'
+            actions = []
+
+            @contextmanager
+            def managed(identity, *_args, **_kwargs):
+                self.assertEqual(identity, identities[0])
+                yield root_socket
+                actions.append(('release', identity))
+
+            def peers(target):
+                identity = target['hardware_id']
+                actions.append(('peers', identity))
+                if identity == identities[2]:
+                    raise OSError('Fixture refused peer operation')
+
+            commands = 'connect Main\nforce-disconnect Main Side Side Fault missing\n'
+            with (patch.dict(os.environ, {'SOCK': ''}), patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('managed_target.managed_target', side_effect=managed),
+                  patch('tm_network.target_sessions', return_value={identities[0]: [
+                      dict(hardware_id=identities[0])]}),
+                  patch('tm_network.force_disconnect_registered', side_effect=peers),
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--registry', str(database.path), '--host0', str(root),
+                                       '--sdk-quoting', 'interactive']), 0)
+            self.assertEqual(actions, [('peers', identities[1]), ('peers', identities[2]), ('release', identities[0])])
+            self.assertEqual(out.getvalue().replace('tm-reports> ', ''), '')
+            self.assertEqual(err.getvalue().splitlines(), [
+                'Invalid target: missing', '[ERROR]: Operation failed on target Fault',
+                'Fixture refused peer operation',
+            ])
+
+    def test_single_target_commands_route_saved_selectors_across_an_open_roster(self):
+        primary_id, side_id, offline_id, duplicate_id = ('a' * 32, 'b' * 32, 'c' * 32, 'd' * 32)
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            database = TargetRegistry(root / 'targets.sqlite3')
+            database.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(
+                                   ((primary_id, side_id), (side_id, 'Side kit'), (offline_id, 'Offline kit'),
+                                    (duplicate_id, 'Duplicate')), 1)])
+            database.default(primary_id)
+            database.cached_name(side_id, name='Native side')
+            database.cached_name(primary_id, name='Duplicate')
+            primary, side = root / 'main.sock', root / 'side.sock'
+            paths = {primary: primary_id, side: side_id}
+
+            def session(sockets, _timeout):
+                identity = paths[sockets[0]]
+                return {identity: [dict(hardware_id=identity)]}
+
+            common = ['--registry', str(database.path), '--target-socket', str(side)]
+            options = ['--socket', str(primary), *common]
+            commands = (f'plist {side_id.upper()}\nthreadlist "NATIVE SIDE"\n'
+                        'plist Duplicate\nplist "Offline kit"\nplist *\nplist\n')
+            with (patch.dict(os.environ, {'SOCK': ''}), patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('tm_network.target_sessions', side_effect=session) as owners,
+                  patch('tm_reports.subprocess.run', return_value=Mock(returncode=0)) as run,
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err):
+                self.assertEqual(main([*options, '--sdk-quoting', 'interactive']), 0)
+                self.assertEqual(main([*common, 'plist', 'side KIT']), 0)
+                self.assertEqual(main([*common, '--target-socket', str(primary), 'plist']), 0)
+                self.assertEqual(main([*common, 'plist']), 255)
+            expected_script = str(SCRIPT.with_name('process_snapshot.py'))
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                [sys.executable, expected_script, str(side), '--table'],
+                [sys.executable, expected_script, str(side), '--all-threads', '--sdk-table'],
+                [sys.executable, expected_script, str(primary), '--table'],
+                [sys.executable, expected_script, str(side), '--table'],
+                [sys.executable, expected_script, str(primary), '--table'],
+            ])
+            self.assertEqual(err.getvalue().splitlines(), [
+                "[ERROR]: Target 'Duplicate' is ambiguous. Use its hardware ID.",
+                '[ERROR]: No supplied control socket for DevKit Offline kit',
+                "[ERROR]: This command does not support '*'",
+                f'[ERROR]: No supplied control socket for DevKit {side_id}',
+            ])
+            self.assertTrue(any(call.args == ((side,), 5) for call in owners.call_args_list))
+
+    def test_console_savedata_and_devices_use_the_requested_roster_owner(self):
+        identities = ['a' * 32, 'b' * 32]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            database = TargetRegistry(root / 'targets.sqlite3')
+            database.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(zip(identities, ('Main', 'Side')), 1)])
+            database.default(identities[0])
+            primary, side = root / 'main.sock', root / 'side.sock'
+            paths = {primary: identities[0], side: identities[1]}
+            backup = root / 'save'
+            backup.mkdir()
+
+            def session(sockets, _timeout):
+                identity = paths[sockets[0]]
+                return {identity: [dict(hardware_id=identity)]}
+
+            with (patch.dict(os.environ, {'SOCK': ''}),
+                  patch('tm_network.target_sessions', side_effect=session),
+                  patch('console_output.subscribed_console', return_value=nullcontext([])) as subscribed,
+                  patch('title_lifecycle.command', return_value=str(root)) as control,
+                  patch('title_lifecycle.run_operation') as submit,
+                  patch('tm_reports.device_report', side_effect=lambda socket, name, identity:
+                        dict(hardware_id=identity, name=name)) as devices,
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err):
+                options = ['--socket', str(primary), '--target-socket', str(side), '--registry', str(database.path)]
+                self.assertEqual(main([*options, 'console', 'CSV', 'SIDE']), 0)
+                self.assertEqual(main([*options, 'sd-install', '--plan', '/raw', str(backup), 'SIDE']), 0)
+                self.assertEqual(main([*options, 'devices', '@']), 0)
+                subscribed.assert_called_once_with(side)
+                control.assert_called_once_with(side, 'file-serving-root')
+                submit.assert_not_called()
+            self.assertEqual([call.args[0] for call in devices.call_args_list], [side, primary])
+            lines = out.getvalue().splitlines()
+            self.assertEqual(json.loads(lines[-2])['native_path'], 'host0:/save')
+            self.assertEqual([row['hardware_id'] for row in json.loads(lines[-1])], identities[::-1])
+            self.assertEqual(err.getvalue(), '')
+
+    def test_roster_selection_rechecks_cpid_before_dispatch(self):
+        primary_id, side_id, other_id = ('a' * 32, 'b' * 32, 'c' * 32)
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            database = TargetRegistry(root / 'targets.sqlite3')
+            database.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(
+                                   ((primary_id, 'Main'), (side_id, 'Side'), (other_id, 'Other')), 1)])
+            primary, side = root / 'main.sock', root / 'side.sock'
+            side_visits = iter((side_id, other_id))
+
+            def session(sockets, _timeout):
+                identity = primary_id if sockets[0] == primary else next(side_visits)
+                return {identity: [dict(hardware_id=identity)]}
+
+            with (patch('tm_network.target_sessions', side_effect=session),
+                  patch('tm_reports.subprocess.run') as run, redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--socket', str(primary), '--target-socket', str(side), '--registry',
+                                       str(database.path), 'plist', 'Side']), 255)
+                run.assert_not_called()
+            self.assertIn('differs from the one on the control socket', err.getvalue())
+
+    def test_interactive_connect_owns_selected_hosts_until_disconnect_or_eof(self):
+        identities = ['a' * 32, 'b' * 32, 'c' * 32]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            registry.register([dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(zip(identities, ('Main', 'Side', 'Fault')), 1)])
+            registry.default(identities[0])
+            sessions, lifecycle = {}, []
+
+            @contextmanager
+            def managed(identity, host0, registry_path, *, notify):
+                self.assertEqual(host0, root)
+                self.assertEqual(registry_path, registry.path)
+                self.assertIsNone(notify)
+                lifecycle.append(('open', identity))
+                if identity == identities[2]:
+                    raise OSError('Fixture refused connection')
+                path = root / (identity[0] + '.sock')
+                sessions[path] = identity
+                try:
+                    yield path
+                finally:
+                    self.assertEqual(sessions.pop(path), identity)
+                    lifecycle.append(('close', identity))
+
+            def target_session(paths, _timeout):
+                identity = sessions[paths[0]]
+                return {identity: [dict(hardware_id=identity)]}
+
+            commands = 'conn @\nlist\ndisconnect Side\nlist\nconnect Main\ndisconnect Fault\n'
+            with (patch.dict(os.environ, {'SOCK': ''}), patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('managed_target.managed_target', side_effect=managed),
+                  patch('tm_network.target_sessions', side_effect=target_session),
+                  patch('tm_reports.stock_list', return_value=0) as report, redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--registry', str(registry.path), '--host0', str(root),
+                                       '--sdk-quoting', 'interactive']), 0)
+            self.assertEqual(report.call_args_list[0].args,
+                             (root / 'a.sock', (root / 'b.sock',), registry.path))
+            self.assertEqual(report.call_args_list[1].args, (root / 'a.sock', (), registry.path))
+            self.assertEqual(lifecycle, [('open', identities[1]), ('open', identities[2]),
+                                         ('open', identities[0]), ('close', identities[1]),
+                                         ('close', identities[0])])
+            self.assertEqual(sessions, {})
+            self.assertEqual(out.getvalue().replace('tm-reports> ', ''), '[INFO] You are not connected to: Fault\n')
+            self.assertEqual(err.getvalue(), '[ERROR]: Operation failed on target Fault\nFixture refused connection\n')
+
+    def test_disconnect_uses_the_same_owner_socket_for_prepared_native_release(self):
+        identity = FIXTURE_CPID
+        commands = []
+
+        def server(listener):
+            for _ in range(3):
+                client, _ = listener.accept()
+                with client, client.makefile('rb') as stream:
+                    client.settimeout(5)
+                    command = stream.readline()
+                    commands.append(command)
+                    if command == b'target-session\n':
+                        client.sendall(b'ok ' + json.dumps(dict(hardware_id=identity)).encode() + b'\n')
+                    else:
+                        self.assertEqual(command, b'prepare-session-release\n')
+                        client.sendall(b'ok session-release ready\n')
+                        commands.append(stream.readline())
+                        client.sendall(b'ok session-release complete\n')
+
+        with TemporaryDirectory(dir='/tmp') as folder, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(folder).resolve()
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            registry.register([dict(hardware_id=identity, name='Fixture Kit', host='fixture.invalid', port=8540, unit=1)])
+            path = root / 'control.sock'
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(5)
+            with (ThreadPoolExecutor(max_workers=1) as worker, redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                fixture = worker.submit(server, listener)
+                self.assertEqual(main(['--registry', str(registry.path), '--socket', str(path), 'disconnect']), 0)
+                fixture.result(5)
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual(err.getvalue(), '')
+        self.assertEqual(commands, [b'target-session\n', b'target-session\n',
+                                    b'prepare-session-release\n', b'release-session\n'])
+
     def test_help_lists_all_stock_variants_but_does_not_dispatch_external_actions(self):
         plain, internal, errors = StringIO(), StringIO(), StringIO()
         with patch('tm_reports.subprocess.run') as execute:
@@ -55,8 +565,14 @@ class TargetReportsTests(unittest.TestCase):
         self.assertNotIn('  fsinfo', entries(plain))
         for command in ('fsinfo', 'get-logging-level', 'power', 'voltages'):
             self.assertIn('  ' + command, entries(internal))
-        self.assertIn('Firmware update is unavailable.', plain.getvalue())
-        self.assertIn('Host process execution and its enable/disable control are unavailable.', plain.getvalue())
+        self.assertIn('tm_reports.py update [--inspect] PUP [DEVKIT]', plain.getvalue())
+        self.assertIn('tm_reports.py recover-cp [--inspect | --usb-path PATH] FILE [DEVKIT]', internal.getvalue())
+        self.assertIn('tm_reports.py update-cp [--inspect | --usb-path PATH] PUP [DEVKIT]', internal.getvalue())
+        self.assertIn('tm_reports.py [--relay-control SOCKET | --registry FILE | --socket SOCKET] hostexec',
+                      plain.getvalue())
+        self.assertIn('Display state of hostexec flag.', plain.getvalue())
+        self.assertIn('Enable/Disable support for launching a process on this host from a process running on a DevKit.',
+                      plain.getvalue())
         self.assertIn('battery_monitor.py power', internal.getvalue())
 
     def test_help_matches_stock_aliases_with_original_command_names(self):
@@ -483,7 +999,6 @@ class TargetReportsTests(unittest.TestCase):
     def test_interactive_read_only_additions_preserve_order_after_invalid_commands(self):
         commands = '''
 devices kit other
-del fixture
 devices
 /LS "ux0:/folder with spaces"
 stat --literal-path
@@ -524,7 +1039,6 @@ SWINFO
         self.assertEqual(output[4:], ['ExampleInteger', '<integer>:0x17', '',
                                        'FixtureFirmware', '<string>:3.650', ''])
         self.assertIn("Invalid arguments for 'devices'", err.getvalue())
-        self.assertIn("Unknown command 'delete'", err.getvalue())
         self.assertIn("Unknown command 'undefined'", err.getvalue())
 
     def test_devices_validates_an_explicit_selector_without_opening_an_unmatched_target(self):
@@ -944,6 +1458,78 @@ SWINFO
             [sys.executable, '-B', str(script), '--object-summary', '--', 'other.psp2dmp'],
         ])
 
+    def test_coredump_report_reads_local_native_notes_in_direct_and_prompt_modes(self):
+        from parse_core import note_bytes
+
+        process = bytearray(92)
+        struct.pack_into('<4I', process, 0, 1, 0, 0x2345, 0x1000d)
+        name = b"fixture's app"
+        process[16:16 + len(name)] = name
+        struct.pack_into('<4I', process, 52, 7, 0x81000101, 0x12345678, 0xffffffff)
+        struct.pack_into('<2I', process, 72, 0x30002, 0)
+        filename = b'host0:/fixtures/demo.self\0'
+        # The variable-length path is followed by the unwind record and process time.
+        struct.pack_into('<I', process, 88, len(filename))
+        process += filename + bytes(-len(filename) % 4) + struct.pack('<4IQ', 0, 0, 0, 0, 4321)
+        system = bytearray(96)
+        struct.pack_into('<I', system, 0, 4)
+        struct.pack_into('<I', system, 8, 0x03650011)
+        struct.pack_into('<I', system, 88, 0x200)
+        device = struct.pack('<18I', 6, 0, *range(1, 15), 0, 0)
+        payload = b'abc\0'
+        console = b'first\r\nlast\r'
+        notes = b''.join(note_bytes(name, kind, value) for name, kind, value in (
+            ('PROCESS_INFO', 0x1002, process),
+            ('SYSTEM_INFO', 0x1001, system),
+            ('DEVICE_INFO', 0x1021, device),
+            ('USER_INFO', 0x1022, struct.pack('<3I', 6, 0, len(payload)) + payload),
+            ('TTY_INFO', 0x102a, struct.pack('<3I', 9, 0, len(console)) + console),
+        ))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'saved core.psp2dmp'
+            path.write_bytes(gzip.compress(self.core_report_fixture(notes)))
+            direct = subprocess.run([sys.executable, '-B', str(SCRIPT), 'coredump', str(path)],
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertEqual(direct.stderr, '\nLoading\n0        20        40        60        80       100\n'
+                             '|____.____|____.____|____.____|____.____|____.____|\n' + '=' * 51 + '\n')
+            self.assertIn('GPI Switch:  0x00000200\nProcess Time: 4321 usec\n', direct.stdout)
+            self.assertIn("    Id: 0x2345\n    Name: 'fixture''s app'\n"
+                          "    Path: 'host0:/fixtures/demo.self'\n", direct.stdout)
+            self.assertIn('      Code: STOP_REASON_EXCEPTION_UNDEF\n', direct.stdout)
+            self.assertIn('MemoryRanges:\n  - Address: 0x81000000\n    Length: 0x4\n', direct.stdout)
+            self.assertIn('UserData: |\n  00000000  61 62 63 00', direct.stdout)
+            self.assertIn('|abc.|\nConsoleOutput: |\n  first\n  last\n  \n', direct.stdout)
+            self.assertIn('DeviceInfo:\n  - ActiveAppID: 0xa\n', direct.stdout)
+            self.assertTrue(direct.stdout.endswith('Applications:\nExternalProcesses:\nBudgetInfo:\n'))
+            with (patch.object(sys, 'stdin', StringIO(f'/CoreDump "{path}"\n')),
+                  patch('deci4p_client.connect') as target, redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main(['--socket', '/tmp/stale.sock', '--sdk-quoting', 'interactive']), 0)
+            target.assert_not_called()
+            self.assertEqual(out.getvalue(), 'tm-reports> ' + direct.stdout + 'tm-reports> ')
+            self.assertEqual(err.getvalue(), direct.stderr)
+
+    def test_coredump_report_refuses_malformed_input_and_diagnoses_missing_process(self):
+        with (TemporaryDirectory() as folder, redirect_stdout(StringIO()) as out,
+              redirect_stderr(StringIO()) as err):
+            path = Path(folder) / 'partial.psp2dmp'
+            path.write_bytes(self.core_report_fixture(b''))
+            self.assertEqual(main(['coredump', str(path)]), 0)
+            self.assertIn('incomplete process information', err.getvalue())
+            path.write_bytes(b'\x1f\x8b' + b'invalid gzip')
+            self.assertEqual(main(['coredump', str(path)]), 255)
+            self.assertIn('Unable to decompress the saved core dump', err.getvalue())
+            self.assertEqual(out.getvalue(), '')
+
+    @staticmethod
+    def core_report_fixture(notes):
+        header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\x01\x01\x01', 4, 40, 1, 0, 52, 0,
+                             0x05000000, 52, 32, 2, 0, 0, 0)
+        note = struct.pack('<8I', 4, 116, 0, 0, len(notes), 0, 0, 4)
+        segment = struct.pack('<8I', 1, 116 + len(notes), 0x81000000, 0x81000000, 4, 4, 7, 4)
+        return header + note + segment + notes + b'data'
+
     def test_snapshot_prompt_reads_one_saved_note_and_preserves_existing_outputs(self):
         from parse_core import screenshot_png
 
@@ -1183,7 +1769,7 @@ SWINFO
         connect.assert_not_called()
         self.assertIn('Select an existing control socket', errors.getvalue())
 
-    def test_saved_heapdump_forwarding_preserves_zero_and_plus_prefixed_hex(self):
+    def test_heapdump_forwarding_preserves_zero_and_plus_prefixed_hex_for_both_sources(self):
         source = '/fixture/saved.psp2dmp'
         cases = [('0', '0x0'), ('-0', '0x0'), ('+0x0', '0x0'),
                  ('+810ff2d8', '0x810ff2d8'), ('+0x810ff2d8', '0x810ff2d8')]
@@ -1191,8 +1777,11 @@ SWINFO
             run.return_value.returncode = 0
             for operand, _ in cases:
                 self.assertEqual(main(['heapdump', 'check', '-c', source, operand]), 0)
+                self.assertEqual(main(['--socket', '/fixture/owner.sock', 'heapdump', 'check', '-p', '42', operand]), 0)
         self.assertEqual([call.args[0][3:] for call in run.call_args_list],
-                         [['--heap=' + expected, '--heap-sdk-text', 'check', '--', source] for _, expected in cases])
+                         [command for _, expected in cases for command in (
+                             ['--heap=' + expected, '--heap-sdk-text', 'check', '--', source],
+                             ['/fixture/owner.sock', '0x2a', '--sdk-text', 'check', '--mspace', expected])])
 
     def test_interactive_console_releases_only_its_subscription_and_resumes_the_prompt(self):
         def event(port, text):
@@ -1282,13 +1871,45 @@ SWINFO
                 owner.assert_not_called()
             self.assertEqual(output.getvalue().replace('tm-reports> ', ''),
                              '  ' + 'b' * 32 + ' Cached Ω 🎮' + ' ' * 22 + 'saved.invalid\n')
-            self.assertIn("Invalid arguments for 'default'", error.getvalue())
+            self.assertEqual(error.getvalue(), 'Invalid DevKit: another-kit\n')
             self.assertEqual(path.read_bytes(), original)
             absent = path.with_name('absent.sqlite3')
             with redirect_stderr(StringIO()) as error:
                 self.assertEqual(main(['--registry', str(absent), 'default']), 255)
             self.assertEqual(error.getvalue(), '[ERROR]: Empty target list\n')
             self.assertFalse(absent.exists())
+
+    def test_default_set_and_delete_use_stock_registered_selectors(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'targets.sqlite3'
+            registry = TargetRegistry(path)
+            registry.register([dict(hardware_id=key * 32, name=name, host='fixture.invalid',
+                                    port=8540, unit=index)
+                               for index, (key, name) in enumerate((('a', 'Main'), ('b', 'Side'),
+                                                                    ('c', 'b' * 32)), 1)])
+            registry.cached_name('c' * 32, name='Native nickname')
+
+            def command(*args):
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    result = main(['--registry', str(path), *args])
+                self.assertEqual(out.getvalue(), '')
+                return result, err.getvalue()
+
+            self.assertEqual(command('default', 'B' * 32), (0, ''))
+            self.assertEqual(registry.default()['hardware_id'], 'b' * 32)
+            self.assertEqual(command('default', 'NATIVE NICKNAME'), (0, ''))
+            self.assertEqual(registry.default()['hardware_id'], 'c' * 32)
+            self.assertEqual(command('default', '*'), (255, 'Invalid DevKit: *\n'))
+            self.assertEqual(registry.default()['hardware_id'], 'c' * 32)
+            self.assertEqual(command('delete'), (0, ''))
+            self.assertEqual(registry.default()['hardware_id'], 'a' * 32)
+            after = registry.last_event_sequence()
+            self.assertEqual(command('/DeL', 'Main', 'missing', '*', 'Side'),
+                             (0, 'Invalid target: missing\n'))
+            self.assertEqual([row['target']['hardware_id'] for row in registry.events(after)
+                              if row['kind'] == 'target_deleted'], ['b' * 32, 'a' * 32])
+            self.assertEqual(registry.targets(), [])
+            self.assertEqual(command('delete', '@'), (255, '[INFO] No DevKits found\n'))
 
     def test_interactive_find_reports_only_explicit_hosts_in_stock_order(self):
         hosts = ['first.invalid', 'empty.invalid', 'failure.invalid', 'second.invalid']
@@ -1310,7 +1931,7 @@ SWINFO
                 progress(index * 25, [endpoint])
             return inventory
 
-        with (patch.object(sys, 'stdin', StringIO('find\n/FiNd ' + ' '.join(hosts) + '\n')),
+        with (patch.object(sys, 'stdin', StringIO('/FiNd ' + ' '.join(hosts) + '\n')),
               redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error,
               patch('tm_network.discover_inventory', side_effect=discover) as run,
               patch('tm_network.discover') as subnet):
@@ -1323,8 +1944,92 @@ SWINFO
                          + 'b' * 32 + ' Fixture Ω 🎮 first.invalid  Existing debugger 3.60.0.2 3.65.0.0 3.650 \n'
                          + 'a' * 32 + ' Secondary    second.invalid                   3.60.0.2 3.60.0.0 3.600 \n')
         self.assertEqual(error.getvalue(),
-                         "For subnet discovery, run 'tm_network.py find --sdk-table'.\n"
                          '[ERROR]: Failure checking failure.invalid\n[ERROR]: Fixture TCP refusal\n')
+
+    def test_zero_argument_find_scans_and_prints_the_stock_progress_bar(self):
+        def scan(addresses, port, timeout, *, masked_rule, progress):
+            self.assertEqual((addresses, port, timeout, masked_rule), (('255.255.255.255',), 8540, 5, True))
+            for percent in (30, 60, 90):
+                progress(percent)
+            return []
+
+        with (patch.object(sys, 'stdin', StringIO('/FiNd\n')),
+              patch('tm_network.discover', side_effect=scan) as discover,
+              patch('tm_network.discover_inventory', return_value=[]) as read_units,
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error):
+            self.assertEqual(main(['--sdk-quoting', 'interactive']), 0)
+        discover.assert_called_once()
+        read_units.assert_called_once_with([], 8540, 5, connections=True)
+        self.assertEqual(output.getvalue().replace('tm-reports> ', ''), '[INFO] No DevKits found!\n')
+        self.assertEqual(error.getvalue(), '\n0        20        40        60        80       100\n'
+                         '|____.____|____.____|____.____|____.____|____.____|\n' + '=' * 51 + '\n\n')
+
+    def test_prompt_add_uses_discovery_and_revalidates_the_discovered_unit(self):
+        valid, missing = 'a' * 32, 'b' * 32
+        inventory = [dict(host='fixture.invalid', port=8540, units=[
+            dict(hardware_id=valid, name='Known DevKit', unit=4, sdk_version=0x03650000)])]
+        candidate = dict(hardware_id=valid, name='Known DevKit', host='fixture.invalid', port=8540, unit=8)
+        commands = f'find fixture.invalid\nadd {valid.upper()} {missing}\n'
+        with TemporaryDirectory() as temp:
+            registry = Path(temp) / 'targets.sqlite3'
+            with (patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('tm_network.discover_inventory', return_value=inventory),
+                  patch('tm_network.verify_inventory_registration', return_value=candidate) as verify,
+                  redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error):
+                self.assertEqual(main(['--registry', str(registry), '--sdk-quoting', 'interactive']), 0)
+            verify.assert_called_once_with('fixture.invalid', 8540, 4, valid, 5, name='Known DevKit')
+            self.assertEqual(TargetRegistry(registry).get(valid)['unit'], 8)
+        self.assertIn(f'ADDED {valid} Known DevKit', output.getvalue())
+        self.assertIn(f'[ERROR]: Error adding {missing}', error.getvalue())
+
+    def test_pop_preserves_existing_and_concurrently_registered_routes(self):
+        first, second, third = 'a' * 32, 'b' * 32, 'c' * 32
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'targets.sqlite3'
+            registry = TargetRegistry(path)
+            registry.register([dict(hardware_id=first, name='Saved', host='existing.invalid', port=8540, unit=8)])
+            inventory = [dict(host='fixture.invalid', port=8540, units=[
+                dict(hardware_id=identity, name=name, unit=number)
+                for identity, name, number in ((first, 'Existing', 1), (second, 'Raced', 2),
+                                                (third, 'New', 3))])]
+
+            def verify(host, port, unit, identity, timeout, *, name):
+                if identity == second:
+                    registry.register([dict(hardware_id=second, name='Concurrent', host='concurrent.invalid',
+                                            port=8540, unit=9)])
+                return dict(hardware_id=identity, name=name, host=host, port=port, unit=unit)
+
+            with (patch('tm_network.discover_inventory', return_value=inventory),
+                  patch('tm_network.verify_inventory_registration', side_effect=verify) as recheck,
+                  redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error):
+                self.assertEqual(main(['--registry', str(path), 'pop', 'fixture.invalid']), 0)
+            self.assertEqual([call.args[3] for call in recheck.call_args_list], [second, third])
+            self.assertEqual([registry.get(key)['host'] for key in (first, second, third)],
+                             ['existing.invalid', 'concurrent.invalid', 'fixture.invalid'])
+        self.assertEqual([line.split()[:2] for line in output.getvalue().splitlines()],
+                         [['SKIPPED', first], ['SKIPPED', second], ['ADDED', third]])
+        self.assertEqual(error.getvalue(), '')
+
+    def test_prompt_discover_uses_the_stock_range_and_validation(self):
+        def scan(addresses, port, timeout, bounds, *, probe_interval, masked_rule, progress):
+            self.assertEqual(tuple(addresses), ('127.0.0.1', '127.0.0.2', '127.0.0.3'))
+            self.assertEqual(tuple(map(str, bounds)), ('127.0.0.1', '127.0.0.3'))
+            self.assertEqual((port, timeout, probe_interval, masked_rule), (8540, 5.003, .001, False))
+            progress(30)
+            return ['127.0.0.2']
+
+        commands = '/DiScOvEr 127.1 0x7f000003\ndiscover 127.0.0.1 127.0.0.1\n'
+        with (patch.object(sys, 'stdin', StringIO(commands)),
+              patch('tm_network.discover', side_effect=scan) as discover,
+              patch('tm_network.discover_inventory', return_value=[]) as read_units,
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error):
+            self.assertEqual(main(['--sdk-quoting', 'interactive']), 0)
+        discover.assert_called_once()
+        read_units.assert_called_once_with(['127.0.0.2'], 8540, 5, connections=True)
+        self.assertEqual(output.getvalue().replace('tm-reports> ', ''),
+                         '\n0        20        40        60        80       100\n'
+                         '|____.____|____.____|____.____|____.____|____.____|\n' + '=' * 51 + '\n')
+        self.assertEqual(error.getvalue(), '[ERROR]: Start address must be less than end address.\n')
 
     def test_process_report_selectors_dispatch_only_on_the_checked_owner(self):
         identity = FIXTURE_CPID
@@ -1467,6 +2172,53 @@ SWINFO
         self.assertEqual(err.getvalue().count("does not support '*'"), 2)
         self.assertIn("Invalid arguments for 'battery'", err.getvalue())
 
+    def test_battery_charge_writes_one_value_then_prints_actual_nine_field_readback(self):
+        from battery_monitor import BATTERY, HEADER, sdk_battery_text
+
+        native = [2995, 4169, 2212, 2212, 0xffffffff, 65535, 2991, 100, 97]
+        identity = FIXTURE_CPID
+        session = dict(hardware_id=identity, host='relay.invalid', port=28880, unit=9)
+        commands = ('set-battery-charge 101%\nset-battery-charge 0x63\n'
+                    'set-battery-charge 99% @\nset-battery-charge 99% "Fixture Kit"\n')
+        requests = []
+
+        def reply(protocol, request, prefix):
+            self.assertEqual(protocol, BATTERY)
+            requests.append(request)
+            if len(requests) == 1:
+                self.assertEqual(prefix, HEADER.pack(7, 1, 0))
+                return prefix + bytes(4)
+            self.assertEqual(prefix, HEADER.pack(5, 1, 1))
+            rows = b''.join(struct.pack('<II', key, native[key]) for key in reversed(range(9)))
+            return prefix + struct.pack('<II', 0, 9) + rows
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            registry.register([dict(session, name='Fixture Kit')])
+            with (patch.object(sys, 'stdin', StringIO(commands)),
+                  patch('tm_network.target_sessions', return_value={identity: [session]}) as owner,
+                  patch('tm_network.NetworkLink') as network, redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                link = network.return_value.__enter__.return_value
+                link.timeout = 5
+                link.hardware_id.return_value = identity
+                link.cp_exchange.side_effect = reply
+                self.assertEqual(main(['--socket', str(root / 'control.sock'), '--registry', str(registry.path),
+                                       '--sdk-quoting', 'interactive']), 0)
+            owner.assert_called_once()
+            link.hardware_id.assert_called_once_with(9)
+            link.connect.assert_called_once_with(9, hardware_id=identity, exact_unit=True)
+        self.assertEqual(requests, [
+            HEADER.pack(6, 1, 0) + struct.pack('<III', 1, 8, 99),
+            HEADER.pack(4, 1, 1) + struct.pack('<10I', 9, *range(9)),
+        ])
+        self.assertEqual(out.getvalue().replace('tm-reports> ', ''), sdk_battery_text(dict(enumerate(native))))
+        self.assertEqual(err.getvalue().splitlines(), [
+            '[ERROR]: Invalid percentage', '[ERROR]: Invalid percentage',
+            "[ERROR]: This command does not support '*'",
+        ])
+
     def test_interactive_protocol_info_reads_routes_without_claiming_protocols(self):
         path = Path('/tmp/protocol-owned.sock')
         identity = FIXTURE_CPID
@@ -1575,6 +2327,103 @@ SWINFO
         self.assertIn('[ERROR]: No target found', err.getvalue())
         self.assertIn('[ERROR]: Failed to update target Kit Tools\nfixture owner refused', err.getvalue())
 
+    def test_power_fallback_record_precedes_forced_request_and_uses_verified_scope(self):
+        from tm_network import POWER_CODES, PowerOffFailed, power_fallback_events
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            identity = '09' * 16
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            registry.register([dict(hardware_id=identity, host='unused.invalid', port=8540, unit=4, name='Side')])
+            destination = root / 'power.jsonl'
+            link = Mock(tag=203)
+            link.power_state.return_value = 0x100
+            link.notifications.return_value = ()
+            graceful, fallback = (POWER_CODES[name] for name in ('off', 'syscon-off'))
+
+            def power_control(mode, unit):
+                self.assertEqual(unit, 9)
+                with destination.open('rb') as source:
+                    records = list(power_fallback_events(source))
+                if mode == graceful:
+                    self.assertEqual(records, [])
+                elif mode == fallback:
+                    record, = records
+                    self.assertEqual((record['hardware_id'], record['unit'], record['request_tag'], record['reason']),
+                                     (identity, 9, 203, 'graceful_off_failed'))
+                else:
+                    self.fail(f'Unexpected power command {mode:#x}')
+                link.tag += 1
+
+            link.power_control.side_effect = power_control
+            argv = ['--registry', str(registry.path), 'off', '--power-events', str(destination), 'Side']
+            with (patch('tm_reports.checked_cp_session', return_value=nullcontext((link, 9))) as checked,
+                  patch('tm_network.wait_power_transition', side_effect=[PowerOffFailed(), 0]),
+                  redirect_stdout(StringIO()) as output):
+                self.assertEqual(main(argv), 0)
+            self.assertEqual([call.args for call in link.power_control.call_args_list], [(graceful, 9), (fallback, 9)])
+            self.assertEqual(checked.call_args.args[0], identity)
+            self.assertEqual(json.loads(output.getvalue())['targets'][0]['commands'],
+                             ['0x0 (off)', '0x8001 (syscon-off)'])
+
+            before = destination.read_bytes()
+            link.power_control.side_effect = ValueError('native refusal')
+            with (patch('tm_reports.checked_cp_session', return_value=nullcontext((link, 9))),
+                  redirect_stdout(StringIO())):
+                self.assertEqual(main(argv), 255)
+            self.assertEqual(destination.read_bytes(), before)
+
+    def test_power_batch_waits_for_each_selected_registered_target_in_roster_order(self):
+        identities = ['a' * 32, 'b' * 32, 'c' * 32]
+        records = [dict(hardware_id=identity, name=name, host=f'local-{index}', port=8540, unit=index,
+                        is_default=index == 0)
+                   for index, (identity, name) in enumerate(zip(identities, ('Default', 'Kit Game', 'Kit Tools')))]
+        links = {row['host']: Mock() for row in records}
+        for index, row in enumerate(records):
+            links[row['host']].registered_unit.return_value = index + 10
+        barrier = Barrier(3, timeout=2)
+
+        def change(link, unit, operation, timeout, *, cancelled, sdk_off):
+            self.assertFalse(cancelled.is_set() or sdk_off)
+            self.assertEqual(operation, 'reboot-lock-screen')
+            self.assertEqual(link, links[f'local-{unit - 10}'])
+            barrier.wait()
+            if unit == 12:
+                raise ValueError('fixture refused')
+            return dict(unit=unit, state='on')
+
+        with (patch('tm_targets.TargetRegistry') as registry,
+              patch('tm_network.NetworkLink', side_effect=lambda host, *_: nullcontext(links[host])),
+              patch('tm_network.execute_power', side_effect=change), redirect_stdout(StringIO()) as output):
+            registry.return_value.targets.return_value = records
+            self.assertEqual(main(['--registry', '/fixture/targets.db', 'reboot-locked', '@']), 255)
+        result = json.loads(output.getvalue())
+        self.assertEqual([row['hardware_id'] for row in result['targets']], identities[1:] + identities[:1])
+        self.assertEqual([row['success'] for row in result['targets']], [True, False, True])
+        self.assertEqual(result['targets'][1]['error'], 'fixture refused')
+        for row in records:
+            links[row['host']].registered_unit.assert_called_once_with(row['hardware_id'], row['unit'])
+
+    def test_power_batch_verifies_the_existing_owner_before_submitting(self):
+        identity = 'a' * 32
+        session = dict(host='fixture', port=8540, unit=9)
+        link = Mock()
+        link.hardware_id.side_effect = [identity, 'b' * 32]
+        with (patch('tm_reports.report_owners', return_value={identity: (Path('/fixture/owner'), session)}),
+              patch('tm_targets.TargetRegistry') as registry,
+              patch('tm_network.NetworkLink', return_value=nullcontext(link)),
+              patch('tm_network.execute_power', return_value=dict(unit=9, state='standby')) as change,
+              redirect_stdout(StringIO()) as output):
+            registry.return_value.targets.return_value = []
+            self.assertEqual(main(['--socket', '/fixture/owner', 'suspend']), 0)
+            self.assertEqual(main(['--socket', '/fixture/owner', 'suspend']), 255)
+        ok, refused = map(json.loads, output.getvalue().splitlines())
+        self.assertTrue(ok['success'])
+        self.assertFalse(refused['success'])
+        self.assertIn('hardware ID changed', refused['targets'][0]['error'])
+        self.assertEqual(change.call_count, 1)
+        self.assertEqual(change.call_args.args[:3], (link, 9, 'standby'))
+
     def test_interactive_packages_prepare_each_owned_root_and_keep_quiet_completion(self):
         first, second = 'a' * 32, 'b' * 32
         owners = {first: Path('/fixture/package-default'), second: Path('/fixture/package-peer')}
@@ -1613,7 +2462,7 @@ SWINFO
                          [(owners[second], 'file-serving-root'), (owners[first], 'file-serving-root')] * 2)
         expected = [(owners[second], ['install', 'host0:/fixture package.pkg'], None, 180, False),
                     (owners[first], ['install', 'host0:/peer root/fixture package.pkg'], None, 180, False),
-                    (owners[second], ['uninstall', title], None, 30, False)]
+                    (owners[second], ['uninstall', title], None, 180, False)]
         self.assertEqual([call.args for call in run.call_args_list],
                          [(path, 'title-operation ' + json.dumps(request), *rest)
                           for path, request, *rest in expected])
@@ -1897,12 +2746,11 @@ SWINFO
         reads = ((5, 2, key, kind, boot), (5, 0, key, kind, latest))
         return self.cp_report('/GeT-SeTtInG', key, reads, selector, observed_cpid=observed_cpid)
 
-    def cp_report(self, command, key, reads, selector=(), *, observed_cpid=FIXTURE_CPID):
-        # A registered control socket followed by an unconnected TCP CP read.
-        def properties(name, value_kind, value):
+    def cp_report(self, command, key, reads, selector=(), *, observed_cpid=FIXTURE_CPID, writes=(), sdk_prompt=False):
+        # A registered control socket followed by auxiliary TCP CP requests.
+        def property_record(name, value_kind, value):
             record = encode_string(name) + struct.pack('<HH', len(value), value_kind)
-            record += value + bytes(-len(value) % 4)
-            return struct.pack('<IHHI', 0, 1, 0, len(record) + 4) + record
+            return record + value + bytes(-len(value) % 4)
 
         def reply(control, cp, metadata):
             local, _ = control.accept()
@@ -1917,15 +2765,21 @@ SWINFO
                 tcp.sendall(HELLO.pack(HELLO_MAGIC, HELLO.size, *([0] * 14)))
                 requests = [(3, 0, 'CPID', 1, bytes.fromhex(observed_cpid)[::-1])]
                 if observed_cpid == FIXTURE_CPID:
+                    requests.extend(writes)
                     requests.extend(reads)
                 for request_tag, (family, command, name, value_kind, value) in enumerate(requests):
                     _, _, _, protocol, payload = read_packet(tcp, deadline)
                     self.assertEqual(protocol, TSMP)
                     self.assertEqual(TSMP_HEADER.unpack_from(payload),
                                      (family, command, 0, metadata['unit'], request_tag))
-                    self.assertEqual(payload[TSMP_HEADER.size:], struct.pack('<I', 1) + encode_string(name))
-                    tcp.sendall(unit_packet(family, command + 1, metadata['unit'], request_tag,
-                                             properties(name, value_kind, value)))
+                    row = property_record(name, value_kind, value)
+                    if (family, command) == (5, 4):
+                        self.assertEqual(payload[TSMP_HEADER.size:], struct.pack('<II', 1, len(row) + 4) + row)
+                        response = bytes(4)
+                    else:
+                        self.assertEqual(payload[TSMP_HEADER.size:], struct.pack('<I', 1) + encode_string(name))
+                        response = struct.pack('<IHHI', 0, 1, 0, len(row) + 4) + row
+                    tcp.sendall(unit_packet(family, command + 1, metadata['unit'], request_tag, response))
                 self.assertEqual(tcp.recv(1), b'')
 
         with (TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as control,
@@ -1942,10 +2796,164 @@ SWINFO
             TargetRegistry().register([dict(metadata, name='Sample kit')])
             with ThreadPoolExecutor(max_workers=1) as fixture:
                 served = fixture.submit(reply, control, cp, metadata)
-                result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(path), command,
-                                         key, *selector], capture_output=True, timeout=10)
+                argv = [sys.executable, '-B', str(SCRIPT), '--socket', str(path)]
+                words = [command, key, *selector]
+                if sdk_prompt:
+                    line = (subprocess.list2cmdline(words) + '\n').encode()
+                    result = subprocess.run([*argv, '--sdk-quoting', 'interactive'], input=line,
+                                            capture_output=True, timeout=10)
+                else:
+                    result = subprocess.run([*argv, *words], capture_output=True, timeout=10)
                 served.result(5)
         return result
+
+    def test_nickname_and_settings_resync_use_verified_native_writes(self):
+        nickname = 'Test kit Ω'
+        value = nickname.encode() + b'\0'
+        name = self.cp_report('name', nickname, ((5, 0, TARGET_NAME, 2, value),),
+                              ('SAMPLE KIT',), writes=((5, 4, TARGET_NAME, 2, value),))
+        self.assertEqual((name.returncode, name.stdout, name.stderr), (0, b'', b''))
+        resync = self.cp_report('resync-settings', '@', (),
+                                writes=((5, 4, SETTING_RESYNC_KEY, 0, struct.pack('<I', 0x80)),))
+        self.assertEqual((resync.returncode, resync.stdout, resync.stderr), (0, b'', b''))
+        mismatched = self.cp_report('name', nickname, (), observed_cpid='f' * 32)
+        self.assertEqual(mismatched.returncode, 255)
+        self.assertIn(b'hardware ID changed', mismatched.stderr)
+
+    def test_set_setting_writes_exact_native_integer_and_string_records(self):
+        for kind, native_type, operands, encoded, sdk_prompt in (
+                ('integer', 0, ('0xFFFFFFFF', 'sample kit'), struct.pack('<I', 0xffffffff), False),
+                ('integer', 0, (' +42 ',), struct.pack('<I', 42), False),
+                ('string', 2, (), b'\0', False),
+                ('string', 2, (' 日本語 Ω ',), ' 日本語 Ω '.encode() + b'\0', True),
+                ('string', 2, ('', 'SAMPLE KIT'), b'\0', True)):
+            with self.subTest(kind=kind, operands=operands):
+                key = 'registry:/TEST/fixture'
+                command = self.cp_report('/SeT-SeTtInG', kind, (), (key, *operands),
+                                         writes=((5, 4, key, native_type, encoded),), sdk_prompt=sdk_prompt)
+                output = command.stdout.replace(b'tm-reports> ', b'')
+                self.assertEqual((command.returncode, output, command.stderr), (0, b'', b''))
+
+    def test_set_setting_rejects_invalid_types_values_and_selectors_before_writing(self):
+        with TemporaryDirectory() as folder:
+            registry = TargetRegistry(Path(folder) / 'targets.sqlite3')
+            registry.register([dict(hardware_id=FIXTURE_CPID, name='Fixture', host='fixture.invalid',
+                                    port=8540, unit=1)])
+            options = ['--registry', str(registry.path), 'set-setting']
+            for args, diagnostic in (
+                    (['String', 'key'], 'Unrecognized setting type'),
+                    (['binary', 'key', '00'], 'Unrecognized setting type'),
+                    (['integer', 'key'], 'unsigned integer'),
+                    (['integer', 'key', '4294967296'], 'unsigned integer'),
+                    (['integer', 'key', '-1'], 'unsigned integer'),
+                    (['integer', 'key', ' 0x1'], 'unsigned integer'),
+                    (['string', 'key', '', '@'], "This command does not support '*'"),
+                    (['string', 'key', '', 'missing'], "No target found called 'missing'"),
+                    (['string'], 'Invalid arguments'),
+                    (['string', 'key', '', 'Fixture', 'extra'], 'Invalid arguments')):
+                with self.subTest(args=args), patch.dict(os.environ, {'SOCK': ''}), \
+                        patch('tm_reports.checked_cp_session') as cp, redirect_stdout(StringIO()) as out, \
+                        redirect_stderr(StringIO()) as err:
+                    self.assertEqual(main([*options, *args]), 255)
+                    self.assertEqual(out.getvalue(), '')
+                    self.assertIn(diagnostic, err.getvalue())
+                    cp.assert_not_called()
+
+    def test_interactive_settings_preserve_target_order_aliases_and_confirmed_nickname(self):
+        default_id, backup_id, collision_id = ('a' * 32, 'b' * 32, 'c' * 32)
+        with TemporaryDirectory() as folder:
+            registry = TargetRegistry(Path(folder) / 'registry.sqlite3')
+            registry.register([dict(hardware_id=identity, name=name, host='fixture.invalid',
+                                    port=8540, unit=unit)
+                               for unit, (identity, name) in enumerate(
+                                   ((default_id, 'Main'), (backup_id, 'Side'), (collision_id, backup_id)), 1)])
+            registry.default(default_id)
+            registry.cached_name(default_id, name='Previous main')
+            calls = []
+
+            def open_cp(identity, session, *, exact_unit):
+                self.assertFalse(exact_unit)
+                self.assertEqual(session['hardware_id'], identity)
+                link = Mock()
+
+                def write(name, kind, value, unit):
+                    calls.append((identity, name, kind, value, unit))
+                    if name == SETTING_RESYNC_KEY and identity == backup_id:
+                        raise ValueError('Native write refused')
+                    link.setting.return_value = {'type': kind, 'value': value if value != 'Mismatch' else 'Other'}
+
+                link.set_setting.side_effect = write
+                return nullcontext((link, session['unit'] + 10))
+
+            commands = (f'name "New side Ω" {backup_id.upper()}\nname Mismatch\n'
+                        'name unused @\nname unused missing\n'
+                        'resync-settings "Previous main" absent Side Side\n')
+            options = ['--registry', str(registry.path)]
+            with (patch.object(sys, 'stdin', StringIO(commands)), patch.dict(os.environ, {'SOCK': ''}),
+                  patch('tm_reports.checked_cp_session', side_effect=open_cp), redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main([*options, '--sdk-quoting', 'interactive']), 0)
+                self.assertEqual(main([*options, 'resync-settings', 'Side']), 255)
+                self.assertEqual(main([*options, 'resync-settings', 'Main', 'Side']), 0)
+            self.assertEqual(out.getvalue().replace('tm-reports> ', ''), '')
+            self.assertEqual(calls, [
+                (backup_id, TARGET_NAME, 2, 'New side Ω', 12),
+                (default_id, TARGET_NAME, 2, 'Mismatch', 11),
+                (backup_id, SETTING_RESYNC_KEY, 0, 0x80, 12),
+                (default_id, SETTING_RESYNC_KEY, 0, 0x80, 11),
+                (backup_id, SETTING_RESYNC_KEY, 0, 0x80, 12),
+                (backup_id, SETTING_RESYNC_KEY, 0, 0x80, 12),
+                (default_id, SETTING_RESYNC_KEY, 0, 0x80, 11),
+            ])
+            self.assertEqual(err.getvalue().splitlines()[:6], [
+                "[ERROR]: DevKit did not confirm the requested nickname: 'Other'",
+                "[ERROR]: This command does not support '*'",
+                "[ERROR]: No target found called 'missing'",
+                'Invalid target: absent',
+                '[ERROR]: Operation failed on target New side Ω',
+                'Native write refused',
+            ])
+            self.assertEqual(registry.cached_name(backup_id), 'New side Ω')
+            self.assertEqual(registry.get(backup_id)['name'], 'Side')
+            self.assertEqual(registry.cached_name(default_id), 'Previous main')
+
+    def test_target_settings_limit_explicit_owner_scope(self):
+        identities = ['a' * 32, 'b' * 32, 'c' * 32]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            registry = TargetRegistry(root / 'targets.sqlite3')
+            targets = [dict(hardware_id=identity, name=name, host='fixture.invalid', port=8540, unit=unit)
+                       for unit, (identity, name) in enumerate(zip(identities, ('Main', 'Side', 'Other')), 1)]
+            registry.register(targets)
+            registry.default(identities[0])
+            sockets = {root / 'primary.sock': targets[0], root / 'secondary.sock': targets[1]}
+            calls = []
+
+            def owner(paths, _timeout):
+                session = sockets[paths[0]]
+                return {session['hardware_id']: [session]}
+
+            def cp(identity, session, *, exact_unit):
+                self.assertTrue(exact_unit)
+                self.assertIs(session, targets[identities.index(identity)])
+                calls.append(identity)
+                link = Mock()
+                link.setting.return_value = {'type': 2, 'value': 'Stored Ω'}
+                return nullcontext((link, session['unit']))
+
+            options = ['--registry', str(registry.path)]
+            for path in sockets:
+                options.extend(('--target-socket', str(path)))
+            with (patch.dict(os.environ, {'SOCK': ''}), patch('tm_network.target_sessions', side_effect=owner),
+                  patch('tm_reports.checked_cp_session', side_effect=cp), redirect_stdout(StringIO()) as out,
+                  redirect_stderr(StringIO()) as err):
+                self.assertEqual(main([*options, 'name', 'unused', 'Other']), 255)
+                self.assertEqual(main([*options, 'name', 'Stored Ω', 'side']), 0)
+                self.assertEqual(main([*options, 'resync-settings', '@']), 0)
+            self.assertEqual(calls, [identities[1], identities[1], identities[0]])
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual(err.getvalue(), "[ERROR]: No target found called 'Other'\n")
+            self.assertEqual(registry.cached_name(identities[1]), 'Stored Ω')
 
     def test_get_setting_formats_boot_and_latest_using_only_read_operations(self):
         for key, kind, boot, latest, selector, expected, code in (
@@ -1988,6 +2996,99 @@ SWINFO
                       patch('tm_network.NetworkLink') as cp):
                     self.assertEqual(main(['--socket', '/tmp/test.sock', command, key, selector]), 255)
                     cp.assert_not_called()
+
+    def test_hostexec_cli_and_interactive_prompt_match_stock_output_and_exit_codes(self):
+        from tm_relay import RelayServer, serve_cp_control
+
+        with TemporaryDirectory(dir='/tmp') as folder:
+            root = Path(folder).resolve()
+            registry_path = root / 'targets.sqlite3'
+            relay_socket = root / 'relay.sock'
+            host_socket = root / 'host.sock'
+            host_state = {'enabled': False}
+            seen_host_cmds = []
+
+            def fake_host_server(listener, stop):
+                listener.settimeout(0.1)
+                while not stop.is_set():
+                    try:
+                        client, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with client, client.makefile('rb') as stream:
+                        line = stream.readline().decode('utf-8').strip()
+                        seen_host_cmds.append(line)
+                        if line == 'hostexec enable':
+                            host_state['enabled'] = True
+                        elif line == 'hostexec disable':
+                            host_state['enabled'] = False
+                        reply = 'ok ' + ('enabled' if host_state['enabled'] else 'disabled') + '\n'
+                        client.sendall(reply.encode('utf-8'))
+
+            stop = threading.Event() if 'threading' in globals() else __import__('threading').Event()
+            with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+                  RelayServer(('127.0.0.1', 0), registry=registry_path) as relay,
+                  serve_cp_control(relay, relay_socket)):
+                listener.bind(str(host_socket))
+                listener.listen(4)
+                thread = __import__('threading').Thread(target=fake_host_server, args=(listener, stop), daemon=True)
+                thread.start()
+                try:
+                    # Registry-backed CLI checks
+                    with patch.dict(os.environ, {'SOCK': ''}), redirect_stdout(StringIO()) as out, \
+                            redirect_stderr(StringIO()) as err:
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec']), 0)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec', 'ENABLE']), 0)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec']), 0)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec', 'invalid']), 255)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec', 'enable', 'extra']), 255)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec', 'DiSaBlE']), 0)
+                        self.assertEqual(main(['--registry', str(registry_path), 'hostexec']), 0)
+                    self.assertEqual(out.getvalue().splitlines(), [
+                        'Launching host processes: disabled',
+                        'Launching host processes: enabled',
+                        'Launching host processes: disabled',
+                    ])
+                    self.assertEqual(err.getvalue().splitlines(), [
+                        '[ERROR]: Invalid argument, expected either "enable" or "disable".',
+                        "Invalid arguments for 'hostexec'. Run 'tm_reports.py help hostexec'.",
+                    ])
+
+                    # Relay control + live host socket sync + interactive prompt
+                    commands = 'hostexec\nhostexec enable\nhostexec\nhostexec nope\nhostexec disable\nhostexec\n'
+                    with (patch.dict(os.environ, {'SOCK': ''}),
+                          patch.object(sys, 'stdin', StringIO(commands)),
+                          redirect_stdout(StringIO()) as out,
+                          redirect_stderr(StringIO()) as err):
+                        self.assertEqual(main([
+                            '--relay-control', str(relay_socket),
+                            '--socket', str(host_socket),
+                            'interactive',
+                        ]), 0)
+                    self.assertEqual(out.getvalue().replace('tm-reports> ', '').splitlines(), [
+                        'Launching host processes: disabled',
+                        'Launching host processes: enabled',
+                        'Launching host processes: disabled',
+                    ])
+                    self.assertEqual(err.getvalue().splitlines(), [
+                        '[ERROR]: Invalid argument, expected either "enable" or "disable".',
+                    ])
+                    self.assertEqual(seen_host_cmds, ['hostexec enable', 'hostexec disable'])
+                    self.assertFalse(TargetRegistry(registry_path).host_exec_enabled())
+
+                    # Standalone --socket query/toggle (without touching any registry)
+                    with patch.dict(os.environ, {'SOCK': ''}), redirect_stdout(StringIO()) as out, \
+                            redirect_stderr(StringIO()) as err:
+                        self.assertEqual(main(['--socket', str(host_socket), 'hostexec', 'enable']), 0)
+                        self.assertEqual(main(['--socket', str(host_socket), 'hostexec']), 0)
+                    self.assertEqual(out.getvalue(), 'Launching host processes: enabled\n')
+                    self.assertEqual(err.getvalue(), '')
+                    self.assertTrue(host_state['enabled'])
+                finally:
+                    stop.set()
+                    thread.join(timeout=2)
 
 
 if __name__ == '__main__':

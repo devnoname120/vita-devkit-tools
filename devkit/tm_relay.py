@@ -29,18 +29,24 @@ from packet_log import CapturedStream, PacketLog
 from process_locks import LockSession, ProcessLocks
 from title_lifecycle import (COMMAND_INTERRUPTED, COMPLETED_HISTORY, CP_TITLE_STATUS_OPCODES,
                              dcmp_tool_status, process_notice, validate_client)
-from tm_network import (CP_NOTIFICATION_CODES, HELLO, HELLO_MAGIC, LOG_LEVELS, MANAGEMENT_NODE, NETMP,
+from tm_network import (ACTIVATION_TIMEOUT, CP_NOTIFICATION_CODES, HELLO, HELLO_MAGIC, LOG_LEVELS, MANAGEMENT_NODE, NETMP,
                         NETMP_NOT_CONNECTED, NETMP_PROTOCOL_IN_USE,
                         NETMP_UNKNOWN_PROTOCOL, PORT, POWER_COMPLETE, POWER_FAILED, POWER_FINAL_STATE, POWER_PROGRESS,
                         POWER_STARTED, ROUTE, ROUTE_LIST,
                         SETTING_CHANGE_CODES, SYSTEM_ERROR_NOTICE,
                         TSMP, TSMP_HEADER, UNIT_LIST, USB_FULL_SPEED, USB_LINK_INFO, USB_NO_DEVICE,
-                        USB_NO_DRIVER_INFO, WORD, encode_string, event_schema_request, power_notification, property_names,
-                        read_exact, read_packet, read_string, settings_layout_packets, tsmp_reply_fragments, unit_packet,
+                        USB_NO_DRIVER_INFO, WORD, activation_file_payload, component_identity, encode_string,
+                        event_schema_request, greeting_version,
+                        power_notification, property_hardware_id, property_names,
+                        read_exact, read_packet, read_properties, read_string, settings_layout_packets,
+                        tsmp_reply_fragments, unit_packet,
                         validate_setting_payload)
+from tm_targets import TargetRegistry, target_registry_path
+from tmcp_host_exec import PROTOCOL_TMCP
 
 
 UNIT_ID = 1
+RELAY_HELLO_WORDS = (0,) * 14
 RESPONSE_TIMEOUT = 5.0
 POWER_NOTICE_TIMEOUT = 120.0
 PMEP = 0x3000
@@ -127,13 +133,15 @@ class UsbTraffic:
             return USB_LINK_INFO.pack(USB_LINK_INFO.size, 0, flags, *self.totals)
 
 
-def cp_read(kind, code, unit, tag, data, *, on_packet=None, link=None):
+def cp_read(kind, code, unit, tag, data, *, on_packet=None, link=None, timeout=RESPONSE_TIMEOUT):
     """Send an SDK request through the separate CP USB interface."""
     # CP's local power protocol echoes the tag in A, unlike network TSMP.
     a, b = (tag, 0) if kind == 4 else (unit, tag)
     request = TSMP_HEADER.pack(kind, code, 0, a, b) + data
     expected = TSMP_HEADER.pack(kind, code + 1, 0, a, b)
     options = {} if link is None else dict(link=link)
+    if timeout != RESPONSE_TIMEOUT:
+        options['timeout'] = timeout
     return cp_exchange(TSMP, request, expected, on_packet=on_packet, **options)[TSMP_HEADER.size:]
 
 
@@ -153,6 +161,13 @@ def validate_cp_tsmp(kind, code, data):
         return struct.pack('<II', 1, 0)
     if operation == (4, 2) and len(data) == WORD.size and WORD.unpack(data)[0] in POWER_FINAL_STATE:
         return WORD.pack(1)
+    if operation == (4, 4):
+        # The local CP queue accepts an owned host0 file path. This operation
+        # is not advertised by the relay's TCP management dispatcher.
+        native_path, end = read_string(data, 0)
+        if end != len(data) or data != activation_file_payload(native_path):
+            raise ValueError('Invalid activation file request')
+        return struct.pack('<II', 1, 0)
     if operation in CP_READS:
         size, error_reply = CP_READS[operation]
         if len(data) == size:
@@ -193,6 +208,9 @@ class SharedUnit:
         self.aliases = {}
         self.notices = {}
         self.cp_notices = {}
+        self.sdio_routes = {}
+        self.sdio_route_versions = {}
+        self.sdio_notices = {}
         self.opened = set()
         self.started = False
 
@@ -338,17 +356,23 @@ class SharedUnit:
 
     def target_packet(self, client, header, src, protocol, payload):
         with self.lock:
-            if not client.connected or self.link is None:
+            if not client.connected:
                 raise ValueError('Select and connect a DevKit unit before sending target packets')
             if protocol == PROTOCOL_DCMP:
                 if payload[:2] == b'\0\0':
-                    self.start()
-                    for notice_src, dst, proto, reserved, body in self.notices.values():
-                        client.emit_packet(encode_packet(notice_src, dst, proto, body, reserved))
+                    if self.link is not None:
+                        self.start()
+                        for notice_src, dst, proto, reserved, body in self.notices.values():
+                            client.emit_packet(encode_packet(notice_src, dst, proto, body, reserved))
                     for console_protocol, packet in self.cp_notices.items():
                         if client in self.subscribers(console_protocol):
                             client.emit_packet(packet)
+                    for sdio_protocol, packet in self.sdio_notices.items():
+                        if client in self.subscribers(sdio_protocol):
+                            client.emit_packet(packet)
                 return
+            if self.link is None:
+                raise ValueError('Select and connect a DevKit unit before sending target packets')
             if client not in self.subscribers(protocol):
                 error = bytes((3, 2, 0, 0)) + header
                 client.emit_packet(encode_packet(MANAGEMENT_NODE, src, PROTOCOL_DCMP, error))
@@ -372,7 +396,9 @@ class SharedUnit:
             if not canonical & 0x80000000 and self.subscribers(canonical):
                 return NETMP_PROTOCOL_IN_USE
             if not canonical & 0x80000000 and not self.attach_usb(client):
-                return NETMP_NOT_CONNECTED
+                if canonical != PROTOCOL_TMCP or (
+                        self.server.cp_stream.link is None and self.server.usb(CP_USB_PRODUCT) is None):
+                    return NETMP_NOT_CONNECTED
             client.registered[protocol] = time.monotonic()
             self.start()
             self.open_protocol(canonical)
@@ -412,6 +438,7 @@ class SharedUnit:
                     raise ValueError('Unexpected bytes after the SDK client name')
                 if not client.connected:
                     self.server.emit('client_connected', client=name, peer=client.client_address[0])
+                    client.emit_owner_lifecycle('owner_session_opened', client=name)
                 client.client_name = name
                 client.connected = True
                 return WORD.pack(0)
@@ -420,17 +447,28 @@ class SharedUnit:
                     return WORD.pack(NETMP_NOT_CONNECTED) + data
                 return WORD.pack(NETMP_NOT_CONNECTED)
             if code == 2 and not data:
+                full = any(protocol < 0x80000000 for protocol in client.registered)
+                name = client.client_name
                 client.disconnect()
+                if full:
+                    client.emit_owner_lifecycle('owner_connection_demoted', client=name, operation='disconnect')
                 return WORD.pack(0)
             if code in (4, 6) and len(data) == WORD.size:
                 protocol, = WORD.unpack(data)
-                return WORD.pack(self.register(client, code, protocol)) + data
+                response = self.register(client, code, protocol)
+                if (code == 6 and response == 0 and protocol < 0x80000000
+                        and not any(item < 0x80000000 for item in client.registered)):
+                    client.emit_owner_lifecycle('owner_connection_demoted', client=client.client_name,
+                                                operation='unregister')
+                return WORD.pack(response) + data
             if code == 8 and not data:
                 return self.registrations()
             if code == 10 and not data:
-                routes = self.routes | {protocol: NODE_VITA_SDIO for protocol in self.cp_notices}
-                versions = self.route_versions | {protocol: struct.unpack_from('<II', packet, HEADER.size + 8)
-                                                  for protocol, packet in self.cp_notices.items()}
+                routes = (self.routes | self.sdio_routes
+                          | {protocol: NODE_VITA_SDIO for protocol in self.cp_notices})
+                versions = (self.route_versions | self.sdio_route_versions
+                            | {protocol: struct.unpack_from('<II', packet, HEADER.size + 8)
+                               for protocol, packet in self.cp_notices.items()})
                 return route_table(routes, self.aliases, versions)
             if code == 12 and not data:
                 for peer in self.connected():
@@ -582,6 +620,122 @@ class RelayedConsole:
                 peer.queue_packet(packet)
 
 
+class RelayedTmcp:
+    """Route exclusive TMCP (0x0002E000) traffic on NODE_VITA_SDIO over the CP stream."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.shared = stream.server.shared
+        self.announcement = None
+        self.opened = False
+        self.advertised_owner = None
+        self.retry_at = 0
+
+    def reset(self):
+        self.announcement = None
+        self.opened = False
+        self.advertised_owner = None
+        self.retry_at = 0
+        with self.shared.lock:
+            self.shared.sdio_routes.pop(PROTOCOL_TMCP, None)
+            self.shared.sdio_route_versions.pop(PROTOCOL_TMCP, None)
+            self.shared.sdio_notices.pop(PROTOCOL_TMCP, None)
+
+    def announce(self, destination, payload):
+        if len(payload) < 24 or payload[:2] != b'\x02\x01':
+            return
+        protocol, version, limit, node = struct.unpack_from('<IIIH', payload, 4)
+        if node != NODE_VITA_SDIO or protocol != PROTOCOL_TMCP:
+            return
+        if payload[20] & 1:
+            self.announcement = destination, payload
+            if not (payload[20] & 2):
+                self.opened = False
+            self.advertised_owner = None
+            with self.shared.lock:
+                self.shared.sdio_routes[PROTOCOL_TMCP] = NODE_VITA_SDIO
+                self.shared.sdio_route_versions[PROTOCOL_TMCP] = (version, limit)
+                self.shared.sdio_notices[PROTOCOL_TMCP] = encode_packet(
+                    NODE_VITA_SDIO, destination, PROTOCOL_DCMP, payload)
+        else:
+            self.announcement = None
+            self.opened = False
+            self.advertised_owner = None
+            with self.shared.lock:
+                self.shared.sdio_routes.pop(PROTOCOL_TMCP, None)
+                self.shared.sdio_route_versions.pop(PROTOCOL_TMCP, None)
+                self.shared.sdio_notices.pop(PROTOCOL_TMCP, None)
+                packet = encode_packet(NODE_VITA_SDIO, destination, PROTOCOL_DCMP, payload)
+                for peer in self.shared.subscribers(PROTOCOL_TMCP):
+                    peer.queue_packet(packet)
+
+    def service(self):
+        now = time.monotonic()
+        with self.shared.lock:
+            owners = self.shared.subscribers(PROTOCOL_TMCP)
+            owner = owners[0] if owners else None
+            if owner is not None and self.announcement is None and now >= self.retry_at:
+                self.stream.send(cp_dcmp(NODE_VITA_SDIO, 0, 0))
+                self.stream.sdio_started = True
+                self.retry_at = now + 1
+            if self.announcement is None:
+                self.advertised_owner = None
+                return
+            destination, payload = self.announcement
+            if owner is None:
+                if self.opened:
+                    self.stream.send(cp_dcmp(NODE_VITA_SDIO, 0, 5, WORD.pack(PROTOCOL_TMCP)))
+                    self.opened = False
+                    payload = payload[:20] + bytes((payload[20] & ~2,)) + payload[21:]
+                    self.announcement = destination, payload
+                    self.shared.sdio_notices[PROTOCOL_TMCP] = encode_packet(
+                        NODE_VITA_SDIO, destination, PROTOCOL_DCMP, payload)
+                self.advertised_owner = None
+                return
+            if not self.opened:
+                if not (payload[20] & 2):
+                    self.stream.send(cp_dcmp(NODE_VITA_SDIO, 0, 4, WORD.pack(PROTOCOL_TMCP)))
+                self.opened = True
+            visible = payload[:20] + bytes((payload[20] | 2,)) + payload[21:]
+            packet = encode_packet(NODE_VITA_SDIO, destination, PROTOCOL_DCMP, visible)
+            self.shared.sdio_notices[PROTOCOL_TMCP] = packet
+            if self.advertised_owner is not owner:
+                owner.queue_packet(packet)
+                self.advertised_owner = owner
+
+    def send_packet(self, peer, payload):
+        with self.shared.lock:
+            if (PROTOCOL_TMCP not in self.shared.sdio_routes
+                    or peer not in self.shared.subscribers(PROTOCOL_TMCP)):
+                return 2
+            self.stream.send(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, payload))
+        return None
+
+    def receive(self, source, destination, protocol, payload):
+        with self.shared.lock:
+            packet = encode_packet(source, destination, protocol, payload)
+            for peer in self.shared.subscribers(PROTOCOL_TMCP):
+                peer.queue_packet(packet)
+
+    def forward_dcmp(self, source, destination, payload):
+        if len(payload) >= 4 + HEADER.size and payload[:2] == b'\x03\x02':
+            if HEADER.unpack_from(payload, 4)[3] == PROTOCOL_TMCP:
+                with self.shared.lock:
+                    packet = encode_packet(source, destination, PROTOCOL_DCMP, payload)
+                    for peer in self.shared.subscribers(PROTOCOL_TMCP):
+                        peer.queue_packet(packet)
+                return True
+        elif len(payload) >= 4 and payload[:2] == b'\x02\x00':
+            with self.shared.lock:
+                packet = encode_packet(source, destination, PROTOCOL_DCMP, payload)
+                for peer in self.shared.subscribers(PROTOCOL_TMCP):
+                    peer.queue_packet(packet)
+            if len(payload) < 5 or payload[4] == 0:
+                self.reset()
+            return True
+        return False
+
+
 class CpStream:
     """Keep CP notices flowing while a shared unit or a power operation needs them."""
 
@@ -593,6 +747,7 @@ class CpStream:
         self.sdio_started = False
         self.sdio_tsmp_flags = 0
         self.console = RelayedConsole(self) if server.cp_console else None
+        self.tmcp = RelayedTmcp(self) if server.shared is not None else None
 
     def next_tag(self):
         tag = self.tag
@@ -620,6 +775,8 @@ class CpStream:
         self.power_watchers.clear()
         if self.console is not None:
             self.console.reset()
+        if self.tmcp is not None:
+            self.tmcp.reset()
         if self.link is not None:
             if self.sdio_started:
                 with suppress(OSError, LinkLost):
@@ -667,6 +824,8 @@ class CpStream:
             self.sdio_tsmp_flags = 0
             if self.console is not None:
                 self.console.reset()
+            if self.tmcp is not None:
+                self.tmcp.reset()
         for watch in self.power_watchers:
             if watch.matches(subject):
                 event = dict(request_tag=watch.request_tag, command=watch.command, subject=subject,
@@ -750,16 +909,24 @@ class CpStream:
             self.server.cp_traffic.count(False, HEADER.size + len(payload))
             if source == NODE_VITA_SDIO and protocol == PROTOCOL_DCMP:
                 shared = self.server.shared
-                if (shared is not None and len(payload) >= 2 and payload[1] in CP_TITLE_STATUS_OPCODES
-                        and dcmp_tool_status(payload) is not None):
+                if shared is not None and (payload[:2] == b'\x02\x09' or (
+                        len(payload) >= 2 and payload[1] in CP_TITLE_STATUS_OPCODES
+                        and dcmp_tool_status(payload) is not None)):
                     packet = encode_packet(source, destination, protocol, payload)
                     with shared.lock:
                         for owner in shared.subscribers(PROTOCOL_LOADP):
                             owner.queue_packet(packet)
                     continue
+                if self.tmcp is not None and self.tmcp.forward_dcmp(source, destination, payload):
+                    continue
                 self.sdio_announcement(destination, payload)
                 if self.console is not None:
                     self.console.announce(destination, payload)
+                if self.tmcp is not None:
+                    self.tmcp.announce(destination, payload)
+            if self.tmcp is not None and source == NODE_VITA_SDIO and protocol == PROTOCOL_TMCP:
+                self.tmcp.receive(source, destination, protocol, payload)
+                continue
             if (self.console is not None and source in (NODE_VITA_SDIO, NODE_CP)
                     and console_channel(protocol) is not None):
                 self.console.receive(source, destination, protocol, payload)
@@ -804,6 +971,8 @@ class CpStream:
                             break
                     if self.console is not None:
                         self.console.service()
+                    if self.tmcp is not None:
+                        self.tmcp.service()
                 except (OSError, LinkLost):
                     self.close()
                     return
@@ -817,9 +986,9 @@ class CpStream:
         self.link.write(packet)
         self.server.cp_traffic.count(True, len(packet))
 
-    def replies(self, protocol, request):
+    def replies(self, protocol, request, *, timeout=RESPONSE_TIMEOUT):
         self.send(encode_packet(NODE_PC, NODE_CP, protocol, request))
-        deadline = time.monotonic() + RESPONSE_TIMEOUT
+        deadline = time.monotonic() + timeout
         while (remaining := deadline - time.monotonic()) > 0:
             for reply_protocol, payload in self.available():
                 if reply_protocol == protocol:
@@ -855,16 +1024,18 @@ class CpExchange:
                 self.emit_packet(unit_packet(kind, code + 1, unit, tag, error_reply))
                 return 'CP power control needs a live CP link'
         detail = None
+        deadline_options = dict(timeout=ACTIVATION_TIMEOUT) if (kind, code) == (4, 4) else {}
         try:
             if (stream := self.stream) is None:
                 with self.server.cp_options() as options:
-                    answer = cp_read(kind, code, UNIT_ID, tag, data, on_packet=self.server.cp_traffic.count, **options)
+                    answer = cp_read(kind, code, UNIT_ID, tag, data, on_packet=self.server.cp_traffic.count,
+                                     **options, **deadline_options)
             else:
                 wire_tag = stream.next_tag()
                 a, b = (wire_tag, 0) if kind == 4 else (UNIT_ID, wire_tag)
                 request = TSMP_HEADER.pack(kind, code, 0, a, b) + data
                 expected = TSMP_HEADER.pack(kind, code + 1, 0, a, b)
-                answer = self.cp_response(TSMP, request, expected)[TSMP_HEADER.size:]
+                answer = self.cp_response(TSMP, request, expected, **deadline_options)[TSMP_HEADER.size:]
         except (OSError, LinkLost) as error:
             self.server.log(1, f'CP request {kind}/{code} failed ({error})')
             answer, detail = error_reply, str(error)
@@ -880,15 +1051,18 @@ class CpExchange:
         self.emit_packet(unit_packet(kind, code + 1, unit, tag, answer))
         return detail
 
-    def cp_packets(self, protocol, request):
+    def cp_packets(self, protocol, request, *, timeout=RESPONSE_TIMEOUT):
+        deadline_options = {} if timeout == RESPONSE_TIMEOUT else dict(timeout=timeout)
         if (stream := self.stream) is not None:
-            yield from stream.replies(protocol, request)
+            yield from stream.replies(protocol, request, **deadline_options)
         else:
             with self.server.cp_options() as options:
-                yield from cp_replies(protocol, request, on_packet=self.server.cp_traffic.count, **options)
+                yield from cp_replies(protocol, request, on_packet=self.server.cp_traffic.count,
+                                      **options, **deadline_options)
 
-    def cp_response(self, protocol, request, expected):
-        with closing(self.cp_packets(protocol, request)) as replies:
+    def cp_response(self, protocol, request, expected, *, timeout=RESPONSE_TIMEOUT):
+        deadline_options = {} if timeout == RESPONSE_TIMEOUT else dict(timeout=timeout)
+        with closing(self.cp_packets(protocol, request, **deadline_options)) as replies:
             for payload in replies:
                 if payload.startswith(expected) and len(payload) >= len(expected) + WORD.size:
                     return payload
@@ -1239,6 +1413,8 @@ class CpControlHandler(StreamRequestHandler):
                 result = queue.commands()
             elif action == 'busy':
                 result = queue.busy_state()
+            elif action == 'relay-info':
+                result = queue.relay.server.interface_metadata
             elif action == 'cancel-current':
                 result = queue.cancel()
             elif action == 'cancel-client' and isinstance(request.get('client'), str):
@@ -1251,6 +1427,15 @@ class CpControlHandler(StreamRequestHandler):
                 if 'level' in request:
                     relay.logging_level = level
                 result = dict(level=level, name=LOG_LEVELS[level])
+            elif action == 'host-exec':
+                relay = queue.relay.server
+                if 'enabled' in request:
+                    enabled = request['enabled']
+                    if type(enabled) is not bool:
+                        raise ValueError('Expected a boolean enabled value for host-exec')
+                    result = dict(enabled=relay.set_host_exec_enabled(enabled))
+                else:
+                    result = dict(enabled=relay.host_exec_enabled())
             elif action == 'pcap':
                 first, alternate = request.get('file'), request.get('alternate')
                 rotate_at = request.get('rotate_bytes', 0)
@@ -1323,6 +1508,7 @@ class Relay(BaseRequestHandler):
         self.target = None
         self.connected = False
         self.client_name = ''
+        self.selected_hardware_id = None
         self.registered = {}
         self.outgoing = Queue(maxsize=64)
         self.wake_read, self.wake_write = socket.socketpair()
@@ -1333,7 +1519,7 @@ class Relay(BaseRequestHandler):
         try:
             if read_exact(self.request, 4, time.monotonic() + RESPONSE_TIMEOUT) != b'DECI':
                 return
-            self.request.sendall(HELLO.pack(HELLO_MAGIC, HELLO.size, *([0] * 14)))
+            self.request.sendall(HELLO.pack(HELLO_MAGIC, HELLO.size, *RELAY_HELLO_WORDS))
             self.server.log(4, f'SDK session opened from {self.client_address[0]}')
             self.forward()
         except ConnectionError:
@@ -1387,6 +1573,7 @@ class Relay(BaseRequestHandler):
 
     def release(self):
         self.disconnect()
+        self.selected_hardware_id = None
         if self.link is None:
             return
         target, self.target = self.target, None
@@ -1406,6 +1593,19 @@ class Relay(BaseRequestHandler):
                 target.emit('unit_released', peer=self.client_address[0])
             finally:
                 target.owner.release()
+
+    def emit_owner_lifecycle(self, kind, **fields):
+        if self.server.owner_lifecycle and self.server.events is not None:
+            self.target.emit(kind, owner_peer=self.client_address[:2],
+                             relay_endpoint=self.request.getsockname()[:2], hardware_id=self.selected_hardware_id,
+                             **fields)
+
+    def identify_selected_target(self, packet):
+        self.selected_hardware_id = None
+        with suppress(ValueError, struct.error):
+            entries, _ = read_properties(packet[HEADER.size + TSMP_HEADER.size:])
+            self.selected_hardware_id = property_hardware_id(entries, self.target.unit)
+        self.emit_packet(packet)
 
     def disconnect(self):
         target = self.target
@@ -1523,6 +1723,15 @@ class Relay(BaseRequestHandler):
                     body = bytes((3, error, 0, 0)) + header
                     self.emit_packet(encode_packet(MANAGEMENT_NODE, src, PROTOCOL_DCMP, body))
                 return
+            if (stream.tmcp is not None and protocol == PROTOCOL_TMCP
+                    and (dst == NODE_VITA_SDIO
+                         or self.target.shared.sdio_routes.get(PROTOCOL_TMCP) == NODE_VITA_SDIO)):
+                with self.target.cp_owner:
+                    error = stream.tmcp.send_packet(self, payload) if stream.link is not None else 2
+                if error is not None:
+                    body = bytes((3, error, 0, 0)) + header
+                    self.emit_packet(encode_packet(MANAGEMENT_NODE, src, PROTOCOL_DCMP, body))
+                return
             if (shared := self.target.shared) is not None:
                 shared.target_packet(self, header, src, protocol, payload)
                 return
@@ -1586,8 +1795,14 @@ class Relay(BaseRequestHandler):
         elif (target is not None and operation in CP_TSMP_OPERATIONS
               and (operation != (5, 8) or not data)):
             error_reply = validate_cp_tsmp(kind, code, data)
+            deliver = self.emit_packet
+            if (self.server.owner_lifecycle and operation == (3, 0) and target is self.target and not self.connected
+                    and data == WORD.pack(1) + encode_string('CPID')):
+                # A registered owner reads the selected unit's CPID again
+                # between TSMP selection and the NETMP connection request.
+                deliver = self.identify_selected_target
             with target.cp_owner:
-                exchange = CpExchange(target, self.emit_packet)
+                exchange = CpExchange(target, deliver)
                 exchange.tsmp(kind, code, unit, tag, data, error_reply,
                               power_client=self if operation == (4, 2) else None)
             return
@@ -1609,10 +1824,15 @@ class Relay(BaseRequestHandler):
                 raise ValueError('Unexpected bytes after the SDK client name')
             if not self.connected:
                 self.target.emit('client_connected', client=self.client_name, peer=self.client_address[0])
+                self.emit_owner_lifecycle('owner_session_opened', client=self.client_name)
             self.connected = True
             answer = WORD.pack(0)
         elif code == 2 and self.link is not None:
+            full = any(protocol < 0x80000000 for protocol in self.registered)
+            name = self.client_name
             self.disconnect()
+            if full and not data:
+                self.emit_owner_lifecycle('owner_connection_demoted', client=name, operation='disconnect')
             answer = WORD.pack(0)
         elif code in (4, 6) and self.connected and len(data) == WORD.size:
             protocol, = WORD.unpack(data)
@@ -1622,7 +1842,11 @@ class Relay(BaseRequestHandler):
                 if not start_usb and protocol in AUTO_OPEN_PROTOCOLS:
                     self.open_registered_protocol(protocol)
             else:
-                self.registered.pop(protocol, None)
+                removed = self.registered.pop(protocol, None)
+                if (removed is not None and protocol < 0x80000000
+                        and not any(item < 0x80000000 for item in self.registered)):
+                    self.emit_owner_lifecycle('owner_connection_demoted', client=self.client_name,
+                                              operation='unregister')
             # The SDK validates both words in REGISTER_RES and UNREGISTER_RES.
             answer = struct.pack('<II', 0, protocol)
         elif code == 8 and self.connected:
@@ -1734,15 +1958,26 @@ class RelayServer(ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, endpoint, events=None, *, shared=False, units=None, cp_console=False):
+    def __init__(self, endpoint, events=None, *, shared=False, units=None, cp_console=False, owner_lifecycle=False,
+                 registry=None):
         if cp_console and not shared:
             raise ValueError('CP console forwarding requires shared relay mode')
         self.packet_log = PacketLog()
         self.logging_level = 2
+        self.host_exec_lock = threading.Lock()
+        if registry is None:
+            self.registry = None
+            self._host_exec_enabled = False
+        else:
+            self.registry = registry if isinstance(registry, TargetRegistry) else TargetRegistry(registry)
+            self._host_exec_enabled = self.registry.host_exec_enabled()
+        self.interface_metadata = component_identity('target-manager-relay', __file__)
+        self.interface_metadata['network_manager_version'] = greeting_version(RELAY_HELLO_WORDS)
         self.units = {}
         super().__init__(endpoint, Relay)
         self.shared_mode = shared
         self.cp_console = cp_console
+        self.owner_lifecycle = owner_lifecycle
         self.events = events
         self.event_lock = threading.Lock()
         self.units = {unit: RelayUnit(self, unit, paths, shared)
@@ -1761,6 +1996,21 @@ class RelayServer(ThreadingTCPServer):
     def log(self, level, message):
         if level <= self.logging_level:
             print(f'tm_relay: {message}', file=sys.stderr)
+
+    def host_exec_enabled(self):
+        with self.host_exec_lock:
+            if self.registry is not None:
+                self._host_exec_enabled = self.registry.host_exec_enabled()
+            return self._host_exec_enabled
+
+    def set_host_exec_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('Expected a boolean enabled value for host-exec')
+        with self.host_exec_lock:
+            if self.registry is not None:
+                self.registry.set_host_exec_enabled(enabled)
+            self._host_exec_enabled = enabled
+            return enabled
 
     def server_close(self):
         try:
@@ -1794,9 +2044,13 @@ def main():
     parser.add_argument('--bind', default='127.0.0.1', help='TCP and UDP listen address')
     parser.add_argument('--port', type=int, default=PORT)
     parser.add_argument('--events', type=Path, help='write host connection and local target notifications as JSONL')
+    parser.add_argument('--owner-lifecycle-events', action='store_true',
+                        help='include owner release endpoints and selected unit identity in the --events journal')
     parser.add_argument('--shared', action='store_true', help='share the target via native per-protocol registrations')
     parser.add_argument('--cp-console', action='store_true', help='route registered TTYP through the shared CP reader')
     parser.add_argument('--cp-control', type=Path, help='listen on this local socket for relay control commands')
+    parser.add_argument('--registry', type=Path,
+                        help='DevKit registry file for persisted server settings such as EnableHostExec')
     parser.add_argument('--usb-unit', action='append', nargs=3, default=[], metavar=('ID', 'CP_PATH', 'VITA_PATH'),
                         help='serve one explicit pair of physical USB port paths, such as 1-2.3')
     parser.add_argument('--cp-control-unit', type=lambda value: int(value, 0), metavar='ID',
@@ -1806,6 +2060,8 @@ def main():
         parser.error('Expected a valid port')
     if args.cp_console and not args.shared:
         parser.error('--cp-console requires --shared')
+    if args.owner_lifecycle_events and args.events is None:
+        parser.error('--owner-lifecycle-events requires --events')
     try:
         units = usb_units(args.usb_unit)
     except ValueError as error:
@@ -1820,8 +2076,10 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop_relay)
-    with event_output as events, UDPServer(endpoint, Discovery) as discovery, \
-            RelayServer(endpoint, events, shared=args.shared, units=units, cp_console=args.cp_console) as relay:
+    with (event_output as events, UDPServer(endpoint, Discovery) as discovery,
+          RelayServer(endpoint, events, shared=args.shared, units=units, cp_console=args.cp_console,
+                      owner_lifecycle=args.owner_lifecycle_events,
+                      registry=args.registry if args.registry is not None else target_registry_path()) as relay):
         discovery.packet_log = relay.packet_log
         control = serve_cp_control(relay, args.cp_control, args.cp_control_unit) if args.cp_control else nullcontext()
         with control:

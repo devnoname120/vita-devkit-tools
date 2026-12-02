@@ -11,6 +11,4251 @@ captures can be checked independently of the DevKit.
 The [SDK operation inventory](parity/README.md) maps individual commands,
 API methods and capture options to their Linux equivalents and evidence.
 
+- [x] Verify two-DevKit target selectors (`*`/`@`/lists), multi-target `pkg-install`/`pkg-uninstall`, and simultaneous dual-DevKit GNU GDB debugging across two distinct physical PDEL-1000 units.
+  Live Boot 7 ran simultaneously across the local USB DevKit (`b691be004512c804324731441501004d`)
+  and `memoryhunter` (`8d388e004512540a324731441501004d`) through two `tm_relay.py --shared
+  --cp-console` relays, one shared SQLite registry (with lexicographically smaller `RemoteKit`
+  set as default so default-last ordering actively reverses `ORDER BY hardware_id`), and two
+  owned `deci4p_host.py` instances serving a shared `host0:` root. Suite A verified
+  `tm_network.py info --registered` (`*`, `@`, implicit default, deduplicated hardware-ID/name
+  list, explicit non-default), `tm_reports.py info *`/`@`, combined two-DevKit `--sdk-fs-text
+  devices` (`*`, `@`, deduplicated list, interactive `/DeViCeS @` byte-identical to
+  `non_default + default`, versus default-only and single-target), and `tm_reports.py list`.
+  Suite B verified `package_targets.py --execute install *`, `uninstall @`, `uninstall --quiet *`
+  (stock quiet-stop traversal with `ignored_missing: true` and default unattempted), and
+  `tm_reports.py pkg-install --progress LocalKit RemoteKit` / `pkg-uninstall --progress *`,
+  with `dcmp_status=0, tool_result=0` and independent Promoter readback (`0x00000000` installed /
+  `0x80101005` absent) on both physical units after every phase. Suite C attached two concurrent
+  native GNU GDB 16.3 sessions through independent `gdb_bridge.py` ports (`28211`/`28212`) to
+  suspended `frames.self` processes on both DevKits (`local pid=0x833f7` entry `0x8107f15c`,
+  `remote pid=0xb3181` entry `0x8104615c`), stopped at `probe_anchor` independently and
+  simultaneously (`0x8107f1ca`/`0x810461ca`), inspected 5 relocated DWARF frames, locals
+  (`value=133`, `watch_value=133`, `score=63`, `subtotal=46`, `data.bias=7`), registers and
+  `info threads`, verified zero-crosstalk interleaved single-stepping (`0x8107f1ca->0x8107f1cc`,
+  `0x810461ca->0x810461cc`), and detached local to clean exit 0 (`frame witness result=150`)
+  while remote stayed halted before detaching remote to clean exit 0. Both DevKits powered off
+  cleanly (`power: state off`). Also fixed macOS `deci4p_host.UsbLink` unconfigured-device
+  `set_configuration()` fallback + `is_kernel_driver_active()` guard (matching `devkit_console.py`)
+  and aligned `pkg-uninstall`'s default timeout to 180 s with `pkg-install`/`sd-install`/`sd-format`.
+  `live-boot7-two-devkit/verification.json`
+
+- [x] Verify Occam stock-heuristic defaults, Core View 14 Easy+Medium Watch fixes, live GDB side-effecting ops & inferior calls, live Attach flag `0x2` child-entry hold, and live CMA savedata + `/raw` + `mount-fs ux0`/`unmount-fs ux0`/`sd-format /raw`.
+  `razor/occam.py` SQLite/XML/CSV exports now default to Sony's stock Occam-schema-compliant
+  projections (`--measured` rejected), while `razor/pft.py` stays strictly measured by default
+  (378/378 unit tests, 6/6 stock parity checks with zero `--stock-*` flags). `devkit/coreview_gdb.py`
+  and `devkit/psp2coreview.py` close all 14 Easy+Medium Watch items (`&::config` relocated `.data`
+  resolution `0x810c0014`, all 34 offline Watch intrinsics, `!`/`!!`, `, t` RTTI, 1/2/4/8B enums,
+  recursive `T***`/counted non-int, `long128`/`long256`/NEON, qualified overloads, DWARF 2–5, and
+  Linux `MAX_ARG_STRLEN` scratch-file spill), passing 235/235 unit tests, 238 Unicorn stock probes,
+  and 198 new + 217 baseline GNU GDB 15.1 checks (0 mismatches). `devkit/gdb_bridge.py` adds
+  `qXfer:auxv:read+` (59/59 unit tests). Live Boot 6A on `memoryhunter` verified native DBGP attach
+  flag `0x2` child-entry hold (`flag=0` vs `flag=0x2` + `gdb_bridge.py --follow-child-load` +
+  GNU GDB 15.2 `monitor stop-reason`: `{"kind":"child_load","held_on_entry":true}`); live Boot
+  6B-eval verified GDB side-effecting ops (`=`, `++`, `--`) and inferior function calls (`fn(args)`,
+  `g_counter=44 g_calls=2 g_sum=344`). Live Boot 6C exported a genuine Vita-signed CMA savedata
+  backup of `SDQA97372` (`savedata.psvimg` 550,976 B + `savedata.psvmd` 192 B + `savedata.psvinf`
+  8 B) over the multi-use USB cable (`054c:04e4`) via headless ARM64 `qcma_cli`, verified `sd-install --plan`,
+  erased (`sd-format`, `sd-format --userid 0`), restored under both current-user mode 2 and explicit
+  `/userid:0` mode 0 (`--progress`) with independent 41-byte readbacks (`matched=1, result=41`), and
+  cleanly uninstalled `SDQA97372` and `CHLD00001`. Live Boot 6D verified `tm_reports.py sd-install --progress /raw`
+  installing Vita `sce_sys/{param.sfo,sdslot.dat}` + 42-byte `raw_witness.txt` into `ux0:data/savedata`,
+  positive `mount-fs ux0` plaintext RDRFP witness readback (`sha256` match vs 32 KiB pre-mount PFS
+  container), `unmount-fs ux0` post-unmount read refusal (`0x12002`), and `sd-format /raw` restoring
+  `mount-fs ux0` back to `0x12002`.
+  `cpu/occam-stock-default-parity/verification.json`
+  `core/saved-watch-easy-medium-parity/verification.json`
+  `live-boot6a-attach0x2-and-live-eval/verification-attach0x2.json`
+  `live-boot6a-attach0x2-and-live-eval/verification-live-eval.json`
+  `live-boot6c-cma-savedata/retrieved/verification-fpkg.json`
+  `live-boot6c-cma-savedata/retrieved-raw/verification-raw.json`
+
+- [x] Complete DTrace `-w` `system()` host execution, live mid-trace `ctypes`/`dtypes` `setopt`, Oracle `libdtrace` 1.2.1 `linkmode=primary` patch, generalized Vita 3.65 USDT translators, ShaderPerf MOE worklist + remaining decoders, and remaining Core View Watch parity.
+  `profile/dtrace_script.py` implements stock `dtrace_system` host `/bin/sh -c` execution
+  under destructive mode (`-w` / `-x destructive` / `#pragma D option destructive`) with
+  `--formatter` (inert offline or without `-w`) and live mid-trace `setopt("ctypes"|"dtypes")`
+  via `ActiveCtfFiles` (preserving `CaptureOptionUnresolved` for offline replay).
+  `profile/patches/oracle-libdtrace-1.2.1-linkmode-primary.patch` adds `-x linkmode=primary`,
+  `DT_DM_PRIMARY`/`DTRACE_OBJ_F_PRIMARY`/`DT_IDFLG_PRIM`, `-x primarymods=...` /
+  `DTRACE_PRIMARY_MODULES`, `DTRACE_KALLMODSYMS`, and fixes ILP32 `dt_symbol_to_elfsym()`
+  (48/48 Sony assembler controls + 22/22 user controls, plus `DOF_SECT_KRELHDR = 13` in
+  `profile/dtrace_dof.py`). `profile/dtrace_link.py` is generalized directly against Vita 3.65
+  `dtrace_difo_validate` (opcodes 1–77, 26 non-destructive Vita subroutines, strings, by-ref
+  aggregates, 35-member ARM/Thumb translator). Live Boot 5 on `memoryhunter` verified `-w`
+  `system()` writing `'vita-live-42:7'` and continuing past `exit 7` to `TRACE 99`, live
+  `ctypes`/`dtypes` file creation + missing-dir `DTRACEFLT_LIBRARY` retaining `TRACE 77`, and
+  both `usdt_general_static.self` and `usdt_general_dynamic.self` registering and firing ARM +
+  Thumb probes with all 11 translated string/subroutine/ternary members (0 errors/drops/faults).
+  `razor/usse.py`, `razor/shader_disassembly.py`, and `razor/shader_diagnostics.py` relax 11
+  over-strict unused-bit masks, fix `BR` self-branch ordinals, and unify stock MOE/`SMLSI`/`SETFC`
+  worklist propagation (214/214 stock controls, 58/58 worklist branch-join controls, 0 semantic
+  mismatches across 1,365 GXPs & 27 captures). `devkit/coreview_gdb.py` and `devkit/psp2coreview.py`
+  add `offsetof`, bare C tag casts, all 18 enum formats, recursive `int_format`, raw IEEE-754 /
+  QNaN / noncanonical `bool` integer formats, stock suffix parser (100/100) + `na stackTrace` +
+  `--path` with `en`/`naen`/`x`, and rich struct inline previews (`SceKernelThreadInfo`),
+  matching 394/394 Unicorn checks and 215/215 GNU GDB 15.1 runnable cases.
+  `cpu/dtrace-system-host-exec/verification.json`
+  `cpu/dtrace-live-active-ctf-setopt/verification.json`
+  `cpu/dtrace-linkmode-primary/verification.json`
+  `cpu/dtrace-usdt-vita-difo-generalization/verification.json`
+  `live-boot5-dtrace-parity/verification.json`
+  `gpu/sgx543-remaining-decoders-and-moe-worklist/verification.json`
+  `core/saved-watch-remaining-inventory/verification.json`
+
+- [x] Implement and verify Target Manager HostExec (`EnableHostExec`, `hostexec`, TMCP `0x0002E000`).
+  `devkit/tmcp_host_exec.py`, `devkit/tm_targets.py`, `devkit/tm_relay.py`,
+  `devkit/tm_network.py`, `devkit/tm_reports.py`, `devkit/deci4p_host.py`, and
+  `devkit/managed_target.py` implement server-wide persisted `EnableHostExec`
+  (default `False`), the `psp2ctrl hostexec` CLI/prompt, CP-SDIO `0xA000`
+  `0x0002E000` routing, and the TMCP host-process wire service (`0x10`/`0x11`/`0x81`,
+  result codes `0`/`7`/`8`/`12`, cwd/traversal guards), passing 336 offline tests.
+  Live `memoryhunter` checks verify CLI/registry toggle, `deci4p_host.py` sync,
+  invalid-argument exit 255, and native `0x0002E000` announcement on `NODE_VITA_SDIO`
+  with automatic `DCMP 0/4` connect. Target-originated `sceKernelDeci4pCreateHostProcess`
+  execution remains offline-simulated.
+  `network/host-exec-offline-parity/verification.json`
+  `live-boot1-parity/verification.json`
+
+- [x] Verify physical 222 MHz ARM clock PFT conversion, restart recovery, and generalized Occam carrier charts.
+  Flanking-exception calibration, direct Thumb `BL` entry anchors, cross-schedule-in
+  counted restarts, and 333 MHz 1-cycle slip bracketing recover Mirror's Edge seg 209
+  to 25,501/25,501 timed returns (0 missing active clocks, +596), 12/12 `frequency.rzr`
+  probe calls, direct `BL` anchors and both `wait_leaf` elapsed PA ticks (32, 15) in
+  `wait.rzr`, and 8 exact edges in `migration/ults.rzr` (`exact_yields` 5/16→9/16,
+  keeping 9 unprovable single-interval edges unresolved). A live physical 222 MHz
+  DevKit trace (`PFTC22201`, unsafe authid `0x2808000000000000`, 13 exact mapped modules)
+  passes `diagnose.py` (`rc=0`), resolves 6/6 `probe_222_driver` calls at `222000000` Hz
+  with exact `ptm_endpoint_anchors`, and exports `InclusiveTime=ExclusiveTime=743,584` PA
+  ticks in Occam SQLite. Generalized per-carrier stock charts across all 7 Fiber/ULT
+  captures recover 162/162 stock bars (+137) and match 1,800/1,800 Unicorn `PSP2Razor.dll`
+  cut-window checks (0 mismatches).
+  `cpu/pft-clock-and-restart-recovery/verification.json`
+  `cpu/occam-carrier-generalization/verification.json`
+  `cpu/live-pft222-unsafe-authid/pft.rzr`
+
+- [x] Verify DTrace USDT probe-context scalars and endian builtins offline and live.
+  `profile/dtrace_link.py` supports all 5 Vita-verified probe-context scalars
+  (`timestamp`, `vtimestamp`, `pid`, `tid`, `errno` via `ldgs`, `DOF_XLATOR` stability
+  `0x06060500`) and all 6 endian subroutines (`htons`/`htonl`/`htonll`/`ntohs`/`ntohl`/`ntohll`
+  via `flushts`/`pushtv`/`call`, `DOF_XLATOR` stability `0x05050500`) with sound
+  tuple-stack and byte-swapped bit/interval proofs across 315 native-linked tests.
+  Live `memoryhunter` runs verified both translators bit-exact across static (`--compiler`)
+  and dynamic (`--translator-dof`) ARM and Thumb registrations with 0 errors/drops/faults.
+  `cpu/dtrace-usdt-probe-context-scalars.F7TeyK/verification.json`
+  `cpu/dtrace-usdt-endian-scalars.D2us0l/verification.json`
+  `live-boot1-parity/verification.json`
+
+- [x] Verify DTrace `dtrace_setopt` runtime refinements and safe inert `system()` command formatting offline and live.
+  64-bit `stackindent` `[0, 2^63)` and `OPTION_UNSET (-2)`, `atoi` overflow to
+  `CaptureOptionUnresolved`, unterminated `SETOPT` NUL guards, and `.isascii()` validation
+  match 110/110 stock `libdtrace10.dll` comparisons (0 mismatches). `profile/dtrace_format.c`
+  (`FORMAT_SYSTEM`, `0xfffffff6`) formats `system()` commands clamped to `strsize - 1` into
+  `row['system']['command']`, flushing `text_output` before `system_handler` with 0 host
+  commands executed by default (12/12 stock format comparisons, 2/2 `fflush` checks, 1/1
+  `strsize` override; 322/322 native-linked tests). Live `memoryhunter` captures verify
+  active `rawbytes`/`stackindent` (`previous: -2`), active `bufsize` `DTRACEFLT_LIBRARY`
+  retaining `TRACE 41`, and live `DTRACEACT_SYSTEM` (`action: 515`) formatted to
+  `'echo vita-live-42'`.
+  `cpu/dtrace-setopt-runtime-refinements/verification.json`
+  `cpu/dtrace-system-command-formatting/verification.json`
+  `live-boot1-parity/verification.json`
+
+- [x] Unlock live DevKit DTrace `proc:::exec-failure`, `proc_game`, and `breakpoint()` (`STOP_REASON_DTRACE_BRKPT`).
+  On `memoryhunter`, `exec_oom.self` (512 MiB `.bss`) fired `proc:SceProcessmgr::exec-failure`
+  (`probe_id: 7`, `pid: 0x10005`, loader error `0x80024302`) alongside `proc:::exec` with 0
+  errors/drops. Building with `paid=0x2100000000000001` bypassed HENkaku's Unsafe Homebrew
+  `0x2F→0x28` rewrite, returning native `proc_game: 1, proc_system: 0` (`pid=467787` plus
+  two additional confirmations) and satisfying `DTRACEP` `0x8102114c` so
+  `syscall:SceThreadmgr:sceKernelDelayThread:return` (`probe_id: 3768`, action `0x206`, `-w`)
+  delivered live DBGP `0x10/0xc0` stop `reason=0x20007` (`STOP_REASON_DTRACE_BRKPT`) at
+  `pc=0xe0013d54`, restored `0xe12fff1e` (`bx lr`), exited DTrace cleanly, and detached+resumed
+  via DBGP `0x20/0x12` (`0x00000000`).
+  `live-boot1-parity/verification.json`
+  `live-boot4-unlocks/verification.json`
+
+- [x] Verify GPU ShaderPerf zero-mismatch helper overrides and generalized listing-mode named-register diagnostics.
+  Optional-helper overrides fix all 9 remaining mismatch sites (`VTST` zero-disabled 3,
+  `VTST` named specials 2, `VBW` bank-1 4), passing 720 `VTST`/`VTSTMSK` sweep cases and
+  19 special-bank controls with 0 remaining semantic mismatches across 1,365 unique GXPs
+  and 27 captures. Generalized listing-mode named-register and unformatted-family diagnostics
+  across opcode families `0x06`–`0x1f` match 2,080 single-issue checks (640 fatal), 66
+  MOE/repeat checks (36 fatal), and 19 unformatted-family/CLI controls with 0 false
+  positives across 705 named-special GXPs and 27 captures.
+  `gpu/sgx543-vtst-condition-overrides.a9K2mX/verification.json`
+  `gpu/sgx543-named-register-diagnostics.k7P4vQ/verification.json`
+
+- [x] Capture and verify live same-crash GPU core correlation, live GPU salvage SGX, and 4/4 live later-frame replay vertex outputs.
+  On `memoryhunter`, a live GPU fault produced same-crash `psp2core-1796142413-GPUCRASH.psp2dmp`
+  (103,088 B) and three 17,504-byte `gpu_core_dump_*.bin` sidecars (`parse_core.py --details
+  --gpu-dump`: `status: "consistent"`, `fault_signature_match`, `core_count_match`,
+  `soc_revision_match` all true for PID `339071`/`NPXS10999`; single-sidecar directory exact,
+  multi-sidecar ambiguity refused). A second GPU-fault boot with `sceRazorGpuCaptureEnableSalvage`
+  captured a 19,985,140-byte loss-path `salvage.sgx` (stock `PSP2Razor.dll` parses all bytes,
+  10 scenes, 109 draws; Linux matches 218/218 draw GXPs with 0 mismatches; `rep.py` refuses
+  unmapped faulting depth `0x70ab8000`; `pmon.read_pmon` decodes the 1,027,600-byte crash PMON).
+  Live later-frame replay verified all 4 standalone slot-0 vs `--base-replay` slot-1 pairs
+  (`f137` draws 0 & 50; `f399` draws 0 & 41) bit-identical across every declared MTE varying
+  lane with 0 GPU faults.
+  `gpu/live-gpu-crash-and-salvage/verification.json`
+  `live-boot1-parity/verification.json`
+  `live-boot4-unlocks/verification.json`
+
+- [x] Unlock live multi-process GDB coexistence and expand Core View saved expression parity.
+  On `memoryhunter`, `MPDA00001` (game fSELF, `pid=0x52c83`) and `MPDB00001` (mini 16 MiB
+  BG fSELF via SELF `controlinfo` type 6 `ebootParam`, `pid=0x62bd7`) coexisted simultaneously
+  (`attributes=0x10003`, identical main TID `0x40010003`); real GNU GDB 15.2 attached both
+  inferiors via `gdb_bridge.py`, read distinct memory (`0xaaaa1111` / `0xbbbb2222`), hit
+  software breakpoints in both inferiors, and detached cleanly with both surviving. Offline
+  Core View parity under GNU GDB 15.1 adds indirect `T**` parity (242 stock roots, 144 native
+  children, 615 positive changes), extended `sizeof` operands (41 stock cases, 32 projected,
+  87 corrected commands), and direct record `, na`, scalar record member previews and
+  `wchar_t` `, na` (114/114 exact stock commands, 0 mismatches across 128 native stock rows).
+  `live-boot4-unlocks/verification.json`
+  `core/saved-watch-indirect-pointer-parity.k9v3m2x1/verification.json`
+  `core/saved-watch-sizeof-extended.p4w8r6n2/verification.json`
+  `core/saved-watch-record-scalar-members.r7m4c2n8/verification.json`
+
+- [x] Identify the original Target Manager host-process boundary.
+  The stock target controller persists `EnableHostExec`. The connected
+  unit's TMCP host-process handler checks that same setting before
+  calling Windows `CreateProcessW`. The two portable HostExec rows
+  remain missing.
+  `network/host-process-stock-boundary.DxhEUQ/verification.json`
+
+- [x] Preserve DTrace `system()` record groups in portable JSONL.
+  The original compiler emits action `0x203` plus format and argument
+  descriptors. The portable decoder keeps those descriptors and arguments
+  as inert data. Checked forms include the literal placeholder, grouped
+  values, neighboring `printf` and `trace` records, and malformed groups.
+  The stock host command execution path remains outside the implemented
+  record path.
+  `cpu/dtrace-system-action-audit.3HKYvB/stock-audit.json`
+  `cpu/dtrace-system-action-audit.3HKYvB/verification.json`
+
+- [x] Allocate native executable tool memory from the GDB bridge.
+  IDA traces TMAPI through `psp2tm.exe` to the separate read/execute
+  DBGP request. Host tests verify native refusals, reply validation and
+  selected-inferior routing. A live suspended fixture requests 1 MiB,
+  reads four bytes at the returned address, detaches and resumes. The
+  fixture's contents and control flow are left intact. The CP confirms
+  the DevKit is off.
+  `debug/executable-page-offline.u6ena749/verification.json`
+  `offline-missing-operation-audit.tgp51j/exec-allocation-live/verification-live.json`
+
+- [x] Diagnose incomplete replay scenes by the missing SGX records.
+  Across 94 retained inputs, both frame modes emit 136 byte-identical
+  REP images accepted by the production C reader. All 52 refusals
+  leave the output absent. The 22 missing-metadata cases now name
+  the required records. The authored MSAA control still refuses
+  depth backing that is too short.
+  `gpu/replay-required-scene-metadata.lcfgr0/comparison.json`
+
+- [x] Compare replay compilation from saved GPU RZR and extracted SGX.
+  The 36 distinct RZR containers with snapshots contain eight unique
+  SGXs. Default, aggregate and explicit frame selection give 76
+  byte-identical pairs.
+  `gpu/replay-expanded-retained.1SFcpg/rzr-replay-verification.json`
+
+- [x] Verify every explicit frame in the retained GPU snapshot corpus.
+  A census of 37 distinct RZR archives finds eight distinct SGX
+  payloads across the archives containing a snapshot. Both archive
+  and extracted-SGX inputs produce identical REP bytes for all ten
+  captured frame choices. Twenty host C loader and relocation checks
+  pass. Eight absent-frame pairs and the trace-only archive refuse
+  before publishing a REP. IDA confirms one SGX record in the stock
+  reader and writer. Selection uses the scene frame IDs inside that
+  payload.
+  `gpu/replay-snapshot-container-audit.IIEtGh/{container-census,explicit-frame-verification,trace-only-verification}.json`
+  `gpu/replay-snapshot-container-audit.IIEtGh/stock-container-verification.json`
+
+- [x] Verify vertex-output selection within later SGX frames.
+  Two composed archives retain later frames with 51 and 42 draws.
+  The first and last selected draws produce four byte-identical REP
+  pairs across embedded RZR and extracted SGX inputs. All four select
+  the same source draw and vertex-output layout as the equivalent
+  aggregate replay draw. Twelve host loader and relocation checks
+  pass. Draw indices past the selected frame refuse before publishing.
+  Compiling those four later-frame vertex-output draws as slot-1
+  alternates with `--base-replay` produces four more byte-identical
+  RZR/SGX REP pairs whose shifted allocations, patches, jobs, draw
+  tables and `vertex_output.handle` match the standalone builds,
+  passing four host C loader payload, validation, simulated pool
+  relocation and `rep_same_draw_layout` checks plus four mismatched
+  or nonzero-base refusals.
+  `gpu/replay-selected-frame-vertices.ceORuE/{verification,slot-layout-verification}.json`
+
+- [x] Check the portable REP loader against retained replay files.
+  Across 192 paths and 107 distinct files, the C reader loads and
+  relocates all 103 supported images. Its allocation, target, scene,
+  job and relocation totals match the Python inspector for each
+  accepted file, including 58,615 relocations. The four known
+  zero-capacity controls are readable for inspection and refused by
+  the player validator.
+  `gpu/retained-native-rep-reader.Z002Kp/{verification,reader-crosscheck}.json`
+
+- [x] Match the original ARM replay relocation results.
+  The portable C loader and the original dispatcher agree on
+  117,230 destination byte windows across 103 retained REP images
+  and two assigned address layouts. All 14 relocation types are
+  present. The detached comparison uses the same allocation
+  addresses on both paths and checks final bytes after the ordered
+  patch list.
+  `gpu/retained-rep-relocation-words.n5PjtN/verification.json`
+
+- [x] Match detached DTrace option error handling. Twenty-four stock
+  setter refusals match exit code 1 and the first diagnostic line
+  after normalizing the executable label and Windows source annotation.
+  Seven missing operands match usage and exit code 2. Four stock
+  `cleanrate` failures show identical messages at different positions.
+  `cpu/dtrace-detached-setopt-diagnostics.MmrXzk/verification.json`
+
+- [x] Preserve files when setting detached DTrace CTF report paths.
+  The Linux compiler uses the same one-new-path rule for command-line
+  settings, source pragmas and preprocessed headers. It pins the newly
+  created report descriptor. The 16 original setter controls establish
+  the error boundary. Forty-two Linux cases and four nonroot permission
+  controls verify exact new report bytes, unchanged existing files and
+  retained diagnostics. Active host-file outcomes still need their own
+  witness.
+  `cpu/dtrace-detached-ctf-reports.UjVE0w/verification.json`
+
+- [x] Recover due positive DTrace poll phases in original work order.
+  Each work pass advances each eligible rate once. Status, aggregation
+  and principal work retain their original order, with remaining phases
+  carried to the next pass. Fifteen original clock cases match across
+  278 passes and 452 visits, including backlogs through 64 phases.
+  A one-nanosecond backlog exercises interrupt, deadline, and error
+  cleanup. Negative rates and zero after a wrapped rate retain pacing.
+  `cpu/dtrace-positive-catch-up.d55E3b/verification.json`
+  `cpu/dtrace-bounded-multi-poll.PtlupA/verification.json`
+
+- [x] Check what retained SDK data can say about active CTF setters.
+  Sixteen original `ctypes` and `dtypes` attempts cover successful
+  and refused opens in both action orders. Swapping the order
+  preserves stderr, the final report descriptors and persisted
+  numeric options. Error callbacks supply action and DIF offset
+  `-1`. The retained artifacts therefore need a separate native
+  outcome bound to the exact capture, CPU, event and action.
+  `cpu/dtrace-active-ctf-correlation.DH9w2K/verification.json`
+
+- [x] Preserve active display setter results in JSON-only traces.
+  The original SETOPT action accepts valid `rawbytes` and `stackindent`
+  requests independent of rendering. Twelve detached stock outcomes
+  match all 48 portable comparisons across both action IDs and
+  output modes. Eighteen formatter-free cases previously reported a
+  false fault. The simulated capture runner preserves three option
+  callbacks, one genuine invalid-operand fault and all four scalar
+  records. Explicit startup display options still require a formatter.
+  `cpu/dtrace-action-options-audit.Eq6sGX/verification.json`
+  `offline-parity-native-comparison.PXuiPy/json-runtime-candidate.json`
+
+- [x] Keep draining default DTrace captures after a host SETOPT fault.
+  The original CLI registers its library fault handler in the normal
+  capture path. Four detached stock callbacks verify the diagnostic
+  and continue result. The portable CLI reports the fault once and
+  preserves the following TRACE record. The simulated CLI comparison
+  had two native enable requests in both runs. Target ERROR collection
+  remains opt-in.
+  `cpu/dtrace-active-setter-refinement.7tc222/verification.json`
+  `offline-parity-replay-registration.7LnAVI/default-cli-candidate.json`
+
+- [x] Match the SETOPT operand identity check.
+  The original consumer checks the next descriptor's action kind and
+  full 64-bit action argument. Retained native pairs share their opaque
+  cookie. The detached compatibility control varies that cookie and
+  verifies acceptance and the following TRACE. Missing operands,
+  different action kinds and mismatches in either argument word still
+  refuse. Both compiler action encodings pass.
+  `cpu/dtrace-setopt-operand-identity.8B2SS7/verification.json`
+  `offline-parity-vertex-and-dtrace.kb8qYF/setopt-cookie-candidate.json`
+
+- [x] Audit primary module ownership for native DTrace assembly.
+  The 1,164 retained DOF images include 459 user relocation images
+  and zero kernel relocation headers. The original SDK attaches
+  and rebases a retained executable in three synthetic module
+  reply controls and reports kernel membership only. Forty-eight
+  assembler cases reproduce the stock ownership policy. Primary and kernel-definition
+  acceptance still require an authoritative typed Vita owner.
+  `cpu/dtrace-primary-owner-audit.5um6za/verification.json`
+  IDA also traces the original module refresh and CTF attachment
+  paths. Both preserve membership information while the assembler
+  requires a separate primary-owner flag. Its trusted source
+  remains open.
+  `cpu/dtrace-usdt-character-bounds.oJsJ7C/primary-boundary.json`
+
+- [x] Resolve ambiguous PA endpoints from the same owned clock run.
+  Additional counted 444 MHz stamps verify 244 distinct exact
+  endpoints across three retained captures, yielding 163 exact call
+  intervals and 21 tighter ranges. The public Occam timelines verify
+  33 named exact calls. Measured cycle counts and the stock
+  named hierarchy preserve their separate results. A return outside
+  the first owned stamp keeps its measured range. In a five-run test
+  on the repeat capture, default decode uses no phase index and its
+  summary is byte-identical. The opt-in elapsed path reuses three
+  stamp indexes for 166 queries and its median is 1.011 s versus
+  0.997 s before the change.
+  `cpu/pft-mixed-endpoint-scout.xkovp9/{verification,performance,refusal-controls}.json`
+
+- [x] Audit the remaining PA timing evidence boundaries.
+  The original timestamp estimator matches 2,143 updates across three
+  captures and uses factors 1.0 and 0.75. Native CPU-clock requests for
+  222, 444 and 222 MHz measure 333, 444 and 333 MHz in 331 owned
+  intervals. The 11 still-bounded migrating ULT yields contain eight
+  endpoints at a PTM discontinuity and nine whose corroborating stamp
+  follows the end of the owning scheduler run. These endpoints retain
+  bounded timing. In the saved WaitSema case, the SDK's projected return
+  lands after the first measured post-return stamp. The portable report
+  keeps the measured return range and the separate stock projection.
+  `cpu/pft-timing-closure-audit.a8CDZL/closure-verification.json`
+
+- [x] Decode 222 MHz timing from coherent PA and PTM intervals.
+  The measured path requires consecutive complete intervals with one
+  consistent fractional PA phase. The stock projection still uses the
+  two factors verified in IDA. A 222 MHz title request or clock marker
+  alone carries no measured rate. The offline matrix checks 144 valid
+  quantization cases across 222, 333 and 444 MHz and rejects 16 drift,
+  gap and mixed-rate controls. Occam exports the expected fixed-rate
+  and mixed-rate totals and rejects invalid aggregates. Seven retained
+  decode runs match their byte-for-byte baselines, including the title
+  requests and their raw PAMP companion. The retained Occam SQLite
+  export is byte-identical. A physical 222 MHz witness remains pending.
+  `cpu/pft-effective-222-offline.nVmgng/{offline-verification,stock-clock-boundary}.json`
+
+- [x] Match displayed named-register diagnostics for LIMM and LNK0.
+  The standalone and legacy listings match 1,924 recorded original
+  checks, including 384 undefined-name results. Native listings
+  preserve the stored word. A separate reserved-field sweep agrees
+  on 129,728 controls across all 32 opcode families. The sweep covers
+  those tested combinations and the named-register guard covers the
+  verified scalar routes.
+  `gpu/sgx543-profile-diagnostic-sweep.0bhqkI/integration-verification.json`
+
+- [x] Preserve literal table operands in floating-point VTST listings.
+  The native decoder supplies the literal when it can verify the table
+  entry, including when the optional disassembler is selected. Both
+  retained occurrences of the stock `{0}` operand agree through the
+  CLI. Eight directed controls match all 24 listing rows. Register
+  operands retain the existing decoder choice.
+  `gpu/sgx543-constant-bank-audit.VZNJ2e/verification.json`
+
+- [x] Keep verified VPCK floating-table lanes in the disassembly.
+  With or without the optional disassembler, 52 stock-accepted
+  controls show their decoded source lanes. The controls cover both
+  source operands, split F32 pairs and the F32 display of a supported
+  FX10 input. Five GXP and SDB pairs retain the source-label text
+  and identical placement across both portable paths.
+  `gpu/sgx543-pack-constant-listings.NvdM97/verification.json`
+
+- [x] Match the F32 vector-pack lanes through the optional decoder.
+  The native operands supply the exact live lanes when the helper
+  groups them as two vector reads. The comparison matches 243
+  corrected standalone sites and 1,289 corrected appearances in
+  captured draws. All 646 repaired control phases and three public
+  SGX CLI witnesses agree with the original formatter.
+  `gpu/sgx543-f32-pack-lanes.YMP6h4/verification.json`
+
+- [x] Match resolved cube-sample operands with the optional decoder.
+  The qualified helper route preserves the stock cube opcode,
+  three coordinate lanes and destination shape. Both CLI routes
+  match on 18 retained GXP instructions and 90 captured draw
+  appearances. The native path matches 536 rows across 268
+  Default, Bias, Replace and Gradient controls.
+  `gpu/sgx543-cube-sample-operands.ipycDw/verification.json`
+
+- [x] Preserve the resolved packed blend when the helper emits a generic row.
+  Qualified SOP2M instructions retain their FX8 or FX10 format,
+  destination lanes and blend terms. Both CLI routes match 29
+  standalone sites, 690 SGX draw appearances and 40 appearances
+  in the companion RZR. All 1,352 rows from 548 valid controls
+  match the original formatter.
+  `gpu/sgx543-packed-blend-helpers.w8nWX3/verification.json`
+
+- [x] Preserve local load and store address operands in ShaderPerf.
+  Resolved local instructions retain `ldl` or `stl`, the native
+  addresses and the encoded update mode when the helper returns
+  a generic row. The 1,197-GXP retained sweep verifies all eight
+  corrected sites against stock. The directed controls match
+  112 original rows across 32 qualified inputs.
+  `gpu/sgx543-modifier-census.BlE65z/verification.json`
+
+- [x] Recover the gradient operand in qualified 2D sample listings.
+  The resolved native row supplies the stock gradient register
+  when the helper returns its unresolved fourth operand. Both
+  CLI routes agree at ten retained sites in four GXPs. The native
+  path also matches 134 rows across 67 directed controls.
+  `gpu/sgx543-2d-gradient-operands.LC3oaJ/verification.json`
+
+- [x] Preserve whole-register destinations for default 2D samples.
+  A resolved native sample supplies the original destination when
+  the helper emits a scalar lane. Both public decoder routes
+  match 1,201 corrected sites across 709 retained GXPs. The cases
+  include 722 F32 and 479 F16 instructions.
+  `gpu/sgx543-2d-default-operands.4lvuOw/verification.json`
+
+- [x] Match qualified 2D Bias and Replace destinations and fourth operands.
+  Both decoder routes agree with stock for one retained Replace
+  GXP instruction, 273 saved SGX draw appearances and eight in the
+  companion RZR. A valid mode-specific Bias control verifies the
+  actual helper correction. The native control matrix matches
+  268 rows across 134 valid inputs.
+  `gpu/sgx543-2d-lod-operands.KVz0J3/verification.json`
+
+- [x] Match scalar floating predicate tests with Y, Z and W source selectors.
+  The renderer preserves the selected lane, source negation and the
+  independent X broadcast when the helper pads a component.
+  All 38 corrected sites across 32 retained GXPs match the original.
+  Both decoder routes also match 96 phase listings from 48 controls.
+  `gpu/sgx543-float-test-lanes.izvvYv/verification.json`
+
+- [x] Match single-issue bitwise destinations in index registers.
+  Both ShaderPerf routes use the whole `index1` or `index2` register
+  name for verified direct destinations. Two instructions in a
+  retained GXP match the original. Across 224 valid controls,
+  all 448 phase listings match, including 384 helper corrections.
+  Adjacent ordinary-bank and repeat controls keep their prior output.
+  `gpu/sgx543-direct-index-destinations.2SdMXj/verification.json`
+
+- [x] Match displayed ordinals for plain relative USSE branches.
+  Both ShaderPerf routes now report the stock displayed target
+  beside the raw stored-word target. The original formatter matches
+  221 retained branches across 43 GXPs, including 209 forward and
+  twelve backward targets. Self-targets, hidden targets and unproved
+  phases still report the raw displacement.
+  `gpu/sgx543-relative-branch-listings.981kiN/verification.json`
+
+- [x] Match relative branch targets with SkipInv and NoSched.
+  Both public routes match the original displayed target on the two
+  retained SkipInv instructions. The original comparison matches
+  all 128 listings across the four modifier combinations, eight
+  predicates, both branch directions and both phases. Sixty-four
+  direct decoder results verify the signed displacement and flags.
+  The 221 previously verified plain branches also match.
+  `gpu/sgx543-relative-branch-modifiers.dzGqqb/verification.json`
+
+- [x] Match the original predicates for fragment discard.
+  The native operand decoder keeps the negated predicate in both
+  ShaderPerf routes. All 109 retained `!p1 kill` sites match the
+  original. Forty-eight decoder and prefix comparisons cover the
+  four ordinary predicate selectors, stage contexts and SkipInv.
+  `gpu/sgx543-retained-pc-controls.Y46N87/verification.json`
+
+- [x] Match the unsigned literal width and destination of LIMM.
+  Both decoder routes print the original `mov.u32` form when the
+  helper emits a generic immediate move for a resolved LIMM. Four
+  retained instructions and 204 original control rows match. Explicit
+  helper LIMM rows and unresolved register names keep their fallback.
+  `gpu/sgx543-limm-literal-qualifiers.YVw70c/verification.json`
+
+- [x] Match floating compare-mask vector operands.
+  Both decoder routes show the original lane selection and
+  table constants for resolved floating compare-mask instructions.
+  The three retained vitaGL words match exactly. The expanded
+  comparison covers 192 original rows across 84 controls, including
+  F16 and F32, the three masks, broadcast and repeats.
+  `gpu/sgx543-expanded-gxp-families.ZVUhqJ/verification.json`
+
+- [x] Match the single source operand of DEPTHF.
+  Both ShaderPerf routes show the original `depthf r0` for the
+  retained instruction whose helper row lists three registers.
+  The comparison matches 1,296 original DEPTHF rows and 336
+  neighboring PCOEFF and PTOFF controls.
+  `gpu/sgx543-depth-output-operands.IoRzgu/verification.json`
+
+- [x] Display the encoded immediate in absolute USSE loads and stores.
+  The original renders the encoded nonzero offset in resolved
+  absolute addresses. Both ShaderPerf routes match all 34 retained
+  sites. The original comparison covers 320 load and store rows
+  over 112 controls, including multiple widths, fetches, repeats
+  and address updates.
+  `gpu/sgx543-absolute-immediate-offsets.PGkpJL/verification.json`
+
+- [x] Render both resolved RGB and alpha rows of native USSE SOP2.
+  Both disassembly routes preserve the resolved rows with the optional
+  helper enabled. An embedded Adrenaline vflux GXP supplies the retained
+  witness. The helper model matches 10,512 original rows from 2,106
+  valid controls and keeps the placeholders for 486 unqualified controls
+  in each phase.
+  `gpu/sgx543-embedded-shader-audit.YruYbj/verification.json`
+
+- [x] Recover repeat operands after a direct SMLSI in the same block.
+  The portable disassembler resolves previously unknown repeat offsets
+  for the verified VMOV, I32MAD and local load/store encodings. Both
+  public routes agree with all 46 original rows at 13 retained BioShock
+  shader sites. The 1,365-GXP census finds no other changed sites and all
+  27 retained capture reports match. Branch entries and unresolved MOE
+  controls reset the local state.
+  `gpu/sgx543-retained-unresolved-sweep.EIECiu/verification.json`
+
+- [x] Resolve branch labels in the retained inline discard phases.
+  Six raw-only branch rows and ten generic-displacement rows match
+  the original stored targets and visible labels in both decoder
+  routes. A hidden SMLSI block entry retains its stored target. The
+  resolved label requires a qualified phase and an unambiguous next
+  visible instruction. All 51,038 words across 1,365 retained GXPs
+  now have native operand rows apart from 1,480 intentional raw PHAS
+  controls. The 27 retained capture reports remain byte-identical.
+  `gpu/sgx543-discard-stage-branch-labels.3dT4ph/verification.json`
+
+- [x] Match stock move aliases for equal-format VPCK.
+  The listing uses the original MOV alias when both formats agree.
+  Both public routes verify the retained U8, F16 and F32 witnesses
+  with the optional helper active. The corpus corrects 167 placements
+  in 99 retained shaders and matches 170 original rows. The diagonal
+  opcode table and scale flag also match 128 fresh controls. All 27
+  retained capture reports agree with their baselines.
+  `gpu/sgx543-pack-move-aliases.7WDbnt/verification.json`
+
+- [x] Keep verified VDUAL pairs when the optional disassembler is enabled.
+  Both operations retain their precision and lane modifiers.
+  Comparison covers 98 retained VDUAL words across 27 GXPs.
+  Sixty words across 22 GXPs previously used the helper's combined
+  row. Unqualified words retain the existing fallback.
+  `gpu/replayed-source-placement-audit.zKT8vr/listing-verification.json`
+
+- [x] Keep verified bitwise register lanes and index expressions.
+  Both decoder paths match stock for four retained paired-lane
+  instructions and one full-width indexed instruction. The
+  difference audit covers 78 GXPs. All 604 listing rows from 302
+  positive controls agree, including 36 indexed destination and
+  source cases.
+  `gpu/sgx543-helper-retained-fields.vF9mfF/verification.json`
+
+- [x] Audit source-map placement across retained compiled shaders.
+  Of 114 distinct bounded capture inputs, 106 parse and yield 866
+  exact contiguous nonempty stage pairs. All six divergent pairs
+  are authored branch controls without a bound embedded source
+  map. The original formatter looks up the stored instruction ordinal
+  in the source map chosen by its caller. A genuine source
+  binding for a divergent captured span remains unverified.
+  `gpu/replayed-source-placement-audit.zKT8vr/{census,ordinal-control}.json`
+
+- [x] Match stored instruction counts in GXP and captured draw reports.
+  The native analyzer reports the stored counts in `--stats` and keeps
+  reachable counts in `instruction_statistics`. The original getters
+  agree on all eight count categories in 78 GXPs and 158 distinct
+  captured stages from a survey of 94 SGX files. Seven captured stages
+  have different stored and reachable counts. The same 158 stages match
+  the original cycle costs, loop starts and costs, register counts,
+  instance mode and dependent texture counts.
+  `gpu/captured-timing-expanded.TIisBC/{stats-verification,before,fields}.json`
+
+- [x] Render verified I32MAD secondary and index destinations. The
+  native renderer matches 5,652 stock rows across 1,867 cases, plus all
+  28 I32MAD rows in 15 retained GXPs and 38 indexed capture draws.
+  Twelve original refusals and three explicit guards preserve their
+  unsupported behavior. Another 38 raw capture controls preserve the
+  original undefined operand behavior.
+  `gpu/sgx543-native-i32mad-alternates.bGkIOy/verification.json`
+
+- [x] Register verified DTrace translator members with complemented
+  divisors. Four emitted DIF programs match the original SDK serializer
+  and ARM and Thumb registration bytes. All 576 scalar comparisons
+  agree. The signed interval proof retains zero divisor and signed
+  overflow checks.
+  `cpu/dtrace-usdt-not-divisors.7McY9I/verification.json`
+
+- [x] Verify compiler-generated zero-guarded DTrace divisors.
+  Four emitted translator members match original DIF and INTTAB
+  serialization and both fresh and saved ARM and Thumb registration.
+  The proof follows the same raw argument through its zero and
+  nonzero branches, including materialized boolean guards. All
+  576 arithmetic comparisons agree. Possible zero divisors and
+  signed overflow retain their refusal checks.
+  `cpu/dtrace-usdt-guarded-divisors.MFrfAw/verification.json`
+
+- [x] Verify ordered-branch guards in DTrace translator programs.
+  Eight compiler-generated members cover all four signed and four
+  unsigned ordered branch forms. Signed branch decisions require a
+  representable subtraction. Unsigned decisions follow the native
+  borrow flag. The original serialization and ARM and Thumb
+  registration match. A reachable zero divisor, a wrapped signed
+  comparison and possible signed overflow retain refusal controls.
+  `cpu/dtrace-usdt-ordered-divisors.xTQ1Gg/verification.json`
+
+- [x] Verify unsigned quotient and remainder bounds in DTrace translators.
+  Four compiler-generated members use an unsigned quotient or
+  remainder to prove a later divisor. The original serializer and
+  fresh and saved ARM and Thumb registration agree. The 1,068
+  arithmetic checks include every remainder from 0 through 256.
+  Reachable zero divisors and unsafe signed ranges retain refusal
+  coverage.
+  `cpu/dtrace-usdt-divisor-quotients.SgGPNA/verification.json`
+
+- [x] Verify signed quotient and remainder bounds in DTrace translators.
+  Four native members cover positive and negative quotient bounds,
+  a negative remainder and an inclusive remainder guard. The SDK
+  serializer and ARM and Thumb registration agree. The comparison
+  covers 1,072 emitted-instruction evaluations plus 38,398 arithmetic
+  checks across 900 operand-range pairs. Reachable zero and possible
+  signed overflow retain refusal coverage.
+  `cpu/dtrace-usdt-signed-divisor-results.frlFaC/verification.json`
+
+- [x] Verify variable-count shifts that feed a DTrace translator divisor.
+  Four compiler-generated members exercise logical and arithmetic
+  right shifts and representable left shifts. Counts are proved
+  within 0 through 63. The original serializer and ARM and Thumb
+  registration agree. The comparison covers 1,072 emitted-DIF
+  evaluations and 411,138 concrete shift checks. Reachable zero,
+  invalid counts and possible signed overflow retain refusals.
+  `cpu/dtrace-usdt-variable-shift-divisors.PM8Der/verification.json`
+
+- [x] Verify signed-width casts that feed DTrace translator divisors.
+  Four emitted members narrow one raw argument to a signed byte,
+  halfword or word using the compiler's shift pair. Original
+  serialization and ARM and Thumb registration agree. Evidence
+  includes 1,080 emitted-DIF evaluations and 131,600 cast checks.
+  Reachable zero and possible signed overflow retain refusal coverage.
+  `cpu/dtrace-usdt-signed-width-divisors.tF3PEL/verification.json`
+
+- [x] Verify known mask bits in DTrace translator divisors.
+  Four emitted members carry guaranteed set and clear bits through
+  bitwise expressions, copies and locals. Incoming branches retain
+  only shared facts. The original serializer and ARM and Thumb
+  registration agree across 2,092 emitted-DIF checks and 196,864
+  independent bit operations. Unsafe zero and all-ones cases
+  retain refusal coverage.
+  `cpu/dtrace-usdt-known-mask-divisors.EKlXRK/verification.json`
+
+- [x] Preserve proved divisor bits through logical and arithmetic right shifts.
+  Four compiler-generated members cover fixed and bounded variable
+  counts. The proof intersects the bits guaranteed across every
+  permitted count and applies the native zero or sign fill.
+  The original serializer and ARM and Thumb registration agree,
+  together with 2,092 emitted-DIF and 10,240 independent checks.
+  `cpu/dtrace-usdt-right-shift-bits.qxypNW/verification.json`
+
+- [x] Preserve proved divisor bits through fixed and bounded variable left shifts.
+  The proof accounts for the zero-filled low bits and discards bits
+  shifted out of the register. Four compiler-generated members match
+  original serialization and ARM and Thumb registration. Verification
+  covers 2,092 emitted-DIF evaluations and 15,360 independent shift checks.
+  `cpu/dtrace-usdt-left-shift-bits.2cqpRQ/verification.json`
+
+- [x] Link USDT providers that declare inline enum types.
+  The linker preserves named and anonymous enum typedefs, tagged
+  enum types and constants from standalone anonymous declarations.
+  Two by-value enum members retain CTF kind 8 and width four.
+  The original serializer matches those members and the companion
+  integer member. Source and saved-DOF registration produce identical
+  ARM and Thumb objects and provider data. Original parser and
+  enumerator controls agree on trailing commas, implicit signed
+  32-bit wrap and explicit limits. The native compiler also checks
+  duplicate names.
+  `cpu/dtrace-usdt-inline-enums.Kev1Vv/verification.json`
+
+- [x] Link inline enum fields in USDT translator structs and unions.
+  The verified declaration forms each define one named scalar field.
+  Four CTF enum fields keep their four-byte width and original offsets.
+  The original CTF checks reproduce the struct's 14-byte extent and
+  the union's four-byte extent. Fresh and saved-DOF registration
+  agree for the two layouts, including six ARM and Thumb patch sites.
+  All 144 emitted-DIF evaluations match.
+  `cpu/dtrace-usdt-inline-enum-members.fLEEen/verification.json`
+
+- [x] Preserve forward enum pointer types in USDT registration.
+  The verified explicit declarations retain their enum identity under
+  the stock `struct tag *` spelling. Tag-first and typedef-first
+  declarations reproduce the original pointer names. A redundant
+  declaration after a completed enum keeps its four-byte scalar
+  layout. Forward completion and ambiguous spelling shared with a
+  real struct retain explicit refusals. Four ARM and Thumb patch sites
+  match across the three tested registration routes.
+  `cpu/dtrace-usdt-forward-enums.CaXoHO/verification.json`
+
+- [x] Link grouped struct and union members in USDT translators.
+  Members can share a base declaration and keep their own pointer,
+  fixed-array or bit-field layers. Original CTF checks match 12
+  offsets and the tested struct and union layouts. The original
+  serializer matches ten compiled translator members. Fresh and
+  saved DOF registration match six real ARM and Thumb sites.
+  `cpu/dtrace-usdt-grouped-declarations.5Xb7Ph/verification.json`
+
+- [x] Match ordinary reordered DTrace integer specifiers.
+  Fifty-two ordinary source spellings retain the original canonical
+  CTF names and widths. The four-byte typedef and the three verified
+  member offsets in an eight-byte struct agree with stock. Three
+  serialized translator members and four real ARM and Thumb patch
+  sites match through fresh and saved DOF registration.
+  `cpu/dtrace-usdt-integer-specifiers.pK5pXL/verification.json`
+
+- [x] Link grouped typedefs from native DTrace source and saved DOF.
+  Aliases share the declared base and keep their individual scalar,
+  pointer and array layers. An earlier alias is available in a later
+  bound in the same declaration. The original compiler and CTF
+  checks verify eight aliases, two array shapes and four struct offsets.
+  Three serialized translator members and six real ARM and Thumb
+  registration sites match.
+  `cpu/dtrace-usdt-grouped-typedefs.IL85qa/verification.json`
+
+- [x] Link grouped typedefs with inline CTF definitions.
+  Named and anonymous structs, unions and enums share their own
+  nominal type across grouped aliases. Stock checks verify six
+  definitions and 18 aliases, including independent pointer types
+  whose raw displayed names coincide. The linker still refuses
+  ambiguous raw bindings. Six translator members and ten real ARM
+  and Thumb call sites match fresh and saved DOF registration.
+  `cpu/dtrace-usdt-inline-typedef-groups.ILmKjj/verification.json`
+  Both native registration modes also run on `memoryhunter`. Each
+  exposes all ten expected ARM and Thumb descriptors, including the
+  anonymous pointer spellings and array bounds. A separately compiled
+  D consumer evaluates both `xlate` members at each of six fired sites.
+  Its 12 rows per variant match the expected raw arguments and
+  translated values, with zero errors and drops. CP confirms power off.
+  `live-inline-typedef-usdt.xamYaS/verification-live.json`
+  Re-linking the same inputs with the current linker reproduces all
+  six retained ARM, Thumb and registration objects byte for byte.
+  `offline-parity-legacy-pft.AYRzU1/prior-live-link-reproduction.json`
+
+- [x] Link named nested struct and union members in USDT aggregates.
+  The linker publishes completed inner tags and preserves nested
+  array and pointer declarators. Original CTF verifies four layouts
+  and 12 member offsets. Five translator members and six live-capable
+  ARM and Thumb call sites match fresh and saved DOF registration.
+  `cpu/dtrace-usdt-nested-named-aggregates.ZLcLhl/verification.json`
+
+- [x] Link anonymous inline struct and union member groups.
+  Mixed objects, pointers and fixed arrays retain their own member
+  layout and anonymous CTF identity. The original checks match five
+  layouts, 18 offsets and five serialized translator members. Fresh
+  and saved DOF registration match four real ARM and Thumb sites.
+  `cpu/dtrace-usdt-anonymous-member-groups.rTQ9Zl/verification.json`
+
+- [x] Link inline enum definitions shared by aggregate members.
+  Named and anonymous enum groups support scalar, pointer and fixed
+  array declarators with their native CTF identities. Original checks
+  cover four identities, 17 offsets and four array shapes. Nine
+  serialized translator members and six real ARM and Thumb sites
+  match fresh and saved DOF registration.
+  `cpu/dtrace-usdt-inline-enum-member-groups.IjX1VR/verification.json`
+
+- [x] Link qualified inline definitions and single derived typedefs.
+  Prefix and suffix qualifiers on inline struct, union and enum
+  definitions preserve CTF type identity. A single pointer or fixed
+  array typedef retains its native name and size. Nineteen detached
+  positive controls, two invalid controls and five original translator
+  members agree. Fresh source and saved DOF yield identical registration
+  and object patches at four ARM and Thumb sites.
+  `cpu/dtrace-usdt-qualified-derived-types.siaz4h/verification.json`
+  A single DevKit boot verifies the fresh-source static and saved-DOF
+  dynamic fixtures. Each launch registers 22 matching argument descriptors
+  across four ARM and Thumb sites and emits eight expected PID-bound events.
+  The diagnostic runs report zero errors, drops or library faults. The CP
+  confirms the kit is off.
+  `offline-parity-native-export.oHhkT7/qualified-live/verification-diagnostics.json`
+
+- [x] Link named function typedefs used by callback probes.
+  The compiler and native linker preserve callback aliases, pointer
+  chains, fixed pointer arrays and aggregate layout. The original
+  comparison covers six alias identities, eleven detached header cases
+  and three serialized translator members. Fresh source and saved DOF
+  agree at four ARM and Thumb sites.
+  `cpu/dtrace-usdt-layout-scout.foCKri/verification.json`
+  On the DevKit, the fresh-source static and saved-DOF dynamic
+  fixtures each register 22 matching descriptors and emit eight
+  expected events. Both ARM and Thumb sites deliver the exact callback
+  address printed by their own fixture. Both launches report zero
+  errors, drops and library faults. The CP confirms power off.
+  `live-manual-crash-report.TbHIfN/callback-live/verification-live.json`
+
+- [x] Link translators with abstract callback inputs.
+  A trailing translator parameter name can follow a complete single or
+  double function-pointer declarator. Five native compiler translator
+  members match the original serializer and pass 45 detached scalar
+  checks. Fresh and saved DOF registrations match at six real ARM and
+  Thumb probe sites. The single-word native probe ABI still applies.
+  `cpu/dtrace-usdt-source-controls.YuizqD/verification.json`
+  Fresh-source static and saved-DOF dynamic registrations each deliver
+  twelve expected DevKit events across six sites. The independently
+  compiled consumer matches all five translated members against the
+  callback and chain addresses logged by the fixture. No errors,
+  drops or library faults occur. The CP confirms power off.
+  `event/firmware-schema-revisions.VNYkX9/abstract-translator-live/verification-live.json`
+
+- [x] Link DTrace character constants in provider declarations.
+  Quoted delimiters, comment-like bytes, escapes and multibyte
+  literals use the original lexer and integer-packing rules before
+  structural parsing. Twenty-five original escape cases, five enum
+  values and four member offsets agree. Both serialized translator
+  members and 18 scalar checks match. Fresh source and saved DOF
+  produce byte-identical output at four ARM and Thumb probe sites.
+  An independent raw-DOF CLI check matches both patched objects and
+  their registration against the fresh and saved artifacts.
+  `cpu/dtrace-usdt-character-bounds.oJsJ7C/verification.json`
+  `offline-parity-native-comparison.PXuiPy/character-link-after.sha256`
+
+- [x] Link pointers to implicitly declared forward enums.
+  An ordinary pointer use or typedef can establish the incomplete
+  enum. The original CTF lookup controls verify pointer-first and
+  typedef-first naming, nested pointers, pointer arrays and the
+  refusal of a later definition. Four translator members and six
+  actual ARM and Thumb sites match. The raw registration and patched
+  objects are byte-identical between fresh source and saved DOF.
+  `cpu/dtrace-usdt-implicit-enum.J07aXj/stock-implicit.json`
+  `offline-parity-replay-registration.7LnAVI/implicit-enum-cli/verification.json`
+
+- [x] Apply the ELF-mapped mixed-ISA NOP command on `memoryhunter`.
+  The readback matches the ten-byte stock ARM, Thumb16 and Thumb32
+  plan. The mismatched ELF and a start inside Thumb-2 both leave the
+  selected bytes and their guards intact. The fixture restores the
+  original code, resumes and reports its expected result.
+  `debug/live-mixed-nop-and-pfs.3BB5Ep/verification.json`
+
+- [x] Verify macOS Target Manager map and independent unmap on
+  `memoryhunter`. The detached native mount reads the exact 16,128-byte
+  seed, rejects a duplicate map, and accepts argument-free unmap from
+  another process. The lease releases, the scratch directory is removed
+  and CP confirms power off.
+  `debug/live-mixed-nop-and-pfs.3BB5Ep/verification.json`
+
+- [x] Mount a remote DevKit directory with the macOS NFSv3 kernel client.
+  The regular and read-only mounts read the 69,376-byte seed. The writable
+  mount verifies a 138,496-byte write, exclusive create, removal, rename
+  and truncation. Independent native RDRFP retrieval matches the final
+  8,193 bytes. Both mounts release, the scratch directory is removed and
+  CP confirms graceful power-off on `memoryhunter`.
+  `network/macos-native-nfs.PKQIR2/verification.json`
+
+- [x] Verify native system-destination core dump fallback on
+  `memoryhunter`. For the same disposable PID, a selector-0 control
+  writes to `host0:`. After the scratch host refuses the output create
+  with `0x11002`, the same selector completes on `ux0:data/`. VitaOS
+  reads back the file signature and size. Linux retrieves and parses all
+  73,216 bytes, matches the process note and filename, and removes the file.
+  The public Target Manager command exports the 4,875-line report.
+  Graceful shutdown completes and CP confirms power is off.
+  `core/native-system-dump-fallback.LHHyF7/verification.json`
+
+- [x] Verify active DTrace compile-option callbacks and diagnostics.
+  The native saved consumer matches 174 reference controls across 19
+  additional option names. Both saved action encodings preserve the
+  runtime slots and consume the next record in all 348 comparisons.
+  The file-opening, allocation and unknown starting-version cases
+  remain separately bounded.
+  `cpu/dtrace-active-compiler-options.VxUA3r/verification.json`
+
+- [x] Verify active `setopt` version and preallocation outcomes. Twelve
+  stock starting versions and 25 operands match 600 record replays across
+  both action encodings. The initial version flag is applied through the
+  capture CLI. Sixteen preallocation controls match, including stock
+  halving on allocation failure, up to the portable 512 KiB bound.
+  Unsupported host CTF opens, unknown legacy state and unproved allocation
+  operands carry explicit compatibility metadata and preserve consumption.
+  `cpu/dtrace-active-stateful-options.psIHZo/verification.json`
+
+- [x] Count return-started function windows across a verified native wait.
+  Forty crossing windows over ten physical activations match the
+  original callback. The same-owner resume and recorded SVC continuation
+  prove the child and its syscall count. Ten checks use the public chart
+  command. Trace loss, missing resume ownership and scheduler-gap
+  cutoffs retain their refusals.
+  `cpu/occam-return-started-wait.Jvo9rG/verification.json`
+
+- [x] Resolve operands in all 2,639 retained instructions from 158
+  captured shader stages. The raw SGX and embedded RZR agree. The
+  native report resolves WDF and immediate EMITVERTEX, verifies
+  phase-specific LDR word spans and identifies the remaining blend
+  and explicit-LOD sample operands. The independent standalone matrix
+  now places all 3,256 instructions from 85 GXP programs as well.
+  Unsupported-pattern controls still preserve unresolved output.
+  `gpu/native-shader-final-operands.hH35Kk/verification.json`
+  `gpu/uniform-descriptor-corpus.rp4x129_/disassembly-final-coverage.json`
+
+- [x] Run current host tools and the rebuilt hardfp replay player on
+  `memoryhunter`. The drawless third scene returned all 2,088,960 reference
+  bytes. A live GDB command matched the exact ELF bytes and all four
+  pipeline rows, including the VFP-to-NEON flush. The snapshot produced a
+  native mini dump and a 4,892-line Target Manager report. Both launches
+  preserved the quoted space, empty argument, literal quote and UTF-8
+  argument. `host0:/RZRAW2123` loaded as RAW and the bare name returned
+  `0x3000a`. The wildcard touch set both timestamps to the host clock,
+  preserved creation time, and removed its scratch directory.
+  `network/remote-native-parity.Dvpah0/verification.json`
+
+- [x] Single-step a returning user-mode ARM SVC on `memoryhunter`. The
+  VitaSDK fixture's resolved delay import returns zero and stops at the
+  following instruction. After detach, the fixture exits normally.
+  `network/remote-native-parity.Dvpah0/step/verification.json`
+
+- [x] Render native shader statistics in English and Japanese. The CLI
+  matches 88 retained text reports and 704 numeric fields. It also
+  localizes modeled warning summaries and GXP version refusals.
+  `gpu/native-shader-locales.ZQgkXa/verification.json`
+
+- [x] Model direct nested shader loops and conditional derivative warnings.
+  Compare 1,364 independently enumerated graph cases and preserve the
+  nine retained loop estimates. Five derivative controls cover both
+  encodings, conditional width, a self-edge and an unresolved target.
+  `gpu/native-shader-flow-warnings.aYmmpk/verification.json`
+
+- [x] Count selected function windows that begin with a return. The
+  original reference callback agrees on 23 public chart comparisons,
+  including 399 increment calls and one recovered enclosing caller.
+  `cpu/occam-return-started-chart.6xxS1K/verification.json`
+
+- [x] Run the stock `touch PATH` operation through Target Manager and
+  its prompt. Eight original SDK controls verify basename matching,
+  directory order, quiet empty results, native refusal and the default
+  target power check. The simulated RDRFP route verifies all six timestamp
+  writes use only flags `0x30`. The standalone operation has prior live
+  evidence. `network/interactive-file-touch.pMffjw/verification.json`
+
+- [x] Verify the current hardfp replay player build and native REP reader.
+  The binary advertises VFP register arguments. The rebuilt C reader
+  accepts 62 REP outputs from the retained capture corpus, including
+  both compilations of the footerless capture, and two compilations of
+  the empty capture return the expected refusal.
+  `gpu/current-replay-offline.5J0C1a/replay-hardfp-build.log`
+  `gpu/current-replay-offline.5J0C1a/replay-corpus.json`
+
+- [x] Extend the verified selected Occam range through a following
+  marker's counted body and exact return. All 28 stock cutoffs and
+  168 function rows match. The accepted leaf accounts for 1,893 PA
+  ticks through 17 paired mapped descendants.
+  `cpu/occam-terminal-leaf-range.YHkGT0/verification.json`
+
+- [x] Inspect a saved integer pointer as a counted array with
+  `POINTER, N` in Core View. Eight stock comparisons verify signed and
+  unsigned 16-, 32-, and 64-bit views, a 120-element range, child
+  access, and the captured-memory boundary.
+  `core/saved-watch-counted-range.JMcckp/verification.json`
+
+- [x] Resolve relocated local source for saved Core View and GDB.
+  Two exact native dumps and ELFs verify seven frame documents, five
+  direct address results and four local source windows across Windows
+  and POSIX build paths.
+  `core/saved-local-source-map.4uqztn/verification.json`
+
+- [x] Resolve Core View errors with the bundled name data and optional
+  user-provided CSV. All 2,324 original `error_table.csv` rows keep their
+  numeric code, symbolic name and display ID. The native CLI verifies
+  default aliases, unknown numeric values, CSV precedence and version.
+  `core/saved-local-source-map.4uqztn/error-table-verification.json`
+
+- [x] Build and run DTrace with a native DIF/DOF library. Verify the
+  compiler and formatter together, including source and saved-DOF
+  linking of VitaSDK ARM and Thumb probe objects. The combined option
+  work matches 29 reference setter controls and all 27 forwarded
+  profiling options. The fresh linked suite passes 210 tests.
+  `cpu/dtrace-option-phases.X43R4a/verification.json`
+
+- [x] Analyze Cortex-A9 pipeline timing with the native decoder.
+  Compare 132 retained annotations, 3,020 isolated instruction cases,
+  and 6,796 mixed-program annotations. The standalone command and
+  simulated GDB read route share the timing model.
+  `debug/native-a9-pipeline.5wy4sK/verification.json`
+
+- [x] Match wide histogram rounding in saved and linked output.
+  Verify 256 saved tables and 1,024 linked comparisons in plain,
+  buffered and per-CPU modes.
+  `cpu/dtrace-x87-histograms.ULk148/verification.json`
+
+- [x] Add collapsed function and marker charts and bound six ULT yields
+  plus 12 related returns from proved scheduler and hardware stamps.
+  Exact and masked maps preserve all other history fields.
+  `cpu/pft-ult-owned-prefix-bounds.hSmH4l/verification.json`
+  `cpu/occam-collapsed-chart.GH7Q6n/verification.json`
+
+- [x] Verify returning user-mode ARM and Thumb SVC steps and read-only
+  mixed-ISA plans. Native faults and exits remain visible. Saved code
+  and exact ELF yield the verified 4-, 6- and 10-byte plans.
+  `debug/arm-thumb-returning-svc.JTmoOp/verification.json`
+  `debug/captured-mixed-nop-plan.vNAr6c/verification.json`
+
+- [x] Verify composable saved Watch formats, frame-local bounds,
+  explicit C++ overload signatures, and secondary and virtual bases.
+  `core/saved-watch-composable.dFRI8w/verification.json`
+  `core/saved-watch-cpp-bases.dD99hk/verification.json`
+
+- [x] Group an unqualified C++ function name when GDB finds unambiguous
+  candidates in one saved ELF. The detached stock formatter verifies two
+  group labels, six provider-order permutations and 12 indexed child-model
+  cases. Real GDB verifies both typed children in the saved C++ fixture.
+  Cross-ELF enumeration, native symbol-reader ordering and aggregate type
+  text still need paired stock results.
+  `core/saved-watch-overload-group.iqTSzQ/{stock-detached,gnu-gdb}.json`
+
+- [x] Match saved heap diagnostics in each mode. Three command paths
+  produce 180 exact results over 60 retained outputs. Saved and simulated
+  live mspace selections share parsing and available memory bounds.
+  `core/saved-heap-first-error-batch.vUTQbz/verification.json`
+
+- [x] Verify Target Manager connection and owner lifecycle callbacks.
+  Three simulated units check ordered connect records, scoped
+  disconnects and forced-off events, independently released observers,
+  and continued CP delivery to another subscriber.
+  `network/monitor-owner-lifecycle.OmE2Mq/verification.json`
+  `network/monitor-owner-lifecycle.OmE2Mq/prompt-verification.json`
+
+- [x] Analyze shaders without a host binary engine. Match ten GXP
+  source profiles, 78 standalone metric tuples, 704 instruction fields
+  and nine observed loop pairs. Resolve 158 stages across matching
+  SGX and RZR captures. The inventory tracks model and text limits.
+  `gpu/native-shader-analysis.0ReSlf/verification.json`
+
+- [x] Correct linked DTrace `lquantize` labels for repeated and padded
+  NUL-separated tables. The ordered typed callback stream identifies
+  which tables were printed by `printa()`. All 64 actual tables in 32
+  saved plain outputs match stock bytes.
+  `cpu/dtrace-lquantize-complete-stream.S3K4OS/verification.json`
+
+- [x] Dispatch `update`, `recover-cp`, and `update-cp` from the Target
+  Manager CLI and prompt. Ten original SDK controls verify input files,
+  target selection, busy refusal and dispatch. Two portable prompt
+  controls and simulated backends verify selection and CPID checks.
+  Firmware installation still needs a DevKit run.
+  `network/interactive-firmware-update.lSwmok/verification.json`
+
+- [x] Report saved thread stack usage and export the recorded active stack.
+  The SDK reader agrees on usage and stack bounds in three native dumps.
+  Independent ELF memory extraction matches all 23 exports.
+  `core/saved-native-stack-export.Rx9uhh/verification.json`
+
+- [x] Import a saved, successfully compiled translator DOF when linking
+  native USDT objects. Two SDK fixtures reproduce 18 and 20 loadable
+  sections byte for byte, plus the patched ARM/Thumb section data and
+  probe-address relocations. The normal native source-to-link CLI
+  produces the same objects for the scalar arithmetic fixture.
+  `cpu/dtrace-usdt-saved-translator-dof.avnw3E/verification.json`
+  `cpu/dtrace-usdt-saved-translator-dof.avnw3E/source-to-link.json`
+
+- [x] Resolve DTrace address records inside known module ranges when
+  the supplied map has no covering function. Six original SDK kernel
+  printer controls and retained process maps verify module names and
+  process scoping. Raw addresses remain in the JSON records.
+  `cpu/dtrace-json-address-display.sPwca2/verification.json`
+
+- [x] Allow the stock argument-free `unmap` across separate Target
+  Manager invocations. A real inherited POSIX lease survives the
+  starting CLI and prevents a duplicate map. Separate CLI invocations
+  test simulated host unmount, busy retry and mount identity checks.
+  `network/pfs-map-cross-process.JLxi2D/verification.json`
+
+- [x] Preserve stock syscall and interrupt counters in verified
+  selected Occam ranges. Fifty-one cutoffs and 299 function rows
+  match the original SDK consumer, including pending syscall
+  entries and the stock handling of nested IRQs.
+  `cpu/occam-range-native-counters.8AylsR/verification.json`
+  Repeated and terminal ranges match 57 additional cutoffs and 286
+  function rows, including the final clock getter's syscall entry and
+  the following marker entry.
+  `cpu/occam-repeated-range-counters.LBkPHj/verification.json`
+
+- [x] Resolve saved coredump device owners to recorded process,
+  application and budget rows. Eight originals match the SDK note
+  reader, with 96 resolved owners, 40 unresolved entries and
+  separate application and process budget IDs.
+  `core/saved-device-owner-report.FaLvb5/verification.json`
+
+- [x] Rank wide saved DTrace histograms when native keys, layouts
+  or exact raw ties determine the order. The original SDK and
+  linked replay match singleton `printa()`, final ordering and
+  ranked truncation. The linked signed-hash difference is recorded
+  independently.
+  `cpu/dtrace-key-hash-rank-replay.pBxZnz/verification.json`
+
+- [x] Preserve eight-byte scalar locals in validated compiler-imported
+  USDT translator members. The SDK writer matches the local variable
+  tables and instructions in the signed and unsigned fixtures.
+  The installed Oracle backend sometimes exits during cleanup after
+  writing temporary DOF. The linker rejects failed compiler runs.
+  `cpu/dtrace-usdt-wide-locals.Rr9c1k/verification.json`
+
+- [x] Start and release PFS mounts through Target Manager. Nine original
+  managed controls verify map and unmap dispatch, including the default
+  wake flag and case-insensitive `nopoweron`. Simulated host helpers
+  verify background readiness, prompt cleanup and retry after a busy
+  unmount on the portable mountpoint route.
+  `network/interactive-pfs-map.9s36a2/verification.json`
+
+- [x] Reproduce stock Occam function ranges in the three-rate transition.
+  Twenty-one cutoffs and 179 function rows match the SDK consumer. The
+  exact enclosing return reports 70 calls, 4,934,991 active PA ticks and
+  5,299,446 scheduled ticks.
+  `cpu/occam-three-rate-range.5XzT3s/verification.json`
+
+- [x] Report saved waits with SDK typed detail and recorded object
+  membership. Three native snapshots match the stock mechanisms for
+  23 threads and 19 memberships across ten object-note families.
+  `core/saved-thread-wait-report.1NLtkT/verification.json`
+
+- [x] Merge formatter-free DTrace compound numeric keys from their
+  physical offsets and widths. Ten original SDK controls and two
+  compiled trace replays verify raw padding and alias decisions.
+  The linked byte hash differs from stock in two signed-padding cases.
+  `cpu/dtrace-agg-compound-keys.DjqmRv/verification.json`
+
+- [x] Import eight-byte integer USDT translator member results from a
+  validated compiler DOF. The original SDK import and export writers,
+  ARM/Thumb link fixtures, and detached consumers agree on the two
+  wide result types, member instructions, and preserved constants.
+  Native by-value probe arguments retain the one-word ABI boundary.
+  `cpu/dtrace-usdt-wide-results.1Br2Ug/verification.json`
+
+- [x] Register a custom protocol through Target Manager. Original SDK
+  controls verify decimal and hexadecimal IDs, target selection and the
+  callback text. Real local owner hosts and a simulated relay verify
+  default and named prompt routes, keypress release and refusal when
+  another session already owns the protocol. `protocol-info` reads that
+  owner's registration from the saved registry route.
+  `network/interactive-protocol-register.k1AhiO/verification.json`
+
+- [x] Correct linked `lquantize()` labels in plain output containing an
+  embedded NUL when the complete typed table has one exact byte match.
+  Sixteen before-and-after contexts and all prior non-NUL controls
+  verify label-only changes, raw counts, and per-CPU results.
+  `cpu/dtrace-lquantize-nul.zfZN85/verification.json`
+
+- [x] Link stock pointer and aliased translator outputs for one-word
+  native USDT inputs. Three ARM/Thumb provider cases share one underlying
+  translator and preserve their declared result types. Static and
+  dynamic consumer compilation verifies both member access forms.
+  `cpu/dtrace-usdt-pointer-translator.kwdIAl/verification.json`
+
+- [x] Reconstruct the complete stock clock-phase parent hierarchy
+  when captured register links, child returns and syscall timers
+  account for every scheduler gap. Original PAMP and SDK XML/SQLite
+  agree on 70 calls, 15 syscalls, five IRQs and 4,934,991 inclusive
+  PA ticks for `probe_transition`.
+  `cpu/pft-parent-phase-scout.ziNSBQ/verification.json`
+
+- [x] Report saved process and thread stop reasons using the stock
+  SDK note readers and getters. Eleven original processes, 23
+  original threads and 26 controlled saved thread records verify
+  numeric codes, GPU normalization, detail and default attributes.
+  `core/saved-native-stop-properties.HDlbO2/verification.json`
+
+- [x] Dispatch stock `record`, `recordex`, and `playback` through Target
+  Manager. Nine original property and selector controls match. A
+  two-owner production loopback records and plays a legacy standard
+  stream and an extended prompt file with the original pad and touch
+  records. Both record modes acknowledge native STOP on Ctrl-C.
+  `controller/target-manager-stream-commands.M4Dx1c/verification.json`
+
+- [x] Correct the linked formatter's normalized `lquantize()` underflow
+  labels. Twenty-three tables match the SDK, including keyless, joined,
+  formatted, final and per-CPU output. The plain stream preserves its
+  bytes when an embedded NUL prevents callback alignment. Buffered
+  labels are still corrected in that case.
+  `cpu/dtrace-linked-lquantize-underflow.zoBU62/verification.json`
+
+- [x] Apply the SDK `, su` format to wide scalars and signed or
+  intrinsic `wchar_t` pointers and arrays. Original saved bytes
+  verify 24 scalar and 36 pointer/array configurations, with
+  indexed and paged reads.
+  `core/saved-watch-explicit-wchar.lzhfBN/verification.json`
+
+- [x] Match stock USDT translator binding for single-word integer and
+  enum inputs. Resolve source typedefs, respect first compatible
+  declaration order and allow a later translator to serve an earlier
+  provider. Nine original SDK lookups and three ARM/Thumb fixtures
+  verify selections and emitted member DIF.
+  `cpu/dtrace-usdt-translator-binding.6wwYD6/verification.json`
+
+- [x] Attribute the 48 captured leaf invocations through a Thumb
+  register link in the three-rate workload. Three stock XML and SQLite
+  totals match the optional PFT projection. One counted IRQ is verified
+  against hardware endpoints separately from measured active cycles.
+  `cpu/pft-logical-active-scout.PsEx8U/register-verification.json`
+
+- [x] Stream native progress for `pkg-install`, `pkg-uninstall`, and
+  `sd-install` while preserving their JSON completion reports.
+  A two-owner production loopback verifies four native LOADP requests
+  and sees progress before completion. Three original SDK handlers
+  reproduce the console progress, including repeated phases and the
+  quiet uninstall stop.
+  `network/title-progress-stream.5yuoN9/verification.json`
+
+- [x] Decode SDK distribution bars from saved DTrace histograms.
+  The original DLL and linked renderer match 78 stable bar and count
+  rows across 21 tables. Two precision-dependent bars retain their raw
+  counts and an unresolved display value. Linked normalized
+  `lquantize()` underflow labels still differ from the SDK.
+  `cpu/dtrace-next-stored-output.zTijii/verification.json`
+
+- [x] Emit the five SDK USDT provider stability attributes in raw
+  DOF and registration ELF. Two distinct providers match all ten
+  words in the original SDK memory and detached compiler output.
+  ARM and Thumb fixtures match the call patches and relocations.
+  `cpu/dtrace-usdt-provider-attributes.6F2pX9/verification.json`
+
+- [x] Apply the selected saved frame context to explicit SDK Watch
+  formats. Six numeric and six memory results match stock on the
+  original dump and ELF. The decoded Thumb PC also agrees with the
+  literal-address source lookup.
+  `core/saved-watch-explicit-expression-context.i0Uc8S/verification.json`
+
+- [x] Infer active PA time at witnessed syscall boundaries when
+  hardware intervals independently calibrate the owning slices.
+  Two original captures verify six active fragments and 33
+  calibration comparisons. The stock hierarchy projections are
+  checked separately against the SDK tables.
+  `cpu/pft-independent-interruption.lG9lC0/verification.json`
+
+- [x] Route stock `sd-format` through the Target Manager prompt.
+  Fourteen original managed cases and two production loopback owners
+  verify scope flags, default and named selection, native LOADP bytes,
+  progress output, and errors. The firmware endpoint is simulated.
+  `network/interactive-sd-format.KeAZzk/verification.json`
+
+- [x] Preserve the two native title-tool completion words separately
+  and use the first for command success, as the stock package, save-data
+  and pairing paths do. The shared CP relay also forwards DualShock 4
+  progress and completion to the selected LOADP owner.
+  `network/interactive-sd-format.KeAZzk/verification.json`
+  and `network/package-batch-completion.iR6AbM/stock-package-batch-completion.md`
+
+- [x] Preserve repeated and retyped views of a native USDT argument.
+  The original SDK CTF path and Linux compiler match the named map
+  `[0,2,0,1]` across ARM and Thumb link fixtures. Explicit empty and
+  `void` output prototypes retain zero typed outputs.
+  `cpu/dtrace-usdt-argument-views.Y2qngP/verification.json`
+
+- [x] Preserve structured joined DTrace output when the sort order is
+  already determined by the key, record offsets or an earlier column.
+  Forty-five stable joins match the original SDK across two x87
+  precision modes and the linked formatter. Keep raw output when a
+  required histogram comparison depends on precision.
+  `cpu/dtrace-json-join-rank-boundaries.eUhJ2f/verification.json`
+
+- [x] Format named Watch enums with the stock `, en` suffix. Twenty-eight
+  saved results match the native formatter for names, composite aliases,
+  residual mask bits and unknown values.
+  `core/saved-watch-enum-names.4UAfy2/verification.json`
+
+- [x] Bound elapsed PA time across captured ULT waits and migrations
+  when both endpoints have native hardware stamps inside their own
+  scheduler runs. Two independent archives verify 38 new ranges and
+  retain the measured active cycles and existing dual-ULT output.
+  `cpu/pft-cross-epoch-scout.qLs2cZ/verification.json`
+
+- [x] Route stock `pair`, `pair-ds3`, and `pair-ds4` commands to the
+  selected registered DevKit. Seven compiled stock controls compare
+  selection, power refusal, progress text, and both completion words.
+  Two production loopback owners verify native LOADP/DCMP dispatch and
+  the prompt. Successful physical pairing remains pending.
+  `controller/target-manager-pairing.TgZDCz/verification.json`
+
+- [x] Join compatible variable-width DTrace aggregation keys in
+  formatter-free `printa()`. Ninety-one original SDK joins and
+  sixteen captured descriptor replays verify the structured rows.
+  Keep raw output when a native sort rotation gives a synthesized cell
+  a different variable ID.
+  `cpu/dtrace-json-mixed-width-joins.g6ipEq/verification.json`
+
+- [x] Link opaque USDT handles, pointer typedef chains, and indirect
+  pointers as single ILP32 slots. Stock CTF names, named argument maps,
+  ARM/Thumb call patches, and two registration relocations match the
+  fixtures.
+  `cpu/dtrace-usdt-opaque-handles.cp9dT2/verification.json`
+
+- [x] Validate USDT pointer compatibility and registration for one-word
+  pointer views, including pointers to floating-point types. The detached
+  stock checks cover eight accepted and five refused pairs. Four ARM/Thumb
+  registrations and all loadable sections in the two retained translator
+  fixtures match their references.
+  `cpu/dtrace-usdt-pointer-views.HJlTyk/{stock-pointer-compatibility,registration-verification,retained-translator-verification}.json`
+
+- [x] Run typed USDT pointer views on `memoryhunter` using an independently
+  built VitaSDK fixture and native Linux capture DOF. Both linker modes
+  produce the same registration and ELF. Separate launches emit 16
+  ARM and Thumb probe events with 48 pointers matching the fixture's
+  logged addresses. All four native probe reports reproduce the three
+  declared type pairs and both captures report zero errors and drops.
+  The CP confirms off after the graceful request times out and force-off
+  succeeds.
+  `cpu/dtrace-native-pointer-live.4A053c/verification.json`
+
+- [x] Verify qualified pointers, literal array declarations and callback
+  pointers through the native USDT linker. Ten stock CTF and resolver
+  controls and eight registrations agree offline. On memoryhunter the
+  VitaSDK fixture emits 24 ARM and Thumb events. Its 78 declared pointer
+  values and all 26 native argument descriptors match, with zero errors
+  and drops. The capture also shows that an undeclared raw slot in an
+  identity map can report a register value. Both fixture cleanup and CP
+  off are confirmed.
+  `cpu/dtrace-usdt-declarators.Jts34V/combined-witness-verification.json`
+  `cpu/dtrace-declarators-live.lfNTiE/verification.json`
+
+- [x] Match return-started Occam counter charts across two closed waits
+  and a complete inline syscall. The original callbacks match 80 saved
+  controls and eight public CLI results. A wait that resumed before the
+  left cutoff contributes its selected return and leaves its syscall
+  outside the count. Missing scheduler ownership, trace loss and an
+  unfinished inline timer preserve the explicit unsupported result.
+  `cpu/occam-return-started-multiwait.wTQsYS/{verification,single-wait-regression}.json`
+
+- [x] Match return-started Occam counter charts over verified IRQ
+  handlers. Sixteen original callback comparisons and eight CLI checks
+  cover two retained traces, including a counted I-sync restart within
+  an inline handler and an IRQ crossing a scheduler boundary. Trace
+  loss, a mismatched continuation and missing resume ownership are refused.
+  `cpu/occam-return-started-irq.hGKx44/verification.json`
+
+- [x] Compare English and Japanese shader diagnostics with the original
+  executable and buffer API. Forty CLI outcomes and all 18 buffer outcomes
+  match. The reference accepts GXP 1.4 and 1.5 and rejects the tested wrong
+  magic, versions and reserved USSE fields. Both locales match emitted
+  warning text and the nonfatal SDB load and parse paths. The original
+  analysis detects a conditional derivative in an authored GXP control.
+  Two additional comparisons record the Linux tool's existing acceptance
+  of multiple inputs.
+  `gpu/native-shader-diagnostics.91zs1M/{cli,dll}-verification.json`
+
+- [x] Match ShaderPerf loop starts, alternate costs and total cycles
+  across 128 additional direct-branch controls, including crossing and
+  interior-entry loops, and seven standalone relative linked-leaf calls.
+  No-terminal controls retain their matching loop output and report an
+  unknown total. Unmapped absolute targets remain unresolved.
+  `gpu/native-shader-general-flow.uXepDa/{flow-verification,small-corpus}.json`
+
+- [x] Match the empty aggregate type name in saved C++ overload groups.
+  The original type-only view displays the same group with zero children.
+  GNU GDB verifies the portable `var` and `stack evaluate` routes. A
+  dual-ELF control establishes that GDB and the original symbol reader
+  can visit candidates in different orders. Cross-ELF comparisons
+  still need a paired native dump and exact C++ executables.
+  `core/saved-watch-overload-type.fNjiN3/verification.json`
+
+- [x] Verify the portable Target Manager error catalog. Empty-environment
+  CLI checks cover 406 known results and the signed and unknown controls
+  in each locale. Preserve 411 aliases. The catalog has independent
+  English and Japanese descriptions for 405 results and a labeled symbol
+  for the one original identifier-only result. A Core View test retains
+  support for an explicitly supplied error table.
+  `network/tm-local-error-descriptions.7MSQLF/{verification,stock-ida}.json`
+
+- [x] Pair freshly authored Mirror's Edge PFT archives with the original
+  PAMP bytes. All 1,412 slices in three native captures match, including
+  one unknown-stop run and three slices that begin at an in-run I-sync.
+  Both readers use the recorded scheduler bounds. The analyzer completes
+  430 of 431 calls at the audited RenderNode comparison site and matches
+  18 masked leaf returns against the exact code, including parent,
+  return offset and measured cycles. Unproved parent handoffs retain
+  their incomplete state. Confirm fixture exit and CP off.
+  `cpu/mirror-pft-ancestry-repeat.soTtSE/verification.json`
+
+- [x] Match nested ShaderPerf relative-call timing and loop fields. All
+  26 original comparisons agree at depths two through four, including
+  a loop reached only in a deeper callee. Exact saved/restored link
+  registers witness the nested return path. Unknown targets and other
+  register-save layouts still report an unresolved result.
+  `gpu/native-shader-nested-links.ZinLnv/verification.json`
+
+- [x] Report the running portable Target Manager relay's identity and
+  the client identity separately. A native protocol greeting stays in
+  a separate field. IDA confirms that the stock build tuples come from
+  the automation DLL and local daemon. The portable report uses the
+  component names and entry-point digests for this unversioned checkout.
+  `network/tm-portable-interface-metadata.Y5Gkqy/verification.json`
+
+- [x] Expose four-word versions for the portable Target Manager client and
+  running relay. The two original getters and the server response codec
+  verify major, minor, patch and build, including full-width word controls.
+  Eight original null-output calls and one server failure leave output
+  words intact. Version queries over localhost retain the relay's own
+  build and the separate TCP greeting. The portable component starts at
+  0.1.0.0.
+  `network/tm-product-version.damVLO/verification.json`
+
+- [x] Verify the portable core dump path from a simulated `sd0:` completion.
+  Two original destination selector cases fall back from the configured
+  host directory or host root to `sd0:`. The portable file client copies
+  all 70,960 retained core bytes in two reads, preserves the saved process
+  identity, and leaves no file if the target refuses the open. Native
+  acceptance still requires readable mounted media. The guide's onboard
+  Settings copy applies to PTEL-2000 TestKit hardware.
+  `core/sd0-dump-readback.rUib2K/verification.json`
+
+- [x] Link USDT constant-expression array bounds and nested callback
+  declarators. The stock checks cover 28 folding outcomes, 26 compiler
+  bounds and 14 canonical type cases. The native VitaSDK fixture
+  registers ten ARM and Thumb sites on memoryhunter. All 30 probe
+  events, 96 declared pointer values and 32 argument descriptors match.
+  `cpu/dtrace-usdt-declarator-bounds.OGaByh/combined-witness-verification.json`
+  `cpu/dtrace-native-bounds-and-options.kfcjyE/retrieved/verification.json`
+
+- [x] Capture active DTrace version and preallocation records on the
+  remote DevKit. The known initial version accepts a lowering. The
+  legacy capture reports that same action as indeterminate. Both runs
+  diagnose the next conflicting increase, accept 4 KiB of preallocation,
+  and consume the following trace record and exit with zero native
+  capture errors or drops. Diagnostics preserve the one host library
+  fault in each result. Confirm power off.
+  `cpu/dtrace-native-bounds-and-options.kfcjyE/retry/retrieved/verification.json`
+
+- [x] Capture three native C++ Watch fixtures on memoryhunter. The
+  main-only and two opposite peer registration orders retain the exact
+  loaded fingerprints and all expected parked threads in the mini dumps.
+  Each dump matches the launch PID, and all snapshots resume and clean
+  up their fixture. The capture kit is off.
+  `cpu/dtrace-native-bounds-and-options.kfcjyE/cpp/verification.json`
+
+- [x] Load relocated peer symbols from the two genuine C++ mini dumps.
+  The viewer now emits one valid GDB `add-symbol-file` command per
+  relocated ELF. GDB 15.1 resolves four explicit peer signatures into
+  the expected executable segments across the opposing load orders.
+  `cpu/dtrace-native-bounds-and-options.kfcjyE/cpp/relocated-symbol-verification.json`
+
+- [x] Recover saved C++ frames through the recorded wait wrappers. The
+  viewer checks captured ARM unwind descriptors and stack bounds before
+  supplying the exact frame transitions to GNU GDB. Seven anchor
+  frames and all seven typed locals match across the three native dumps.
+  The controls leave captured registers and memory intact. Bare
+  multi-module overload queries still encounter uncaptured code.
+  `core/saved-watch-overload-device-fixture.iQG7ee/capture-gnu-{m,ab,ba}.json`
+
+- [x] Preserve non-default ARM trace periods during RZR authorship.
+  Original DevKit PAMP replies establish the settings. The capture with
+  timestamp period 16,383 preserves all 448 PFT segments and decodes
+  15,773 timestamps. The 1,200-counter-period capture preserves all
+  85 sampled addresses and 81,631 hits. Manifest, footer and explicit
+  input routes preserve the recorded fields and reject a conflict.
+  `cpu/pamp-period-archive.bZUmtW/verification.json`
+
+- [x] Generate a Vita USDT header with the native Linux compiler. The
+  retained header matches the reference after line-ending normalization.
+  Four ARM and Thumb caller controls match their stock instructions and
+  relocations. `NDTRACE` removes the probe references and argument evaluation.
+  `cpu/dtrace-primary-and-vita-header.QAlHo5/vita-header-verification.json`
+
+- [x] Recover saved Watch function addresses and types from symbol
+  metadata. The three genuine C++ mini dumps verify 76 explicit-signature
+  queries with absent instruction bytes, in application and kernel frames.
+  The six bare multi-module lookups now report GDB's concrete selection.
+  The detached original ordering controls use supplied symbol candidates
+  and registration completions.
+  `core/saved-watch-overload-device-fixture.iQG7ee/function-metadata-{m,ab,ba}.json`
+
+- [x] Verify timing in relocated captured shader stages. A real vertex
+  phase chain at GPU address `0x3c001000` now reports 12 cycles, matching
+  the original. All eight unique captured stages agree. The published
+  draw inspector matches 38 stage-local linked calls for both relative
+  and captured absolute encodings against the original relative form.
+  The timing model leaves targets in a different stage unresolved.
+  `gpu/native-shader-captured-relocation.3cUnAb/{comparison,cli-verification}.json`
+
+- [x] Analyze captured absolute calls with recorded scheduling flags.
+  NOSCHED and SKIPINV preserve the local target and match 96 original
+  equivalent relative-call timing controls. The captured CLI reports
+  matching costs and loops for 152 draws. Another 152 draws retain
+  their out-of-stage refusal. Four native ARM relocator comparisons
+  preserve both flags and the matching relocated address.
+  `gpu/captured-call-scheduling.6Xz7LE/{timing-after,capture-verification}.json`
+
+- [x] Preserve observed active prefixes when a PFT invocation loses its
+  continuation after an IRQ. Four original packet and scheduler controls
+  measure 51, 624, 97 and 240 cycles. The fresh Mirror's Edge comparator
+  remains incomplete. Its expected game resume is absent before the trace
+  reaches the independently paired wrapper syscall. All prior fields in
+  169,162 compared records agree.
+  `cpu/mirror-normal-handoff.p4Ee2B/verification.json`
+
+- [x] Compare native C++ candidate visibility on the three genuine
+  dumps. The original DWARF parser and registry use the exact fixture
+  symbol images in 37 detached lookup cases. All six signatures are
+  visible across the three registered providers. The original selects
+  the active provider first, then follows provider registration order.
+  The detached tests supply registration order. The original Core View
+  COM launch and symbol completion events still determine its default.
+  `core/saved-watch-overload-device-fixture.iQG7ee/native-dwarf-final-verification.json`
+
+- [x] Match ShaderPerf conditional derivative and memory warnings on
+  crossing graphs, interior entries and linked blocks. All 44 original
+  comparisons agree across standalone and captured modes. The saved SGX
+  control also matches warning presence and instruction counts on 40
+  draw reports. The memory test counts stored primary instructions.
+  The derivative result stays unresolved when a reachable target is unknown.
+  `gpu/native-shader-cfg-warnings.z7rKhB/{comparison,capture-cli}.json`
+
+- [x] Verify wide integer USDT metadata and register delivery. The
+  explicit raw-word link mode preserves native declaration metadata.
+  Four ARM/Thumb sites on memoryhunter match 16 events, 64 defined raw
+  observations and ten formal descriptors. A leading 64-bit formal
+  occupies R0/R1 and the following scalar occupies R2. With one leading
+  word the 64-bit halves occupy R2/R3 and the following stack argument
+  is unavailable. Both layouts return zero for `arg4`. Confirm power off.
+  `cpu/dtrace-usdt-register-abi.pt8P0p/abi-boundary-verification.json`
+  `cpu/dtrace-wide-register-live.z5nRSz/verification.json`
+
+- [x] Match dependent texture counts on resolved shader graphs. All
+  30 original standalone and captured comparisons agree. Seven published
+  draw reports match the authored crossing control. On an accepted
+  absolute branch with a destination outside the recorded stage, the
+  original counts the lexical SAMPLE as unconditional and the portable
+  counts remain unknown. That comparison established the difference
+  between the original static result and the address-aware result.
+  `gpu/native-shader-texture-cfg.1VfNkc/{comparison,capture-cli}.json`
+
+- [x] Report the native SDK's static texture counts alongside the
+  address-aware shader analysis. The ordinary reports reproduce the
+  original lexical result for out-of-stage BA and the original raw
+  captured nondependent default. The standalone entry field uses an
+  instruction index. The reference matches 78 retained GXP reports,
+  eight captured stages and 35 draw reports, plus directed branch and
+  label cases.
+  `gpu/native-shader-stock-texture.eKU1L5/scope.json`
+
+- [x] Match the original static loop and cycle outputs in the normal
+  shader reports. The 222 comparisons cover BA and PHAS handling,
+  relative end and out-of-stream labels, and programs with no terminal
+  path. Native address-aware outputs match their previous values.
+  Retained and CLI checks cover 78 GXP files, 26 nested-call controls,
+  eight captured stages and 152 draw reports.
+  `gpu/native-shader-stock-loops.wnXNc0/scope.json`
+
+- [x] Match the original ShaderPerf warning fields and text on 96
+  standalone, source and raw captured comparisons in both languages.
+  The controls cover lexical absolute and phase flow, captured storage
+  metadata, source alignment, and the originally synthesized raw vertex
+  outputs. The original I32MAD records also verify the separate short
+  predicate, high-half selector and END bit.
+  `gpu/native-shader-stock-warnings.jOK44U/{comparison,i32mad}.json`
+
+- [x] Relocate a captured stage-local absolute shader call in REP. The
+  original exporter and prior portable compiler retain the old target
+  word in the authored SGX control. The fixed compiler emits native
+  kind 10. The portable C loader and original ARM relocation routine
+  write an identical low-20-bit target at the shifted allocation base.
+  Azahar's assembler independently reproduces both target words and the
+  unchanged relative encoding. The 32-input retained corpus has 62
+  identical loader-accepted outputs and two unchanged refusals across
+  both frame modes.
+  `gpu/replay-absolute-branch.RgqElb/{verification,azahar-crosscheck,corpus-verification}.json`
+
+- [x] Relocate absolute USSE branches to another captured shader when
+  both launches share a replay allocation and a USSE page. On a modified
+  retained SGX, both patch routines agree on the rebased destination.
+  Azahar's absolute-call encoder reproduces the original and rebased words.
+  The stock exporter leaves the original target word in the REP. A
+  branch into the adjacent program trailer is refused before output.
+  Both frame modes still preserve the 62 accepted corpus outputs.
+  `gpu/replay-cross-stage-branch.CGmlvM/{verification,azahar-crosscheck,corpus-verification}.json`
+
+- [x] Link same-page USSE programs from separate captured memory records.
+  A directed branch between two recorded PDS launches packs both code
+  ranges into one 760-byte extent. The original ARM heap accepts the
+  extent and the 16 KiB boundary. The portable loader and original patch
+  routine agree on the branch address in base and alternate-slot images.
+  Both launch offsets, the internal phase target and consecutive handles
+  are verified. The retained corpus keeps 62 byte-identical outputs.
+  `gpu/replay-linked-usse.uuXB9U/{verification,stock-heap-verification,corpus-verification}.json`
+
+- [x] Preserve the live indirect uniform address when its capture extent
+  is zero or exceeds its GPU mapping. Original firmware produced six
+  binding records and matching page marks for the static, registered,
+  removed, clipped and inclusive-end controls. On a retained SGX, the
+  stock exporter and the portable loader agree on the 4,096 backed bytes
+  for a 4,128-byte declaration. The project relocates the zero-extent
+  record when the backing page is present and refuses missing data.
+  `gpu/registered-extent-offline.IDvjAt/{firmware-verification,replay-verification}.json`
+
+- [x] Read native salvage jobs that omit scene footers. The original ARM
+  writer emitted four controlled files, including wrapped history and
+  middle or final jobs with a memory-end marker and no scene footer. The
+  original host parser and the portable inspector open those boundaries.
+  The portable compiler preserves two scenes and 79 draws in a retained
+  control with both footers omitted, producing its original REP bytes.
+  The stock exporter places the same two jobs in a single scene. Live
+  loss-path capture remains pending.
+  `gpu/salvage-writer-offline.JbugsS/{writer-verification,verification}.json`
+
+- [x] Preserve surviving jobs when the salvage writer omits a scene
+  header. Original firmware generated seven controls with unmapped
+  command streams, including separate color and render-target outputs.
+  Both readers accept the six cases with an earlier scene and refuse the
+  missing-first case. The inspector preserves the unattributed records
+  without attaching them to a neighboring scene. Each compiler reproduces
+  its own complete-capture REP for the retained 79-draw control.
+  `gpu/salvage-unmapped-jobs.0KBCUb/verification.json`
+
+- [x] Retarget stage-local absolute branches in draw-local vertex output.
+  A retained SGX with an authored terminal branch now compiles in both
+  standalone and slot-1 mode. The portable loader and the detached
+  original ARM patch routine agree on the first inserted store. Neighboring
+  draws keep the branch to the original terminal.
+  The original x86 vertex builder copies the branch word verbatim and
+  emits the other two relocations. Cross-stage branches in vertex clones
+  still require a verified return path. GPU execution remains pending.
+  `gpu/replay-vertex-absolute-branch.w6CTyx/{verification,stock-verification}.json`
+
+- [x] Preserve a vertex shader's interior PDS entry when cloning it for
+  output. An authored capture has a relative branch to code before the
+  entry and a forward branch to the terminal. Its normal, standalone
+  vertex and slot-1 images preserve the launch offset and both targets.
+  First and last draws from the jobs of 31 retained captures produce 316
+  byte-identical vertex images and the same three missing-metadata refusals.
+  `gpu/replay-vertex-absolute-branch.w6CTyx/{interior-entry-verification,retained-vertex-verification}.json`
+
+- [x] Verify I32MAD operand rendering with words from Azahar's encoder.
+  The detached original disassembler matches all 155 supported cases,
+  including signed immediates, both half-word selectors and saturation.
+  The retained source corpus changes 28 I32MAD rows across 15 shaders.
+  Each changed row matches the original decoder, including all 16 rows
+  present in the original whole-program listings. The 158 captured
+  stages still agree across SGX and GPU RZR.
+  `gpu/azahar-shader-operands.tSUIsL/{verification,retained-i32mad}.json`
+
+- [x] Decode I16MAD operands and count its repeated instruction cost.
+  Azahar-emitted words match 273 original listing results, and the one
+  newly resolved retained word matches both original listing paths.
+  Sixteen original timing controls agree across repeats 1 through 8
+  in both execution modes. Eight instruction-statistics controls agree.
+  `gpu/azahar-i16mad-operands.aZBAwX/verification.json`
+
+- [x] Expand proven `I16MAD` and `I32MAD` repeat operands. The detached
+  original matches 1,924 operand rows across 312 controls, with repeat
+  counts 1 through 8 and all 16 `SMLSI` operand-mode combinations. Four
+  standalone CLI listings match without the optional disassembler.
+  `gpu/azahar-repeated-mad.l1RnDG/verification.json`
+
+- [x] Display immediate `SMBO` operands and preserve active MAD repeat
+  state. Stock output matches 62 stored rows and 947 expanded MAD rows,
+  with all 48 base bits exercised. Five native CLI controls match. The
+  listing uses the register numbers printed by stock ShaderPerf.
+  `gpu/azahar-smbo.2gwyzo/verification.json`
+
+- [x] Decode direct `SMLSI` limit fields and carry repeat state across
+  ordinary forward relative branches. Detached comparisons match 432
+  stored `SMLSI` rows and 2,989 expanded MAD rows. The verified cases cover
+  skipped updates, matching joins and explicit overwrite after a conflicting
+  join. Ambiguous paths stay unresolved until a verified update.
+  `gpu/azahar-smlsi-flow.f2mpPb/verification.json`
+
+- [x] Decode verified secondary `I16MAD` and `I32MAD` operands. Stock
+  `sa` naming and independent repeat state match 2,186 secondary rows
+  across 509 directed controls. Nine public CLI fixtures pass. Indexed
+  destinations and unsupported secondary state remain unresolved.
+  `gpu/azahar-secondary-mad.h31wIB/verification.json`
+
+- [x] Decode verified indexed MAD operands for both USSE programs.
+  The original and portable listings agree on 998 rows across 275
+  positive controls, including both index registers, four register banks,
+  and all eight repeat counts. Ten public CLI fixtures pass.
+  `gpu/azahar-indexed-mad.VjnV9P/verification.json`
+
+- [x] Decode verified immediate addends and byte formats for MAD. All 345
+  stock controls match, covering 1,586 operand rows. Immediate literals
+  retain their original values under direct, signed and packed repeat
+  settings. Eight public CLI fixtures pass.
+  `gpu/azahar-immediate-mad.jr9cmz/verification.json`
+
+- [x] Display the verified SGX543 special-constant MAD operands. The
+  standalone original matches 3,908 rows across 940 controls, including
+  the valid 64 numeric and 44 named table entries. Repeat steps change the
+  table index. Undefined names and out-of-table indexes stay unresolved.
+  `gpu/azahar-special-mad.WCjazJ/verification.json`
+
+- [x] Render finite F16 and F32 special-table operands in single-issue
+  USSE `VMOV`. Ordinary moves cover packed halves, sparse lane masks,
+  swizzles and stock decimal rounding. All 1,758 rows across 879 stock
+  controls and 15 rows from 11 retained GXPs match. Paired SGX and RZR
+  listings gain 40 native operand rows across 158 stages.
+  `gpu/azahar-vmov-constants.qC4hvw/verification.json`
+
+- [x] Expand repeated finite constant-table `VMOV` rows. The destination
+  and source offsets use the verified stage-local SMLSI settings and
+  retain the lane mask and swizzle. Across 742 controlled GXP inputs,
+  4,794 expanded rows match stock. Fourteen fixture pairs agree with
+  and without the optional disassembler. Conditional forms, indexed
+  destinations, and ambiguous repeat state remain open.
+  `gpu/azahar-vmov-repeat.AN6kVI/verification.json`
+
+- [x] Render verified finite F16/F32 constant-table `CMOV` and `CMOV8`.
+  Mixed direct-register and table operands retain the comparison, mask,
+  swizzle and repeat state. Across 643 controlled GXP inputs, 2,079
+  original rows match, including 1,183 repeat rows. Sixteen public CLI
+  fixture pairs agree. Retained shaders contain no newly supported
+  conditional constant moves.
+  `gpu/azahar-cmov-constants.d2mFQb/verification.json`
+
+- [x] Decode indexed and immediate F16/F32 move operands. The SGX543
+  index uses a stable index register and doubled bank displacement.
+  Direct-bank immediates retain their six bits across repeat rows.
+  All 3,739 stock rows across 566 controls match, including 3,475
+  expanded rows. Two retained GXP words match three indexed source
+  lines. Nineteen public fixture pairs agree.
+  `gpu/azahar-indexed-vmov.efXqTx/verification.json`
+
+- [x] Decode direct F16/F32 moves and extended destinations. The
+  original listing matches 2,963 rows, including 1,383 repeated rows.
+  Fifty retained GXPs match 155 newly resolved rows. All 157 VMOV
+  words in the retained GXP corpus now render natively. The paired SGX
+  and RZR reports agree with 119 more native operand rows.
+  `gpu/azahar-direct-vmov.OQRVQl/verification.json`
+
+- [x] Decode integer and FX10 move types in the native USSE listing.
+  The four types preserve the verified masks, register and index
+  scaling, literal table views and immediate fields. A controlled
+  GXP corpus matches 2,137 original rows and 14 reserved encoding
+  refusals. The retained report corpus passes as a regression.
+  `gpu/azahar-integer-vmov.iAqxKn/verification.json`
+
+- [x] List register-source-marked `SMBO` for the original SGX543
+  ShaderPerf profile. Its feature flags select the four scalar base
+  fields and retain the existing SMLSI stride and selector state.
+  Controlled programs match 202 SMBO rows, 2,211 expanded rows and
+  all 72 observed resolver calls. Conflicting state remains unresolved.
+  `gpu/sgx543-marked-smbo.KJDdRp/verification.json`
+
+- [x] Render signed quiet NaNs in SGX543 move-table operands. All 64
+  records match the original table. The original formatter emits
+  `1.#QNB` or `-1.#QNB` at its five-digit precision. The portable
+  listing matches 747 rows and 1,452 NaN lanes from controlled GXPs.
+  Required out-of-table reads and conflicting repeat state stay
+  unresolved.
+  `gpu/sgx543-vmov-nan.wdFU7l/verification.json`
+
+- [x] Render verified F32 VMAD and VDP operands and repeats.
+  VMAD3/4 numeric-table sources match 1,476 stock rows and 30 retained
+  instructions. VDP3/4 table and direct sources match 2,810 stock rows
+  and all 211 retained VDP instructions. The VDP destination register
+  stays fixed across repeated rows and its displayed lane rotates.
+  The retained VDP instructions use direct source banks.
+  `gpu/azahar-vmad-f32.NdrzIr/verification.json`
+  `gpu/azahar-vdp-f32.bBfde1/verification.json`
+
+- [x] Resolve verified extended banks in the F32 vecMAD/DP listing.
+  Indexed, table and index-register destinations and indexed, table
+  and immediate sources match 3,112 controlled original rows. All 713
+  retained family-3 instructions agree. The matched SGX and RZR gain
+  80 native operands. Operations that depend on ambiguous repeat state
+  keep their unresolved fields.
+  `gpu/azahar-extended-vecmad-dp.qxupyB/verification.json`
+
+- [x] Decode verified F32 V32NMAD operands. All eight operations
+  preserve their direct, indexed and special-bank forms. Dot products
+  use the full source width. The original formatter matches 612
+  controlled rows, 638 retained words, and 77 rows from two archived
+  shader streams. This family supplies no repeat count.
+  `gpu/azahar-v32nmad.OvNYXF/verification.json`
+
+- [x] Decode verified F16 V16NMAD operands. The original formatter
+  shares masks, register banks and swizzles with V32NMAD. Its F16
+  constant operand reads four packed halves in the same table record.
+  The portable listing matches 748 controlled rows, seven retained
+  GXP words and seven capture rows. Both capture formats agree and
+  the prior F32 controls still pass.
+  `gpu/azahar-v16nmad.mRSzpC/verification.json`
+
+- [x] Decode verified F32 and F16 VMAD2 operands. Stock uses the
+  effective destination mask for the three independent source
+  swizzles. The native listing matches 886 controlled rows, 241 GXP
+  words and 120 rows from the retained capture. F16 lane-pair expansion
+  and internal masks match the repeat-independent stock decoder.
+  `gpu/azahar-vmad2.In5Gq4/verification.json`
+
+- [x] Decode the verified VCOMP widths, masks and operand banks.
+  Reciprocal, reciprocal square root, logarithm and exponent format
+  identically on 2,482 stock rows across all nine legal width pairs.
+  The original formatter agrees on 255 instructions in 37 retained
+  GXPs. All seven reserved widths produce matching refusals. The
+  paired capture reports retain their previous results.
+  `gpu/azahar-vcomp.Efzd8H/verification.json`
+
+- [x] Match SGX543 validation for opcode families `0x16` and `0x17`.
+  The fixed profile rejects form 1 of `0x16` and the reserved source
+  selectors in the other verified forms. All 128 original decoder
+  controls, 16 standalone and captured cases and 16 localized
+  refusals agree. The 78 retained GXPs and 158 paired capture stages
+  retain their acceptance.
+  `gpu/sgx543-operand-diagnostics.hZrdov/verification.json`
+
+- [x] Count verified integer MAD and ALU repeat fields in timing.
+  I32MAD and both I32MAD2 result forms now contribute every encoded
+  issue. The valid `0x16` and `0x17` forms count as ALU and use three
+  and two repeat bits respectively. All 64 directed settings match
+  stock statistics and both standalone and captured cycle estimates.
+  `gpu/sgx543-operand-diagnostics.hZrdov/{timing-after,timing-formats-after}.json`
+
+- [x] Render I32MAD2 with the original suffixes, operands and repeats.
+  All 66 words from retained GXPs and 1,680 controlled rows match.
+  The existing SOP2M correction and both archived capture views agree
+  with their prior behavior.
+  `gpu/azahar-i32mad2.aeJ3Gm/verification.json`
+
+- [x] Render stock-exact SOP2M operands using native decoding.
+  All 29 GXP words and 40 retained capture occurrences agree.
+  Directed controls match 1,344 rows. The decoder propagates the
+  per-phase format state set by `SETFC`, including the changed
+  secondary register names in two GXPs. The helper correction and
+  scoped ambiguous-bank fallbacks remain verified.
+  `gpu/sgx543-sop2m-listing.wtV19Y/verification.json`
+
+- [x] Match stock I32MAD addend validation. Selector 3 in
+  high[7:6] returns the original invalid-USSE result. The fixed
+  profile and nearby PHAS, MOE and special selectors agree across
+  432 original decoder controls. Eight primary or secondary API
+  cases and the four localized CLI refusals match.
+  `gpu/sgx543-validator-audit.Mqx6qk/verification.json`
+
+- [x] Model repeated SMP issues in ShaderPerf cost and statistics.
+  The encoded instruction contributes one texture site. Its repeated
+  issues contribute separately to memory statistics, cost and the
+  memory-ratio warning. Sixteen timing and query controls and fifteen
+  warning controls match stock in the tested modes.
+  `gpu/sgx543-validator-audit.Mqx6qk/{smp-after,smp-warnings-after}.json`
+
+- [x] Render verified SMP operands without the optional helper.
+  Native rows match all 49 retained GXP words and all 38 uses in both
+  the SGX and RZR. Directed LOD, precision, bank and repeat cases
+  match 2,632 rows. The optional helper stays compatible.
+  `gpu/sgx543-native-smp.lm5SXK/verification.json`
+
+- [x] Render verified VTST and VTSTMSK aliases, lanes, masks and
+  repeat offsets with native decoding. All 71 retained GXP uses and
+  237 uses in each capture format match the original. Another
+  3,106 stock output rows match directed controls. Extended
+  destinations and unverified packed formats retain raw words.
+  `gpu/sgx543-native-vtest.GkMv8Z/verification.json`
+
+- [x] Render native VPCK operands for all 54 supported SGX543 format
+  pairs. All 300 retained GXP words and 494 occurrences in each
+  capture format match. Another 1,113 directed cases match 3,026
+  stock rows. Unresolved operands and repeat state keep the raw word.
+  The optional helper regression is byte-identical.
+  `gpu/sgx543-native-vpck.3ALHuM/verification.json`
+
+- [x] Count repeated LD, ST, RLP, I8MAD, I8MAD2 and family 0x18
+  issues. LD and ST apply the count only when the repeat bit is set.
+  All 320 directed cases match standalone statistics and both cycle
+  estimates. Sixteen stock memory-warning controls match, and 78
+  retained GXPs and eight captured stages retain their results.
+  `gpu/sgx543-pack-load-timing.FulOWv/{memory-controls-after,extra-after,memory-warnings,retained-timing}.json`
+
+- [x] Name the retained NOP encodings in native disassembly. Thirty-two
+  original formatter controls and 31 emitted GXP lines use `nop`. The
+  portable listing identifies all 54 stored GXP words and 401 words in
+  each paired capture, including stored prologue words omitted by stock.
+  `gpu/sgx543-pack-load-timing.FulOWv/{nop-controls,nop-retained-after}.json`
+
+- [x] Render native LD and ST operands for the three address forms and
+  four element widths. The listing distinguishes fetch counts from
+  repeated issues and resolves the tested register banks and address
+  updates. All 28 GXP loads and 237 loads in each capture format match.
+  Directed load and store cases match 3,052 stock rows, and 44 refusal
+  cases preserve the fallback. The optional helper regression agrees.
+  `gpu/sgx543-native-load-store.yzFGRI/verification.json`
+
+- [x] Render the seven VBW operations with native register, immediate
+  and repeat operands. The original formatter matches all 136 retained
+  words and 163 expanded rows across 34 GXPs, plus 4,196 directed rows.
+  The helper regression stays identical. Unproved continuation and
+  operand alias cases retain the raw word.
+  `gpu/sgx543-native-vbw.a4qHvw/verification.json`
+
+- [x] Render the verified KILL form and its short predicate. All three
+  retained GXP instructions and sixteen directed predicate and
+  operand controls agree with the original formatter.
+  `gpu/sgx543-pack-load-timing.FulOWv/{discard-retained,discard-controls-after}.json`
+
+- [x] Render VDUAL with the native decoder. All 98 retained words
+  across 27 GXPs match, including 72 distinct isolated original
+  comparisons. Directed scalar and vector controls match 6,704 rows
+  and 792 refusals. The optional helper regression is identical.
+  Remaining words without separate operand rows in the retained
+  census are PHAS markers, which the report displays with phase fields.
+  `gpu/sgx543-native-vdual.1nD3sI/{verification,native-census}.json`
+
+- [x] Render RLP, I8MAD, and I8MAD2 with the native decoder.
+  RLP matches 8,984 stock rows and uses the separate predicate register
+  and its repeat offset. The two I8MAD families match 19,392 stock rows,
+  including all 4,096 tested color and alpha selector and complement
+  combinations. Nine normal CLI fixtures agree. Undefined registers
+  and ambiguous repeat or format state retain the raw word.
+  `gpu/sgx543-native-rlp.VYZZ5s/verification.json`
+  `gpu/sgx543-native-i8mad.naW2Ac/verification.json`
+
+- [x] Render native SOP2 and ordinary SOP3 operands. The original
+  matches 10,512 SOP2 and 33,608 SOP3 rows, including paired color
+  and alpha results, factor selectors, and extended register banks.
+  Ordinary GXP CLI fixtures and both optional-helper regressions
+  match. Undefined operands retain the raw word.
+  `gpu/sgx543-native-sop.DJd0zi/verification.json`
+  `gpu/sgx543-native-sop3.od69CE/verification.json`
+
+- [x] Count each encoded SOP2 repeat as one ALU issue. SOP3 operands
+  use the same short predicate and keep their single issue. Forty
+  stock standalone and captured controls agree. For alternate SOP3
+  result modes, standalone disassembly returns the original fatal
+  message and analysis-only requests still succeed. All 256 original
+  listing and analysis controls and eight public CLI controls agree.
+  `gpu/sop2-issue-counts.ClonvW/{timing-after,sop3-format-verification}.json`
+
+- [x] Render native LIMM and direct absolute branch operands. LIMM
+  matches 1,896 stock rows and four public CLI fixtures. NOSCHED
+  preserves the move count. The encoded predicate controls fallthrough
+  after END. All 128
+  standalone and capture timing controls agree. Direct BA matches
+  128 stock operands and appears in 38 captured draw listings from
+  the retained terminal-branch fixture.
+  `gpu/sgx543-native-special-alu.sUxP4Y/verification.json`
+  `gpu/limm-issue-counts.ByoHnp/{timing-after,absolute-branch-stock,absolute-branch-cli}.json`
+
+- [x] Render absolute link-save branches, returns, and link-register
+  transfers natively. Seven GXP CLI controls and the same four rows
+  across 38 captured draws match the original. The directed listing
+  proof matches 4,620 rows. Link-register transfers count as ALU
+  issues in both timing modes, with all 160 stock controls matching.
+  Predicated or noncanonical transfers retain their issue cost and
+  stay outside linked-call reconstruction.
+  `gpu/sgx543-native-call-operands.YzYYjh/verification.json`
+  `gpu/pc-link-analysis.hHpfzN/timing-after.json`
+
+- [x] Render relative calls with stock display ordinals in a
+  verified single-stage listing. Hidden controls are omitted from
+  numbering. Repeated issues advance the ordinal and co-issued
+  rows share it. All 5,188 directed rows and 83 calls across 30 GXP
+  fixtures match. A controlled SGX verifies 38 draw listings.
+  Unqualified phases and targets preserve their raw encoding.
+  `gpu/sgx543-native-special-operands.bekQwp/verification.json`
+
+- [x] Decode and time PCOEFF, PTOFF, and DEPTHF. Native operands
+  match 1,632 stock rows and 20 reserved-selector refusals. Each
+  fragment-control instruction counts as one ALU issue. Depth feedback
+  and the verified KILL variants retain their predicates and END
+  behavior even when SKIPINV is set. All 256 standalone and captured
+  timing controls and 32 KILL listing controls agree.
+  `gpu/sgx543-native-pcoeff-depthf.RY2e4z/verification.json`
+  `gpu/fragment-control-analysis.EA8ViM/{timing-after,kill-skipinv}.json`
+
+- [x] Match the stock statistics and timing for special control
+  instructions. IDF and WDF contribute neither ALU counts nor
+  stock issue cost. SETM, LOCK/RELEASE, WOP and LDR/STR contribute
+  their original ALU counts, including LDR/STR repeats. The stock
+  timing omits these hidden control instructions. All 320 standalone
+  and captured comparisons and 16 direct IR field checks agree.
+  All 78 retained GXP programs and eight unique captured stages
+  match the original model.
+  `gpu/special-control-issues.yyMIQu/{timing-after,control-register-ir}.json`
+  `gpu/special-control-issues.yyMIQu/retained-timing.json`
+
+- [x] Match ordinary and extended MOE statistics, timing and errors.
+  Ordinary MOE omits the stock issue cost. SMOA, SMR, SMBO, and IMO
+  still increment the ALU count. Accepted extended forms count one
+  issue. The standalone listing returns the original fatal message
+  for those extended forms. Analysis-only requests still succeed,
+  and native listings retain the raw word. All 108 timing and 168
+  format comparisons agree, with eight public CLI checks.
+  `gpu/moe-control-analysis.vjCYaL/{timing-after,moe-format-verification}.json`
+
+- [x] Render extended VTSTMSK destination banks across all four ALU
+  units. Indexed, direct index, secondary and defined special
+  destinations use the stock lane and repeat spelling. All 13,248
+  stock rows and 96 refusals agree. Five GXP cases and the controlled
+  38-draw SGX case match. Undefined and unproved forms stay raw.
+  `gpu/sgx543-native-mad-variants.FL0N53/verification.json`
+
+- [x] Decode verified packed VTST and VTSTMSK operands. The stock
+  six-bit register and four-bit index fields match in 12,854 rows.
+  Full special fields and verified repeat offsets remain intact.
+  Three pinned encoder GXP controls and 38 controlled SGX draws
+  match the original. Undefined registers, out-of-table constants,
+  and unproved repeat states remain raw.
+  `gpu/sgx543-native-vtst-packed.EUtI43/verification.json`
+
+- [x] Match the standalone ShaderPerf entry and fatal diagnostics.
+  Nonempty stages require a block at index zero. A relative branch can
+  supply it. The model accepts empty stages and accepted terminal entries
+  with zero path cost. Standalone statistics include stored instructions
+  outside the selected path. Both languages match across 112 original
+  entry and validation cases and eight original allocator-failure
+  controls. All 78 retained GXP cycle and statistics comparisons agree.
+  `gpu/shader-profile-controls.L0NQAo/{entry-compatibility,fatal-stock}.json`
+
+- [x] Match ShaderPerf's single-issue sampler and LOD name diagnostics.
+  The standalone SGX543 listing rejects consumed named-register
+  selectors without a profile name. Statistics and the unused LOD
+  field in default mode remain valid. Comparison with the original
+  public entry point matches 9,136 controls, including 746 listing
+  failures. The suite also verifies 64 CLI results and 20 results
+  from retained GXPs.
+  `gpu/sgx543-sample-name-diagnostics.AuvE9U/verification.json`
+
+- [x] Validate repeated sampler and LOD register names under MOE.
+  The stock-compatible listing checks each issue when the decoded MOE
+  state gives a unique register. Across 15,296 stock listing and
+  statistics cases, 3,606 expected listing failures match. Another 25
+  flow controls and 56 CLI cases cover the resolved and ambiguous paths.
+  Four branch joins yield different original results depending on the
+  worklist order and retain the portable ambiguity. The retained shader
+  and capture survey has no repeated sample instruction.
+  `gpu/sgx543-repeated-sample-diagnostics.gquFdh/verification.json`
+
+- [x] Match ShaderPerf's SDB source labels in legacy disassembly.
+  The original XML reader and formatter agree on 24 directed cases.
+  The first native CDATA preserves CRLF, UTF-8 single-character source
+  survives the byte-width test, and a known file retains its line label
+  when the text is absent. Five retained GXP/SDB pairs match all 74
+  stock comments on 72 stored instructions. The legacy listing keeps one
+  label per visible stored word and retains all raw instruction rows.
+  `gpu/shader-source-spans.BbOFID/verification.json`
+
+- [x] Apply stock source label visibility before capture translation.
+  Legacy and standalone listings follow the original omission rules
+  for the verified PHAS, WDF and EMIT controls. The five saved GXP
+  listings keep all 82 raw rows and 72 visible source labels, omitting
+  ten labels the original does not display. Structured SDB data
+  remains available. Compiled listings check the source words before
+  shifting their annotations into a uniquely mapped captured range.
+  Twenty original crop windows match 274 labels. The embedded RZR
+  fixture also matches all six original source placements across its
+  retained vertex and fragment stages.
+  `gpu/sgx543-sdb-range-audit.sOJS2T/verification.json`
+  `offline-parity-source-and-enum-tags.80ZZ5b/source-label-cli/verification.json`
+
+- [x] Recover source annotations for uniquely matching captured
+  instruction ranges. The original windowed formatter and retained
+  GXP/SDB bytes verify all 274 labels across 20 views. This restores
+  202 omitted labels. Duplicate aligned spans and partial words stay
+  unannotated. Five retained RZR CLI source-selection regressions agree.
+  `gpu/shader-exact-captured-spans.H69iV7/{verification,retained-cli}.json`
+
+- [x] Use embedded GPU RZR Cg sources in compiled draw disassembly.
+  The original indexed dispatcher confirms the stage, program and
+  ordinal on five controlled attachments. The 74-scene retained frame
+  has 368 compiled bindings. Two fragment resources share identical
+  GUIDs and receive distinct indexed source labels on 54 and eight
+  draw occurrences. The original legacy GUID rule labels 144
+  occurrences, and matching external sources override their own
+  programs. Path-only, duplicate, alternate and mismatched records
+  stay outside automatic selection. The composed two-frame capture
+  verifies first-frame scope.
+  `gpu/embedded-cg-analysis.6t6Qc3/{verification,multi-frame-verification,stock-indexed-slots}.json`
+
+- [x] Select embedded RZR Cg alternatives by compiled program and
+  association ordinal. The original getter agrees on thirteen ordinal
+  controls. Three simultaneous choices affect exactly 206 draw stages
+  on a retained frame, including two fragment programs with identical
+  GUIDs and one vertex program. Matching local SDBs still apply to the
+  other programs. All twelve missing, orphaned, path-only, duplicate
+  and mismatched input controls refuse before writing output.
+  `gpu/cg-ordinal-selection.t3nWCm/verification.json`
+
+- [x] Match additional localized shader diagnostics and legacy option order.
+  Original controls check eight reserved SMP, VTST and VTSTMSK fields,
+  24 accepted neighboring words and one secondary-stage control. The CLI
+  matches all 18 localized rejections and all seven legacy argument cases.
+  The portable extended syntax still supports multiple inputs.
+  `gpu/native-shader-operand-diagnostics.ZgJcXy/{scope,comparison}.json`
+
+- [x] Validate `VTST` and `VTSTMSK` ALU selectors in standalone shaders.
+  All 256 original SGX543 controls match across both families, both
+  precision encodings, four ALU units and all 16 selectors per unit.
+  The accepted 160 cases still compile and the 96 rejected selectors
+  now produce the localized invalid-code diagnostic.
+  `gpu/native-shader-vtest-alu-diagnostics.yksKPd/{scope,native-locales}.json`
+
+- [x] Apply the original SGX543 validation rules to raw captured shader
+  streams. All 295 original controls match, including 108 rejections.
+  Both CLI locales preserve the accepted neighbor and report the reserved
+  instruction unavailable across 160 copied-SGX draw reports. Four
+  legacy no-input argument controls match the original warning order.
+  `gpu/native-shader-captured-vtest-diagnostics.Qe2Xg1/{comparison,capture-cli}.json`
+
+- [x] Match the ShaderPerf legacy language command. Both locales agree
+  with all 124 original argument controls for selection, precedence,
+  exit results and diagnostics. All 20 SDB and cache controls match.
+  The CLI reports project help and version. Extended syntax retains batch
+  input. The detailed language row is now verified offline.
+  `gpu/native-shader-legacy-language.FtQbgR/{comparison,debug-paths}.json`
+
+- [x] Verify ordinary operand rejection across six more SGX543 decoder
+  families. VCOMP, VMOV, VPCK, VBW, SOP2 and SOP2M match the original
+  across 156 controls, including 115 accepted neighbors and 41 refusals.
+  Fourteen public English and Japanese diagnostic controls also match.
+  `gpu/native-shader-vector-diagnostics.IQGECb/{comparison,scope}.json`
+
+- [x] Match the tested VDUAL and special-form opcode diagnostics. The
+  original decoder matches 2,074 operands in the completed comparison.
+  All 40 public model controls and 32 localized CLI refusals match.
+  Further diagnostic review remains open.
+  `gpu/native-shader-vdual-diagnostics.yqm61B/comparison.json`
+
+- [x] Preserve signed wrapped active DTrace polling rates. The stock
+  setter verifies 68 controls, including 14 accepted negative values.
+  Original deadline arithmetic matches 126 additional controls. The
+  runner spaces snapshot sweeps at least 100 ms apart during the negative
+  interval and preserves the restored positive phase.
+  `cpu/dtrace-signed-rate-runtime.EhEwJt/verification.json`
+
+- [x] Record DTrace's accepted language version in native compiler
+  host options and apply it during replay. The original setter matches
+  144 wrapped decimal controls. Linked CLI and pragma compilation preserve
+  the final effective value, including a shared multi-source handle.
+  Six original CTF controls still depend on the host file-open result.
+  `cpu/dtrace-version-provenance.m1envC/verification.json`
+
+- [x] Preserve a future positive polling deadline after signed-rate
+  restoration. Ten original scheduler boundary controls match. The
+  simulated capture polls at 149,999,384 ns with a restored 150 ms
+  period. An already-due deadline retains bounded backlog coalescing.
+  `cpu/dtrace-rate-restoration.7CuNZ4/verification.json`
+
+- [x] Replay valid active DTrace preallocation operands above 512 KiB.
+  Use the original x86 size clamp and halving sequence, starting at
+  the first request within the local allocation limit. Sixty-eight
+  original successful setter controls and nine malformed or overflow
+  cases agree. Both native action encodings pass 160 replays.
+  Empty and unit-only operands remain dependent on CRT input.
+  `cpu/dtrace-bounded-pregrow.uAAVYq/verification.json`
+
+- [x] Identify the information required to replay active CTF report
+  setters. Twenty original controls verify file-opening results and
+  native errno propagation. The direct API rejects a NULL operand
+  before opening, but saved SETOPT records carry a non-NULL filename.
+  Omitted fields become filename `1`. Replay tests make no filesystem
+  calls and preserve subsequent trace records. An exact saved result
+  requires the original host callback or fault record.
+  `cpu/dtrace-active-ctf-outcomes.YF4Gm5/verification.json`
+
+- [x] Bound legacy version replay with an incomplete operand.
+  The original SDK matches 432 valid transitions and 144 legacy range
+  cases. Its option DOF is identical across all twelve language
+  levels in both data models. An unterminated saved operand retains
+  the upper bound and uses only completed fields for a lower bound.
+  Both retained native captures preserve the exact option and fault
+  results. An ambiguous starting version still needs independent evidence.
+  `cpu/dtrace-legacy-version-provenance.vd0SLl/verification.json`
+
+- [x] Verify the legacy `preallocate` CRT operand boundary. Seventy-two
+  original parser controls and fourteen record replays match. Replay
+  rejects empty text with a proved preceding unit and avoids allocating
+  from unterminated prefixes. Complete numeric operands clear previous
+  CRT error state. Captures without the original no-digit conversion
+  result can still have ambiguous operands.
+  `cpu/dtrace-preallocate-operands.FJ8hAq/verification.json`
+
+- [x] Match original DTrace polling when one restored positive
+  deadline is due. Fourteen deadline cases and four latest-setter
+  controls preserve stock phase and work order. The portable runner
+  performs one sweep and reaches its next future deadline. Nonpositive
+  rates and multiple already-due phases retain bounded polling.
+  `cpu/dtrace-isolated-rate-recovery.0N6ANS/verification.json`
+
+- [x] Verify the limits of original DTrace CTF host evidence.
+  Success callbacks for the file-open options are silent in the CLI.
+  Repeated setters in one enabled probe produce the same failure text
+  when their true failing action differs. A usable replay witness must
+  identify the capture, CPU, event and exact setter result.
+  `cpu/dtrace-ctf-host-evidence.MbzhIW/verification.json`
+
+- [x] Match the original signed plain-char DTrace intrinsic. The native
+  compiler emits the same signed cast as explicit `signed char` in both
+  supported data models. The retained C and D type reports match the
+  corrected bytes, and sixteen DIF evaluations confirm the resulting
+  behavior. The initialization change is scoped to the built-in type.
+  `cpu/dtrace-plain-char.O3neH9/verification.json`
+
+- [x] Fold compound enum and compiler-validated integer inline constants
+  in DTrace provider declarations. Named aggregate sizes and direct member
+  offsets match ten original CTF layout controls and five member offsets.
+  Twenty ARM and Thumb registrations match generated type names, patch
+  words and relocations. The registration tests use a native Linux compiler.
+  `cpu/dtrace-usdt-compiler-layout.L7EAq8/{stock-layout-verification,registration-verification}.json`
+
+- [x] Match the verified DTrace CTF bit-field and anonymous aggregate
+  layouts. Original checks cover 64 encoded integer widths and nine
+  aggregate layouts. Thirty-two ARM and Thumb registrations verify
+  declarations from twelve native compiler sources, including nested
+  anonymous definitions with named members.
+  `cpu/dtrace-usdt-bitfield-layout.BSMRAw/verification.json`
+
+- [x] Preserve DTrace aggregate-pointer names in declaration order. Seven
+  original resolver sequences and a reordered typed probe match. A pointer
+  created through a typedef first keeps its registered spelling. Later
+  aliases can reuse existing underlying pointers. The current linker
+  verifies 68 ARM and Thumb registrations and both translated probe modes.
+  `cpu/dtrace-usdt-aggregate-pointer-interning.k3tgna/verification.json`
+
+- [x] Link integer bit-field translator result values. Seven original
+  DIF member compilations agree on result headers, instructions and
+  constants. The native consumer confirms signed and unsigned conversion
+  at the encoded storage-byte width. Eight ARM and Thumb registration
+  builds verify local, compiler and saved-DOF paths.
+  `cpu/dtrace-usdt-bitfield-translators.wuy0bQ/verification.json`
+
+- [x] Link named unions and typedef-named struct and union translators.
+  The linker preserves the export name and source-order pointer
+  interning for value and direct pointer views. Seventeen stock lookups
+  and ten original member DIFOs match. Forty-four ARM and Thumb
+  registration ELFs cover 48 call sites. Compiler and saved translator
+  DOF agree for the arithmetic-union fixture in both instruction modes.
+  `cpu/dtrace-usdt-aggregate-translators.Z7zni6/verification.json`
+
+- [x] Link verified four-byte pointer translator members from native
+  compiler output or saved DOF. Ten original member programs match,
+  including object and function pointers, pointer typedefs, and null
+  results. Compiler-generated and saved DOF produce eight identical
+  registration pairs across ARM and Thumb.
+  `cpu/dtrace-usdt-pointer-results.bxa9dK/verification.json`
+
+- [x] Bind verified 32-bit pointer inputs to USDT translators.
+  Original CTF lookup and declaration order match across 26 stock
+  controls. Eight original member programs match the native compiler
+  and 42 ARM and Thumb registrations pass. Eight compiler and saved
+  DOF registration pairs are identical. Static and dynamic consumers
+  preserve the same one-word native slot for null and nonnull values.
+  `cpu/dtrace-usdt-pointer-inputs.urr35N/verification.json`
+
+- [x] Accept verified pointer-typed scalar locals in translator DIF.
+  Six original member programs match the native compiler through the
+  instruction, constant, string, variable and result-type tables.
+  Six ARM and Thumb compiler and saved-DOF output pairs are identical.
+  Wrong-scope locals and missing initialization still refuse. Intermittent
+  library cleanup failures are rejected without using their temporary DOF.
+  `cpu/dtrace-usdt-pointer-locals.Wzj2nQ/verification.json`
+
+- [x] Accept nonzero high-bit unsigned division and remainder divisors in
+  translator DIF. Three original member programs match the native
+  compiler and both DOF input paths. Patched ARM and Thumb objects agree
+  byte for byte across the two paths. All 24 evaluations match. Zero and
+  unknown unsigned divisors still refuse.
+  `cpu/dtrace-usdt-unsigned-high-divisors.vrmCOf/verification.json`
+
+- [x] Accept signed division and remainder by minus one when the DIF
+  proves a nonnegative dividend. The native compiler and saved DOF
+  retain the original three masked-counter members in both ARM and
+  Thumb registrations. All 24 arithmetic checks match. Unproved
+  dividends and zero divisors still refuse.
+  `cpu/dtrace-usdt-masked-signed-divisors.ofYeLk/verification.json`
+
+- [x] Prove OR-derived divisors and propagate division result bounds in
+  scalar translator DIF. The verifier preserves sign facts through
+  zero-bit shifts used for full-width casts. Seven native compiler
+  members and 56 arithmetic cases match the expected results.
+  The original serializer and portable compiler, saved-DOF, and
+  ARM/Thumb registration paths agree on the DIF and constant tables.
+  `cpu/dtrace-usdt-or-divisors.WQvc1n/verification.json`
+  `cpu/dtrace-usdt-div-result-sign.bB5KB6/verification.json`
+
+- [x] Accept verified logical right shift results as bounded scalar
+  translator divisors. The linker proves shift counts between one and
+  63 and still requires a nonzero result. The original serializer and
+  both ARM/Thumb registration paths preserve all four native compiler
+  members. All 532 arithmetic comparisons agree.
+  `cpu/dtrace-usdt-logical-shift.kXBO74/verification.json`
+
+- [x] Prove nonzero sums and products from bounded translator DIF
+  operands and initialized locals. Four normal native compiler
+  members agree through SDK serialization, saved and fresh DOF, and
+  ARM/Thumb registration. The 665 arithmetic checks include an
+  archived stock local plus two. An isolated native compilation of
+  that archived source emitted matching DOF before a compiler crash.
+  Its registration was verified with the saved DOF.
+  `cpu/dtrace-usdt-bounded-arithmetic.7kj5PT/verification.json`
+
+- [x] Prove signed-subtraction divisors across initialized locals
+  and forward joins. Both archived stock subtraction cases now
+  register with matching DIF, local tables, and patched ARM code.
+  Four fresh native members match SDK serialization and ARM/Thumb
+  registration. All 931 arithmetic checks agree. Unknown ranges,
+  possible zero, and signed overflow still refuse.
+  `cpu/dtrace-usdt-subtraction-divisors.r1M2YV/verification.json`
+
+- [x] Propagate signed and six-bit bounds through translator XOR
+  when both input operands prove them. Four ordinary native compiler
+  cases match SDK serialization and ARM/Thumb registration. All 532
+  scalar checks agree. A separate proof is required to exclude zero.
+  `cpu/dtrace-usdt-xor-divisors.rYz8QD/verification.json`
+
+- [x] Preserve proved ranges through compiler-generated byte and
+  halfword casts. Four native translator members match the stock
+  serializer and fresh and saved ARM/Thumb registration. All 572
+  scalar checks agree. Unknown inputs, invalid shift counts, and
+  possibly unsafe divisors still refuse.
+  `cpu/dtrace-usdt-narrow-cast-divisors.X7tHui/verification.json`
+
+- [x] Prove wider signed sums and products in native translator DIF.
+  Four compiled members agree through SDK serialization and fresh
+  and saved ARM/Thumb registration. All 576 arithmetic checks pass.
+  Ranges that include zero, signed overflow, or an unproved signed
+  minus-one case still refuse.
+  `cpu/dtrace-usdt-wide-arithmetic-divisors.Tx7FjT/verification.json`
+
+- [x] Preprocess provider declarations in the native DTrace linker.
+  Ordered `-D`, `-U`, `-I` and `-X` options reach the compiler-backed
+  preprocessor. The parser and linker share its expanded source. All
+  four ARM and Thumb registrations match their expanded declarations,
+  and the macro-driven translator emits identical artifacts in each mode.
+  `cpu/dtrace-usdt-preprocessing.WzEiym/verification.json`
+
+- [x] Verify DTrace primary-mode ownership rules offline. All 48 stock
+  assembler controls distinguish a fixed primary-kernel address, retained
+  loadable-kernel relocation, and retained user relocation. Two original
+  module-import controls mark the modules as kernel members and supply no
+  primary ownership bit. Oracle libdtrace's three-mode backend still
+  rejects primary mode before emitting output.
+  `cpu/dtrace-primary-classification.ny2JFE/verification.json`
+
+- [x] Include Fiber and ULT counters in the collapsed chart for verified
+  logical selections. Nineteen original accumulator comparisons include
+  six direct owner selections, ten nested ULT selections and three
+  mixed logical/physical selections. Eight refusal controls also pass.
+  `cpu/occam-logical-collapsed-counters.rJhNMh/verification.json`
+
+- [x] Match the original invocation emitter's one-tick tie boundary.
+  The SDK omits five genuine Mirror's Edge spans when its adjusted entry
+  equals the return. The stock-tie CLI keeps 52 points and 249 inclusive
+  ticks. All 52 surviving point records agree before and after, and the
+  measured path retains all 57 spans.
+  `cpu/occam-native-function-vectors.t2i1HK/verification.json`
+
+- [x] Plot exact Fiber and ULT leaf invocations inside a verified
+  activation. Original SDK callbacks agree on one Fiber and three ULT
+  vectors across 48 range and metric comparisons and 12 collapsed time
+  comparisons. The measured mode preserves a 186-tick call before the SDK
+  common start. The stock clock omits it and leaves all 16 bounded
+  cross-carrier yield/resume invocations without exact points.
+  `cpu/occam-logical-function-vectors.sTUXRX/verification.json`
+
+- [x] Plot a resumed Fiber invocation across three scheduler runs with
+  one continuous logical activation. The original chart callbacks and
+  two native PAMP brackets match the exact elapsed and on-schedule
+  intervals. The incomplete child endpoints leave self time unavailable.
+  Verification covers 28 plots, 14 collapsed time reports and three
+  refusal cases. A separate native timing survey finds no interval fitting
+  222 MHz among 11,791 complete slices from 167 retained captures.
+  `cpu/occam-clock-222-scout.9xZrBP/{verification,raw-rate-scout,logical-crossings}.json`
+
+- [x] Recover the two child timing intervals for the resumed Fiber.
+  Original PA brackets and scheduler ownership give four more exact
+  invocations. The full measured and stock parent plots each yield 102
+  self ticks. Their 22-tick gap differs by 285 ticks, and both projections
+  match the corresponding clipped charts. Both saved histories reproduce
+  byte for byte and all 3,189 non-PA rows agree.
+  `cpu/occam-fiber-exclusive.YblnSy/verification.json`
+
+- [x] Recover active self time from an IRQ-to-syscall handoff. The original
+  PAMP lane accounts for 50 active nested cycles and 57 wrapper self
+  cycles. The enclosing return retains its 107 inclusive cycles. All
+  18,054 other history rows and the independent SDK time projection
+  agree. Four checks keep self timing unknown without the raw boundaries.
+  `cpu/pft-raw-resume-inventory.bpgwWO/verification.json`
+
+- [x] Recover exact measured elapsed endpoints across native ULT carrier
+  changes. Original PAMP yields 125 new exact intervals, including 15
+  cross-carrier invocations. All five named `sceUltUlthreadYield` cases
+  appear in Perfetto. The other 11 migrated yields remain bounded, and
+  all 8,593 ULT rows retain their non-elapsed fields. Stock charts across
+  carriers remain open.
+  `cpu/pft-ult-original-resume.qG8eHP/verification.json`
+
+- [x] Chart verified ULT carrier changes in measured mode. Fifteen
+  invocations retain both running spans and exact elapsed time. Ten have
+  complete self-time evidence. The five named yields total 5,717 running,
+  399 self and 89,701 elapsed PA ticks. All 450 comparisons match original
+  clipping and subtraction with those spans. Stock routing retains
+  physical PID/TID bars, whose full event vectors remain needed.
+  `cpu/occam-ult-carrier-chart.qd2m2D/verification.json`
+
+- [x] Find verified logical invocations in Occam. Measured lookup covers
+  exact same-carrier calls, the resumed Fiber and all 15 migrated ULT
+  calls, including windows wholly inside parked time. The original
+  cursor matches 128 stock physical-thread controls. All 234 measured
+  comparisons and the prior 1,242 physical rows agree.
+  `cpu/occam-logical-function-find.Pzqd4w/verification.json`
+
+- [x] Apply physical thread filters to verified migrated ULT spans in
+  Perfetto. Forty selections match 148 native carrier fragments. The
+  resumed carrier can surface work that began on a different thread.
+  The logical unfiltered timeline is byte-identical, and three missing
+  or inconsistent evidence cases report unavailable carrier spans.
+  `cpu/occam-ult-timeline-ownership.sbZeII/verification.json`
+
+- [x] Show native ULT wait-to-resume in Perfetto from RZR or SQLite.
+  The paired raw PAMP capture splits the interval at the verified wake
+  into 8,369,571 blocked PA ticks and 14,265 wake-to-resume ticks.
+  The original incident decoder and scheduler agree with the three
+  boundary owners. Fifty selections match and two raw input refusals
+  preserve the verified unsplit interval.
+  `cpu/occam-ult-wait-timeline.wX3UEt/verification.json`
+
+- [x] Reproduce the stock physical-thread yield bars for a migrating ULT.
+  The original archive-only decoder emits 160 timed events across 20
+  saved slices. Its chart produces seven bars per carrier. The portable
+  stock view matches 168 plot and collapsed-chart comparisons and 14
+  find comparisons, including a one-tick entry shift and the omitted
+  final open yield. The measured logical yields retain 5,717 running
+  ticks in aggregate. Missing resume or overflow evidence refuses the
+  affected pair.
+  `cpu/occam-stock-carrier-vector.VnMcnF/verification.json`
+
+- [x] Reproduce the original physical `sceUltSemaphoreAcquire` bar.
+  The thread spans three complete slices on cores 2, 0 and 2. The
+  original cursor ignores the middle syscall event and emits a bar at
+  645,978–9,035,748 PA ticks. The portable view matches 60 plot and
+  collapse controls and 10 Find windows. Measured endpoints stay
+  unresolved. Resume, overflow and mapped middle-entry controls refuse.
+  `cpu/occam-stock-carrier-general.b2yoZY/verification.json`
+
+- [x] Reproduce the stock Fiber receiver's local return closure. Two
+  retained archives verify exact physical bars from the saved Thumb
+  imports, Fiber departure, physical caller LR and raw return. The
+  original and portable views match 96 plot or collapse and 16 Find
+  comparisons. Six measured outputs retain identical bytes.
+  `cpu/occam-stock-carrier-general.b2yoZY/verification-fiber.json`
+
+- [x] Reproduce the first Fiber carrier's native stack flush. The
+  original cursor closes two active intervals when the recorded return
+  differs from the saved top link. The parent bar has 4,085 inclusive
+  and 3,372 exclusive ticks. Fifty-four plot or collapse comparisons,
+  nine Find comparisons and five refusal controls pass. Final cursor
+  drains have a separate open gate.
+  `cpu/occam-stock-carrier-general.b2yoZY/verification-fiber-kind8.json`
+
+- [x] Recover both saved stock Fiber chart endings. The one-way fixture
+  ends at the last admitted StopCapture entry. The round-trip fixture
+  ends at the last admitted CpuSync entry because its scheduler bar
+  ends before the raw return. The two cases match 114 chart comparisons
+  and 19 Find comparisons. Nine controls refuse incomplete or mismatched
+  evidence. The measured timings preserve their original bounds.
+  `cpu/occam-stock-carrier-general.b2yoZY/verification-fiber-drain.json`
+
+- [x] Bound the saved mixed-rate IRQ-to-syscall veneer elapsed time.
+  The original PA timestamp reader and recorded scheduler/syscall
+  edges bound the return to 10,323,319,528–10,323,319,727. The measured
+  elapsed interval is 10,401,661–10,401,860 ticks. An exact tick still
+  requires the earlier owned hardware stamp. The 18,054 other records
+  and four archive or stock controls match their previous bytes.
+  `cpu/pft-raw-veneer-elapsed.LdOOaR/verification.json`
+
+- [x] Recover three Mirror's Edge calls across interrupted PTM slices
+  using their paired original PAMP. Both comparator calls and the
+  saved-LR tail return keep their original caller and native return.
+  Six full and masked comparisons and nine raw refusal controls agree.
+  Omitting the later slice leaves the original comparator open and its
+  zero-width chart drain is dropped. Whole-call timing remains unknown.
+  `cpu/pft-mirror-stock-gap.QJ3zyx/verification.json`
+
+- [x] Recover the recorded Mirror's Edge caller chains from standalone
+  RZR. The complete core-2 replay matches all four companion-backed
+  returns, including the periodic kernel alias inside the user address
+  range. Eight original full and masked checks and five refusal
+  controls agree. The original omission control leaves the caller
+  open when the resume slice is unavailable. Whole-invocation time
+  still depends on the captured clocks.
+  `cpu/pft-mirror-rzr-reentry.pJWJO8/verification.json`
+
+- [x] Bound the elapsed PA time of four recovered Mirror's Edge calls.
+  Their recorded entry and return clocks supply measured ranges with
+  either standalone RZR or paired PAMP. The original reader confirms
+  eight hardware endpoint brackets. The clipped-return and timing-loss
+  controls preserve only their known fields. Across nine histories
+  the other 943,152 records remain byte-identical.
+  `cpu/pft-mirror-reentry-elapsed.oJJ56i/verification.json`
+
+- [x] Resolve the four Mirror's Edge elapsed ranges to exact PA ticks.
+  Same-thread 444 MHz stamps narrow five of eight endpoint brackets.
+  Standalone RZR, its masked variants, and paired PAMP agree across
+  nine histories. Occam exports the exact comparator span. Native
+  loss and clipped-return controls preserve the previous bounds or
+  incomplete record. Whole-call active and self time remain unknown.
+  `cpu/pft-mirror-clock-phase.xUVPVK/verification.json`
+
+- [x] Show the recovered Mirror's Edge comparator in Occam Find and
+  Duration. Full and masked maps agree with the original across 104
+  Find and Duration controls, 34 stock-inclusive and 34
+  stock-exclusive controls, and seven public CLI comparisons.
+  A gap-only window can match Find. Duration requires a scheduled overlap.
+  The verified child sequence gives 27,507 stock-exclusive PA ticks.
+  Omitting one child withholds that result. Measured active and self
+  time remain unknown.
+  `cpu/occam-mirror-final-integration.sGhmhx/verification.json`
+
+- [x] Match clipped stock counters on the recovered Mirror's Edge
+  comparator. The original agrees in 226 full and masked window
+  comparisons and nine public CLI checks. The full window counts one
+  call, four syscalls, and one IRQ. A selected return can establish the
+  call in a clip that starts after its opening. The verified opaque
+  handler interval restores 28 previously ambiguous selections around
+  the fourth syscall. Missing handler witnesses restore the refusal.
+  Missing descendants and unwitnessed leading windows also refuse.
+  `cpu/occam-mirror-opaque-cutoff.ypn2sh/verification.json`
+
+- [x] Count a final same-slice syscall in a return-started stock
+  function chart whose selection ends inside the handler. Ten saved
+  invocations match 240 original comparisons, including 120 open
+  syscall cuts and 13 public CLI checks. The decoder requires the
+  scheduler owner, recorded trap, raw resume, and enclosing return.
+  Pending IRQs and scheduler-crossing waits remain open.
+  `cpu/occam-return-started-pending.PycUIo/verification.json`
+
+- [x] Count a pending blocking syscall through its same-core scheduler
+  handoff and the resumed kernel prefix. The retained owner, raw
+  return, and later function return must verify even when they fall
+  beyond the selected range. All 550 cutoffs across 20 archived waits
+  agree, including 500 pending cutoffs and 31 public CLI checks.
+  Pending IRQs and cross-core migrations have separate gates.
+  `cpu/occam-return-started-pending-handoff.I03Bmh/verification.json`
+
+- [x] Count pending IRQs in verified stock function chart windows.
+  The original matches 72 comparisons across two saved captures,
+  including 56 selections ending before the user-code resume.
+  Same-slice handlers and same-core scheduler gaps require their
+  recorded continuations. Missing owner, changed resume, and trace
+  loss withhold the result. Earlier unwitnessed cutoffs remain open.
+  `cpu/occam-return-started-pending-irq.s1tzR3/verification.json`
+
+- [x] Recover selections ending before the first verified IRQ. The
+  original decoder and chart callbacks agree across 32 windows in
+  two saved ARM captures, including 28 before the trap. The trace
+  must prove the prior return, sibling call, in-slice branch targets,
+  and terminal waypoint. Both one-tick-before-trap selections count
+  two calls and zero IRQs. The IRQ counts at its trap tick.
+  `cpu/occam-return-started-before-irq.1dbhCl/verification.json`
+
+- [x] Count blocking syscalls through a verified cross-core migration.
+  Three retained waits migrate in both directions between cores
+  zero and one. The original matches 66 windows, including 54
+  pending cutoffs, and 12 public CLI checks agree. The capture must
+  prove both physical owners and the exact raw resume and return.
+  Other intermediate runs remain open.
+  `cpu/occam-return-started-migrating-wait.ll9C4Y/verification.json`
+
+- [x] Verify selected cross-core waits with a later caller IRQ or
+  an intermediate kernel-only run. The retained windows before the
+  later IRQ preserve the syscall count. In the other case, the
+  original leaves the syscall timer open through the nested IRQ.
+  All 58 original windows and 15 public CLI checks agree. The raw
+  RZR slice sequence detects an omitted exported scheduler bar.
+  `cpu/occam-return-started-mixed-migration.8TI74e/verification.json`
+
+- [x] Count a later caller IRQ within a selected cross-core wait.
+  All 22 saved window comparisons and 11 public CLI checks match
+  original Occam. The caller gains one interrupt at the trap tick.
+  The returned DelayThread child keeps one syscall and zero interrupts.
+  Both recorded continuations and the mapped Thumb body verify the
+  interval through the tick before the caller returns. Ten altered
+  inputs retain their refusals.
+  `cpu/occam-return-started-late-irq.4JujVH/verification.json`
+
+- [x] Count the enclosing function at its verified return tick. Three
+  retained archives provide seven calls with a completed child and a
+  mapped caller tail. The original Occam counters and the portable
+  report agree in 28 cutoff controls, including ranges ending exactly
+  at the enclosing return. Sixteen public CLI views and twelve altered
+  inputs verify the count and refusal boundaries.
+  `cpu/occam-retained-window-inventory.6mJQ81/terminal-verification.json`
+
+- [x] Extend selected charts past the enclosing function return.
+  A same-run PTM check verifies the caller instructions after the
+  return and requires no later control event inside the selected range.
+  Seven invocations in three retained archives match original Occam
+  for 70 cutoffs, including 56 past the return. Twenty-two public CLI
+  checks cover call, syscall and interrupt counts. Twenty-six refusal
+  checks include cutoffs reaching a subsequent call, return or interrupt.
+  `cpu/occam-post-outer-cutoff.qRqtHJ/verification.json`
+
+- [x] Audit retained cross-core IRQ re-entry evidence. A survey of 134
+  distinct CPU archives finds three exact resumed-PC witnesses across
+  315 complete adjacent migration pairs. One is before the stock
+  timed range. Another has no complete named call or exact elapsed
+  endpoint. The third already produces five portable address-only
+  timed returns. The corresponding system module lacks matching symbols.
+  `cpu/occam-retained-window-inventory.6mJQ81/cross-core-audit.json`
+
+- [x] Apply CPU thread filters consistently to ULT plots and timelines.
+  The same per-process visibility rule uses the departing or waiting
+  carrier for both outputs. Hide the waiting carrier and its transition
+  is removed. Hide the wake source and the selected wait keeps its
+  verified phases. The public RZR and SQLite paths match across 360
+  checks, with 356 admitted points and 171 original SDK visibility
+  decisions. A missing or mismatched PAMP companion leaves the base
+  wait visible and omits the unverified wake marker.
+  `cpu/occam-logical-carrier-filter-scout.bRRI4V/verification.json`
+
+- [x] Recover saved inline frames with two additional captured ARM EHABI
+  recipes. The original interpreter and the portable fallback agree on
+  caller stack addresses for six threads in three retained dumps. When
+  the temporary GDB view omits the leaf instruction bytes, the fallback
+  recovers five or six frames and the same 12 typed values as the complete
+  view. The seven earlier C++ local cases still pass.
+  `core/saved-ehabi-retained.CYtCcn/verification.json`
+
+- [x] Recover saved wait frames through the captured register masks.
+  Four threads in the Objects mini dump recover `wait_for_object`
+  through their captured wrapper recipes. The exact ELF supplies
+  validated instruction bytes and GNU CFI for its frame. The locals
+  read `word=0x01020304` and `data=0` on each thread. Search-path-only
+  input preserves the short trace, and the two full Deadlock controls
+  preserve their previous unwind results.
+  `core/saved-ehabi-wait-register-mask.WE6hgj/verification.json`
+
+- [x] Resolve order-independent cross-ELF Watch type queries. Bare `, t`
+  finds the stock overloaded-set label, empty type and zero children,
+  including repeated signatures at distinct addresses. The three saved
+  dumps match 72 original provider-order controls and 36 public CLI
+  results. Ordered expansion still requires the normal COM sequence.
+  `core/saved-watch-cross-elf-type.hWSTH9/verification.json`
+
+- [x] Restore the native direct compact EHABI pop in saved dialog-worker
+  stacks. Three original mini dumps unwind from two to four frames. The
+  original interpreter and portable CLI agree on 96 typed register queries,
+  including the restored PC, stack pointer, LR and r4–r6.
+  `core/saved-ehabi-direct-pop.APtf10/verification.json`
+
+- [x] Recover inline EHABI from original dumps with an empty extension
+  table. The original and portable decoders match 64 typed saved-register
+  queries across the two SceUlt captures. The `check-wait-12` mini dump
+  grows from two to four frames. External descriptors still require
+  their captured extension-table bytes.
+  `core/saved-ehabi-inline-only.qTTXnu/verification.json`
+
+- [x] Follow the captured compact EHABI continuation beyond the SceUlt
+  wait frame. The original interpreter and portable CLI match 24
+  saved-register values across two original dumps. The mini dump grows
+  to five frames. Its application frame still needs usable debug-symbol
+  mapping for local names.
+  `core/saved-ehabi-wait-continuation.R9qcgi/verification.json`
+
+- [x] Read validated linked VitaSDK VELF symbol and DWARF data through a
+  private GDB compatibility copy. Three exact packaged ELF and linker
+  pairs preserve 43 original symbol and debug sections. The seven
+  C++ function anchors and three local values match the captured
+  results.
+  `core/saved-gnu-velf-symbols.lchBM2/verification.json`
+
+- [x] Unwind the adjusted Thumb wait wrapper in the saved objects mini
+  dump. Both original threads grow from two frames to four. Fifty-eight
+  register checks match the original interpreter and saved stack words.
+  A separate diagnostic isolates the GNU DWARF 5 frame-base mismatch
+  to unreadable instruction bytes and the selected ARM stub unwinder.
+  Sony's original debugger rejects that DWARF 5 unit.
+  `core/saved-dwarf5-frame-base.GAVr9I/verification.json`
+
+- [x] Match stock Core View overload order from saved module lists.
+  The original Target Manager reply retains the captured module vector.
+  The original debugger finalizes providers in that order and looks up
+  the active frame's provider first. Exact linked GNU DWARF 4 definitions
+  supply each provider's verified order. Thirteen original child rows
+  match 26 portable rows across the unstripped ELF and packaged VELF
+  inputs. Explicit-signature and type-only controls still match.
+  `core/saved-stock-provider-order.zsakIA/verification.json`
+
+- [x] Resolve explicit signatures through the saved frame's provider.
+  For the verified native VELFs, the explicit `watch_duplicate(int)`
+  expression now selects the same address as the original evaluator
+  in all seven tested frames. Four peer frames now select their own
+  PRX implementation. Three main frames keep their address. The native
+  comparison covers 27 explicit-signature addresses and eight refusals.
+  All 63 raw controls match their earlier results. Provider selection
+  requires matching embedded module fingerprints.
+  `core/saved-watch-exact-expression.ongyQSZ5/verification.json`
+  `live-manual-crash-report.TbHIfN/saved-overload-independent.json`
+
+- [x] Resolve explicit global C++ signatures after symbol reload.
+  The verified leading `::` signature uses the active frame's provider
+  and the recorded registration order. Three saved dumps and their
+  exact packaged VELFs match 27 native address and type results.
+  All 48 CLI cases across initial load, unload, reload and repeated
+  load agree. All 77 raw controls retain their previous output.
+  `core/saved-watch-qualified-signature.vgXF3geX/verification.json`
+
+- [x] Render bare global C++ overload sets on saved frames.
+  A leading `::` uses the frame's provider and saved registration
+  order when matching fingerprints and all function candidates agree.
+  Three genuine dumps match 49 native roots, 49 type views and 200
+  ordered children. All 98 CLI root and page queries pass across
+  symbol load, unload and reload. The 100 raw controls, 50 explicit
+  signatures and 50 unqualified controls retain their output.
+  Nested namespace and class scopes remain open.
+  `core/saved-watch-qualified-overload-set.w8mzrkmO/verification.json`
+
+- [x] Bound the saved C++ scope and data-relocation evidence.
+  The original qualified evaluator accepts `&::config` in seven
+  genuine frames. The detached adapter applies the text bias to
+  `DW_OP_addr`. All seven captured data mappings use a different bias,
+  and the mini dumps omit the object bytes. Verifying the expected
+  runtime address needs the original whole-file relocation path.
+  The same three VELFs contain no defined named namespace or class
+  functions for a duplicate-provider comparison.
+  `core/saved-watch-frame-provider-audit.7FMcFi5k/verification.json`
+
+- [x] Compare retained physical unwind prefixes with the stock EHABI
+  interpreter. Thirty timestamped dumps contain ten module fingerprints
+  with exact segment and debug-file matches. The verified prefixes
+  agree across 63 chains, 252 frame PCs and 567 restored register and
+  stack-pointer values. Each comparison stops at missing bytes,
+  unsupported recipes or ambiguous return mappings. Fourteen named
+  duplicate cases in the broader scan come from authored fixtures.
+  Genuine named duplicates and anonymous object bytes remain pending.
+  `core/saved-core-provider-unwind-census.lrRuOMPC/verification.json`
+
+- [x] Render the verified anonymous Core View type label from linked
+  DWARF identity and layout. The original loader assigns the first
+  anonymous definition `__unnamed_type_1` in its scope. Exact saved
+  ELF and dump inputs match the six previously unmatched child rows,
+  fourteen related union views and twenty raw GDB controls.
+  `core/saved-anonymous-watch-type.3u1ZYe/verification.json`
+
+- [x] Match anonymous aggregate ordinals across exact C99 DWARF 4
+  providers. The original loader restarts numbering in each CU and
+  keeps a reused definition's ordinal. Both link orders match 40
+  direct roots and 16 holder children. The portable viewer checks
+  the GDB object file, fingerprint and layout. Eight ambiguous layouts
+  retain the GDB label and all 64 raw views match.
+  `core/saved-watch-anonymous-ordinal.O3bluk/verification.json`
+
+- [x] Match qualified anonymous types in verified C++ DWARF 4 scopes.
+  The original loader and property formatter agree on the per-CU
+  and named-owner numbering. Both link orders pass 64 root and 32
+  child label comparisons. Ambiguous layouts retain their raw type
+  display. Fingerprint and segment refusals remain effective.
+  `core/saved-watch-anonymous-nested.DMKn97/verification.json`
+
+- [x] Format nested C++ labels through anonymous enclosing scopes.
+  The original loader assigns the generated parent name before naming
+  its children. Exact linked app and PRX inputs match 72 root and
+  40 child labels through three levels. Layout ambiguity retains the
+  GNU display. All raw and raw-type views pass.
+  `core/saved-watch-anonymous-owner.42qv3U/verification.json`
+
+- [x] Resolve equal-layout anonymous types from exact static variable
+  and by-value member paths. The original TypeName formatter matches
+  16 direct and type-only queries and eight indexed or paged children
+  on the retained C99 and C++ fixtures. Same-address indirect
+  expressions and conflicting source, layout or address bindings keep
+  the ambiguous display. All 284 prior raw views retain their results.
+  `core/saved-watch-anonymous-binding.BrBN9g/verification.json`
+
+- [x] Resolve anonymous-record names through verified literal array
+  indices and by-value members. The original evaluator and formatter
+  match 64 direct value and type comparisons, 64 paged elements,
+  24 indexed elements, and eight nested properties. The checks use
+  the exact saved module, dimension bounds, strides, and addresses.
+  Computed and out-of-bounds indices retain their previous behavior.
+  `core/saved-watch-anonymous-array.AjUlFC/verification.json`
+
+- [x] Render original type names for whole anonymous-record arrays
+  and verified subarrays in SDK-text `, t` queries. App and PRX
+  fixtures match all 80 original formatter comparisons across both
+  link orders and selected threads. Raw GDB values and type text
+  remain byte-identical. Dynamic bounds, array typedefs, and
+  computed paths remain outside the verified scope.
+  `core/saved-watch-anonymous-array-type.XZPQaF/verification.json`
+
+- [x] Match typedef and const-qualified static array type text.
+  Whole-array typedefs keep their alias. Indexing a typedef'd array
+  exposes the original element type, preserving element aliases and
+  qualifiers. All 192 saved CLI comparisons agree, correcting 80
+  previously different labels. Raw GDB output is byte-identical.
+  Double-const spelling also matches a descriptor-level control.
+  `core/saved-watch-array-typedef.ZaB14B/verification.json`
+
+- [x] Keep original typedef and const text through verified by-value
+  array members. This includes whole members reached after an
+  enclosing array index, as well as the member's own literal
+  subscripts. Native Member, Subscript, and TypeName agree in all 208
+  public comparisons, correcting 144 labels. Raw GDB results are
+  unchanged in 232 cases, including 24 computed-index controls.
+  `core/saved-watch-wrapped-member.WPVnys/verification.json`
+
+- [x] Resolve fixed by-value fields inside indexed typedef and const
+  arrays. The original member lookup preserves each field declaration.
+  All 240 saved CLI comparisons match, correcting 176 labels. Raw GDB
+  output agrees across 304 controls, including 64 computed indices
+  reaching the same addresses.
+  `core/saved-watch-wrapped-element-member.SQldOO/verification.json`
+
+- [x] Recognize bounded decimal sums in exact static array paths.
+  The original evaluator and subscript select the verified native
+  declaration. GNU GDB evaluates the full user expression once.
+  Core View uses the bounded index for metadata and checks the
+  layout and address. The stock-text comparison corrects 128
+  views. Raw results match across 192 controls.
+  `core/saved-watch-constant-index.mNZqPk/verification.json`
+
+- [x] Preserve exact static paths with decimal subtraction and
+  one whole grouping pair. The original evaluator and public CLI
+  agree, correcting 128 SDK-text type labels while 256 raw results
+  remain byte-identical. The bounded metadata path declines overflow
+  and other arithmetic. GDB evaluates the original expression once.
+  `core/saved-watch-subtraction-index.aD9CmS/verification.json`
+
+- [x] Preserve static saved index identities through nested grouping
+  and multiplication precedence. The native evaluator and saved
+  public CLI agree on the exact bound field. The change corrects
+  128 type labels. All 256 raw views agree, including same-address
+  overflow and remainder controls. GDB still evaluates the input
+  expression once.
+  `core/saved-watch-precedence-index.btR0zV/verification.json`
+
+- [x] Preserve exact array type identities through signed division,
+  remainder, and unary signs. Original Watch evaluation and single
+  GDB evaluation agree for the verified static paths. The public CLI
+  corrects 128 type labels and preserves 256 raw views. Zero divisors
+  and unsupported or overflowing arithmetic keep their original
+  fallback and diagnostics.
+  `core/saved-watch-division-index.b6VfOn/verification.json`
+
+- [x] Preserve exact saved array type identities through signed bitwise
+  operators and bounded shifts. The original evaluator and public CLI
+  agree on 128 corrected type views and all 384 raw GDB views, including
+  the fallback controls. GDB evaluates the input once. The metadata
+  lookup requires the exact bounds, layout, symbol and address.
+  `core/saved-watch-bitwise-index.3Z7yek/verification.json`
+
+- [x] Resolve exact saved C++ static member type paths. The original
+  app and PRX symbol registry and public Core View agree on 184 types,
+  including 120 corrected views. Four const-matrix definitions verify
+  which DWARF array type the symbol actually carries. All 200 raw GDB
+  reads stay byte-identical, including 16 same-address controls with
+  data-dependent indices.
+  `core/saved-watch-static-class-member.XqUMBZ/verification.json`
+
+- [x] Preserve Watch type identity through a verified saved record
+  pointer. A leading member access reads the captured pointer slot
+  and requires the complete referent, the matching DWARF declaration
+  and the exact member layout and address. The original typed results
+  agree in 240 comparisons, including 176 corrected type views.
+  All 280 raw type and 264 raw value comparisons agree with the
+  baseline, and two original `FILE*` field results match an untouched
+  native core.
+  `core/saved-watch-static-pointer-member.J84lXR/verification.json`
+
+- [x] Resolve saved record types through two verified pointer slots.
+  The original evaluator and public CLI match the type and address
+  for `(*static_pointer_to_pointer)->member` across 120 comparisons
+  and both ELF load orders. This corrects 88 views. All 152 raw
+  results and 16 earlier one-arrow controls agree with the baseline.
+  Casts, missing intermediate memory and null targets retain their
+  usual diagnostics or fallback.
+  `core/saved-watch-static-double-pointer.fDz7hp/verification.json`
+
+- [x] Match saved float-memory previews for all three word widths.
+  The `mf16`, `mf32` and `mf64` forms read the 16-byte preview up
+  to its first captured gap and render complete lanes. The stock
+  address text, bad-pointer result, signed IEEE specials and
+  reused lane buffer agree in the verified cases. Sixty-two value
+  checks match, including 51 corrected views. All 56 raw-address
+  stack checks also match.
+  `core/saved-watch-float-memory-lanes.eXDQgh/verification.json`
+
+- [x] Expand typed float-memory stack expressions in stock field order.
+  The three direct formats and their no-address forms match the six
+  original root values and all 60 child values. The preview and
+  children share one GDB evaluation. Ordinary pointer paging,
+  raw GDB output, the value-only JSON shape and the supplied
+  error table pass their regression controls.
+  `core/saved-watch-float-memory-children.BfTN6S/verification.json`
+
+- [x] Expand typed integer and text memory stack expressions.
+  All six direct formats match with and without the address
+  prefix. A genuine saved ARM dump and its exact ELF verify 12
+  root previews and 120 ordered child values from a single GDB
+  evaluation per command. The original 16-byte window and the
+  64-byte `ma` window agree. Ordinary paging and the supplied
+  error table pass their controls.
+  `core/saved-watch-memory-children.RUCIDd/verification.json`
+
+- [x] Render addressable arrays in saved counted memory views.
+  `FILE._Back, 4m` now shows the native 16-byte preview and all
+  four ordered children from one evaluation. The declared
+  `unsigned char[4]` type is visible in the value view. The genuine
+  `FILE.reserved` array shows all 122 children through a 64-child
+  root page and a 58-child continuation. A 64-count pointer uses one
+  query. Larger counted inputs use the existing paging path.
+  `core/saved-watch-counted-memory-children.xsxj1gvs/verification.json`
+
+- [x] Match default floating-array summaries in saved Core View.
+  Address-backed float and double arrays with complete saved storage
+  use the original scalar format for each member, including nested
+  arrays. Nine root and console results match the original on the
+  genuine WatchBits dump. Fifteen controls preserve raw output,
+  paging, explicit formats and incomplete-memory diagnostics.
+  `core/saved-watch-child-differential.ftyjgdus/verification.json`
+
+- [x] Match saved SDK-text arrays of records.
+  Named one-dimensional record arrays use the original member
+  format and the shared array preview budget. Eight root previews
+  and four console commands match the retained WatchBits and
+  SceKernelSysClock references. Child pages remain independently
+  readable at their full available detail.
+  `core/saved-watch-record-array.2thvzivw/verification.json`
+
+- [x] Match named enum array summaries in saved Core View.
+  Fully captured 16-bit and 32-bit enum arrays retain native
+  names, combined flags, unknown bits and radix behavior.
+  Eighteen root and console outputs and all 64 child values match
+  the original. Truncation retains subsequent child pages.
+  `core/saved-watch-enum-array.oaybqxmg/verification.json`
+
+- [x] Match saved typed pointer-to-array previews.
+  A pointer to a supported fully captured array now shows the
+  declared array summary. The pointer retains one dereference
+  child with indexed array pages. Original comparisons match
+  26 pointer previews, 26 child descriptors and ten console
+  views with one root evaluation per command.
+  `core/saved-watch-pointer-to-array.yqzxjmwq/verification.json`
+
+- [x] Match saved multidimensional previews for named enums and records.
+  The renderer applies the original remaining text budget to each
+  nested row. Three saved dump and ELF pairs match 28 original matrix
+  roots, including an empty nested row at the budget boundary and an
+  unnamed enum at the start of a names-only row. Verification also
+  covers 48 individual row previews, ten nested pages and all 82 prior
+  pointer-to-array results.
+  `core/saved-watch-nested-typed-array.yzwt8ac2/verification.json`
+
+- [x] Unload and reload a saved module's local symbols.
+  `module unload-symbols` removes the exact provider while keeping
+  the captured module and other providers. Reload appends the
+  rediscovered provider to the stock Watch order. Two retained
+  dumps match 48 ordered original overload lookups across
+  initial load, unload, reload and repeat. Rejected selectors
+  preserve the session. The raw GDB, module search and custom
+  error table checks agree.
+  `core/saved-module-symbol-unload.esZ7QH/verification.json`
+
+- [x] Match explicit saved string previews for `, s`, `, s8` and
+  `, su`. Two original dumps verify 22 preview and 84 child comparisons.
+  The preview uses up to 200 units from contiguous capture bytes and
+  stops at a full-width NUL or gap. The original zero padding explains
+  the display of an odd final UTF-16 byte. Child arrays retain their
+  declared extent. Thirteen raw GDB views match their baselines.
+  `core/saved-watch-explicit-string-span.9yndQI/verification.json`
+
+- [x] Match stock diagnostics for explicit saved string previews with a
+  zero-byte target read. The original English resource and native
+  formatter verify `<Bad Ptr>` for null, missing and zero-count reads.
+  A complete captured NUL yields an empty quoted string. All fifteen
+  paired cases match and nine prior outputs are corrected.
+  `core/saved-watch-zero-byte-string.Ml4n3M/verification.json`
+
+- [x] Match stock counted saved string previews. Positive counts use
+  the requested byte or UTF-16 unit width. A cropped read closes the
+  quoted preview at the first gap, and the typed children retain their
+  requested bounds. Thirty-seven native cases and forty CLI checks
+  match, including 22 corrected previews and 285 checked children.
+  `core/saved-watch-positive-count-string.F60O4a/verification.json`
+
+- [x] Recover the verified saved VitaSDK DWARF 5 frame in GNU GDB.
+  The private core uses three four-byte instruction windows from the
+  explicit matching packed ELF. The saved frame base is 0x81187ff0 and
+  both locals read back correctly. Fingerprint, relocation, captured
+  disagreement and search-path-only controls suppress the fallback.
+  The original reader rejects this exact DWARF version.
+  `core/saved-dwarf5-code-overlay.nulLpU/verification.json`
+
+- [x] Reproduce saved cross-CU DWARF 4 overload order. Both link orders
+  and active-provider choices match over 36 queries and 180 child
+  indices and addresses. The portable sort requires complete GDB
+  candidate agreement and matching fingerprints for all contributing
+  modules. The single-CU, raw, explicit-signature and type-only results
+  also pass.
+  `core/saved-watch-multicu.6GV83k/verification.json`
+
+- [x] Preserve saved Core View provider order when an exact ELF is
+  found on a later symbol load. The original load and completion
+  routines append the newly resolved provider. Both retained
+  three-module dumps match all 84 ordering comparisons. Existing
+  providers retain their order with stable paths and layouts.
+  Repeated loads, mismatched fingerprints and raw GDB controls pass.
+  `core/saved-watch-late-symbol-provider.gqcWWs/verification.json`
+
+- [x] Match stock Core View character type names in overloads.
+  The original builtin descriptor prints `char` for a recognized
+  `signed char` type and preserves `unsigned char` and named typedefs.
+  All 12 retained labels now match. Fifty-seven typed child controls,
+  eight function-pointer controls and the raw and type-only baselines
+  pass. Lookup retains the distinct native addresses.
+  `core/saved-watch-char-overloads.eeJqRa/verification.json`
+
+- [x] Trace the original explicit Event Viewer query through the native
+  parser and recipient maps. Seven detached controls cover retained
+  refusal, transport errors, truncated data and empty success. The
+  registered requester receives cached host XML and a success reply.
+  The original sends no QueryError notification in these cases.
+  `event/stock-query-refresh-recipients.P6CLgp/stock-executable-verification.json`
+
+- [x] Verify the stock QueryError client decoder and recipient lookup.
+  Twelve original controls cover the exact SDK target key, multiple
+  registered observers, foreign keys, null and truncated records, and
+  observer removal during a callback. Six public IPC importer controls
+  match, including unsigned boundary keys. End-to-end verification
+  still needs a genuine original producer capture and session identity.
+  `event/stock-query-error-fanout.Er676j/verification.json`
+
+- [x] Audit background Event Viewer query refusals in the shipped host.
+  The TMServer 3.60.0.2 audit covers all four native refresh call sites
+  and both known Event Viewer observer object families. Fifteen new
+  detached cases emit no QueryError record. Startup can send cached XML
+  to observers on the same target. Both SDK client variants have the
+  incoming QueryError path, and the portable receiver matches its
+  target scoping. A genuine producer record remains required.
+  `event/stock-query-error-background.SEg4nv/verification.json`
+
+- [x] Replay two distinct original Event Viewer definitions and retained
+  payloads across a schema boundary. A survey of 168 firmware XML files
+  finds two structurally different definitions. The controlled stream
+  assigns the historical internal definition to the observed provider
+  and switches to its retained native XML notice. Eight retained Wi-Fi
+  payload slots decode at the correct boundary, including a delayed
+  query that completes after the notice. The original SDK writes and
+  reads both XML versions byte for byte. The saved viewer selector
+  matches all eight event indices and 80 boundary and provider controls.
+  A native capture containing the transition is still needed.
+  `event/firmware-schema-revisions.VNYkX9/verification.json`
+  `event/firmware-schema-revisions.VNYkX9/stock-xml-ipc-verification.json`
+  `event/firmware-schema-revisions.VNYkX9/stock-viewer-timeline-verification.json`
+
+- [x] Preserve signaling NaNs when an SDK Watch format interprets an
+  integer bit pattern. The original dump and stock classifiers verify
+  binary16, binary32, and binary64 across 70 results.
+  `core/saved-watch-signaling-nan.jMONrI/verification.json`
+
+- [x] Match standalone Occam queries for named roots with complete
+  descendants in mapped code without a function catalog. Two captures
+  verify 26 marker invocations and all 52 endpoints against the
+  original PAMP and SDK XML/SQLite. Preserve the measured history.
+  `cpu/occam-standalone-mapped-leaf.ozmsPG/verification.json`
+
+- [x] Preserve spaces and UTF-8 in replay load and next-frame snapshot
+  filenames. The original and project ARM handlers accept both names
+  in eight comparisons. The debug host resolves the same bytes inside
+  the staged root, and the CLI checks byte lengths and containment.
+  `gpu/replay-utf8-paths.bibzp8/verification.json`
+
+- [x] Carry the SDK Watch `, na` address display option into nested
+  property paths. Two saved dump and ELF pairs match stock nested
+  `FILE` members, pointer results, and numeric subarrays.
+  `core/saved-watch-formatted-property-path.ekJQ50/verification.json`
+
+- [x] Link single-level typed USDT pointer arguments. The stock CTF
+  reader and compiled fixture agree on pointer names and argument maps.
+  VitaSDK ARM and Thumb call objects verify patches and registration
+  relocations, including a pointer to a 64-bit value in one ILP32 slot.
+  `cpu/dtrace-usdt-typed-pointers.BBjMKx/verification.json`
+
+- [x] Merge compatible scalar-key DTrace `quantize()`, `lquantize()`,
+  and `stddev()` rows of different key widths. Eleven stock reducer
+  controls and both arrival orders match, including independent
+  addition of the four standard-deviation words and per-CPU values.
+  `cpu/dtrace-agg-histogram-structured-merges.yeFJU2/verification.json`
+
+- [x] Return the complete native replay status payload from the
+  VitaSDK player. The stock ARM player sends `0x01040300` as a full
+  word. Twenty ARM command comparisons match the complete packets.
+  The stock host reader also preserves the word in all six status
+  replies, including unloaded, loaded, tracing, and post-stop status.
+  `gpu/replay-get-status.ejH95f/verification.json` and
+  `gpu/replay-get-status.ejH95f/host-verification.json`
+
+- [x] Open and page nested saved Core View Watch properties by their
+  stock child indices. Original dump and ELF comparisons cover
+  embedded `FILE` members, a nested union, a character pointer, and
+  the last three elements of a 122-element array.
+  `core/saved-watch-property-path.RyO5oI/verification.json`
+
+- [x] Decode equal-extent mixed scalar keys for DTrace `sum()`,
+  `min()`, `max()`, and `avg()`. Fifteen original merge controls
+  and eight compiled-program replays match SDK merge and truncation
+  behavior in both arrival orders.
+  `cpu/dtrace-agg-scalar-value-merges.2ZMmjy/verification.json`
+
+- [x] Parse `-A`, `-G`, and `-h` in grouped detached DTrace compiler
+  options. The stock scanner and command dispatch verify the flags.
+  The Linux compiler produces equivalent anonymous payloads, headers,
+  and provider DOF in grouped and split forms.
+  `cpu/dtrace-compile-primary-audit.uycrhb/artifact-verification.json`
+
+- [x] Parse grouped `-32` and `-64` in the detached DTrace compiler.
+  The original SDK scanner and first-pass dispatcher confirm exact
+  model operands and last-selection precedence. The native adapter
+  emits the requested DOF model and matching pointer and long widths.
+  `cpu/dtrace-compile-grouped-models.vBN8bN/stock-models.json` and
+  `cpu/dtrace-compile-grouped-models.vBN8bN/dtrace-tests.log`
+
+- [x] Compile the Vita `bufpolicy=fill_hw` option on Linux. Ten
+  successful CLI and source pragma cases emit companion DOFs that
+  match the SDK byte for byte in ILP32 and LP64. Six invalid cases
+  match the SDK's refusal and publish neither output.
+  `cpu/dtrace-compile-fill-hw.BOvuGw/verification.json`
+
+- [x] Run `monitor` in the Target Manager prompt. Compare default and
+  literal selection with the original plug-in. A three-unit loopback
+  verifies that it observes the selected owner, follows a new passive
+  registration, preserves both owners, and returns to the prompt on a
+  terminal key. The direct CLI also matches the stock exit code after a key.
+  `network/interactive-monitor.YDnp24/prompt-verification.json`
+  and `network/interactive-monitor.YDnp24/verification.json`
+
+- [x] Retain the Core View frame ordinal across a saved thread switch
+  with `thread select --keep-sdk-frame`. The selected frame matches two
+  original stock tables from the same native dump. A saved inline-frame
+  case also matches explicit frame selection and local inspection.
+  `core/saved-stock-thread-frame-selection.en4AqV/verification.json`
+
+- [x] Drain every native replay range reply after an individual
+  allocation refusal. The optional readback mode publishes the
+  successful bytes with exact per-range result codes and output
+  offsets. The stock and project ARM handlers match mixed, all-refused
+  and whole-request refusal cases on saved allocations.
+  `gpu/replay-partial-readback.ZMEskN/verification.json`
+
+- [x] Extend a verified migrating Occam physical range into the next
+  mapped call through its first SVC. Fifteen stock cutoffs across five
+  callers preserve the completed selected subtree and count the
+  following call under its restored parent. The SVC remains pending at
+  the selected edge.
+  `cpu/occam-post-return-call-boundary.ghiz0i/verification.json`
+
+- [x] Continue that physical range through the recorded syscall resume
+  and return. Thirty original SDK cutoffs across five calls exclude
+  the opaque handler from active time, resume at the mapped PC, and
+  close at the recorded ARM return. Ranges beyond the witnessed
+  return still require proof of the following flow.
+  `cpu/occam-post-return-opaque-syscall.fPKK5Q/verification.json`
+
+- [x] Attribute the verified caller tail after that syscall return,
+  up to the next mapped link in the same scheduler slice. Twenty
+  original SDK hierarchy comparisons preserve caller time and count
+  the next invocation with zero duration at its exact entry.
+  `cpu/occam-after-following-syscall.2nRzkJ/verification.json`
+
+- [x] Attribute a range spanning repeated migrating invocations when
+  the captured links connect their independently proved subtrees.
+  Twenty-seven stock comparisons cover partial waits, resumes, chains
+  of up to five invocations, and the final getter and marker entry.
+  The separate marker body still requires a qualified trace.
+  `cpu/occam-repeated-migrating-ranges.95G5aX/verification.json`
+
+- [x] Sort and truncate verified DTrace aggregation keys of different
+  widths when their native record extents are distinct. Six original
+  sort cases and four signed truncation cases verify the ordering.
+  `cpu/dtrace-agg-mixed-key-width.pfwd5v/verification.json`
+
+- [x] Merge equal-extent, single-scalar-key DTrace `count()` records
+  using the SDK's signed byte hash, comparison and retained row.
+  Nine original merge controls and two full replays match stock,
+  including opposite key width arrival orders and ranked truncation.
+  `cpu/dtrace-agg-equal-extent-merge.KPcAJb/verification.json`
+
+- [x] Apply SDK formatting to saved Core View locals. Both enumeration
+  and indexed inspection match stock types and values on two exact
+  dump and ELF pairs, including all ten fields of a captured record.
+  `core/saved-sdk-local-properties.l2xw7B/verification.json`
+
+- [x] Inspect an explicit native GPU frame with the complete SDK
+  resource views. A composed SGX and GPU RZR preserve both native
+  frame bodies. Selecting frame 399 matches the standalone stock
+  model across 42 draws and 118 PDS/USSE resources. There are 276
+  checked source offsets, 45 original memory blocks and 7 GXP blobs.
+  `gpu/inspect-selected-frame.tu2jVN/verification.json`
+
+- [x] Attribute a verified physical caller tail after its outer
+  return. Forty-nine stock cutoffs match on 18 calls. The extra
+  caller time changes the selected runtime and percentages while
+  the completed subtree retains its measured times.
+  `cpu/occam-physical-post-return.jCGvcY/verification.json`
+
+- [x] Match compiled and native DTrace key descriptors for unseen
+  columns with supported stack, address and mixed keys. Original
+  SDK comparisons verify retained user-key ordering and four
+  replays verify the transition to observed rows.
+  `cpu/dtrace-json-native-keys.iuqRhs/verification.json`
+
+- [x] Use the stock scalar float formatter for saved SDK-text
+  Watch children, including paged array elements and pointer
+  dereferences. Real saved scalar words reproduce stock decimal
+  precision and `QNaN` text at either radix.
+  `core/saved-watch-float-children.afVYRz/verification.json`
+
+- [x] Query native Event Viewer provider definitions without starting a
+  recording. Production loopback replays the original 9,508-byte
+  multipart answer and stock `0x2001` refusal. The output preserves
+  the requester scope, and both the debug owner and the unrelated
+  observer keep their connections.
+  `event/explicit-schema-query.Zfx2ai/verification.json`
+
+- [x] Close multi-slice physical Occam hierarchies at their exact
+  recorded outer returns. Thirty-six stock comparisons cover 18
+  IRQ, multi-wait and migrating caller returns, including callers
+  that move between cores. Saved SDK XML and SQLite match the totals.
+  `cpu/occam-physical-multi-slice-return.wBfT3a/verification.json`
+
+- [x] Match explicit-increment DTrace histogram tuples to the original
+  native descriptors. The stock 3.65 ARM descriptor code omits the
+  zero-sized increment. Replays confirm the resulting descriptor-only
+  and populated `quantize()` and `lquantize()` joins.
+  `cpu/dtrace-histogram-increment.yLdKSe/verification.json`
+
+- [x] Honor the SDK lowercase `, x` suffix when querying children of a
+  saved narrow-character pointer slot. Indexed and paged Core View
+  queries match the original Core File API's child type and value.
+  `core/saved-watch-indirect-hex-pages.zLSBFN/verification.json`
+
+- [x] Support stock console-cache and relay logging commands in the
+  Target Manager prompt. Twenty-two original managed comparisons
+  verify target selection, logging enum output, clamping, and packet
+  capture start, rotation and stop. Stock native IDA and a production
+  loopback debug host verify the 4,096-record cache floor and startup
+  application.
+  `network/interactive-console-controls.Y6dg1K/verification.json`
+
+- [x] Include complete nested physical subtrees at an exact outer
+  return. The saved three-level Mirror's Edge report matches stock
+  at 25 inclusive PA ticks. Five framed ranges preserve all 2,500
+  child calls and match the original stock XML vectors.
+  `cpu/occam-physical-complete-subtree.DDPsiq/verification.json`
+
+- [x] Rank wide exact DTrace histogram totals and match signed
+  64-bit bucket merging. Eleven wide rows match the stock comparators
+  at both tested precision settings. Four inexact controls establish
+  where ordering depends on the native floating-point mode.
+  `cpu/dtrace-wide-histograms.98ziny/verification.json`
+
+- [x] Recognize the saved Watch `@tid`, `@tpid`, `@frame` and
+  `@module_base_address` spellings in SDK-text mode. The original
+  lexer and two exact dump and ELF pairs verify the context values
+  and expression behavior. Existing GDB artificial arrays still work.
+  `core/saved-watch-at-pseudo.zbAqPt/verification.json`
+
+- [x] Match the stock ForceDisconnect branches for an owned target and
+  a target reached through a temporary connection. Five managed cases
+  verify list selection, deduplication and partial success. A two-unit
+  loopback sends NETMP 12 to the temporary target, releases both
+  sessions and keeps the unrelated peer on the owned unit connected.
+  `network/interactive-force-disconnect.Zu6wno/verification.json`
+
+- [x] Report repeated proved leaves in a physical Occam selection
+  with completed and clipped invocations. Forty-five stock cutoffs
+  across the four cores and 1,092 trace packets match. The focused
+  three-call range reports 12,332 self ticks before the final
+  return and 12,333 at the return.
+  `cpu/occam-physical-repeated-range.LBQNb4/verification.json`
+
+- [x] Apply the four DTrace aggregate sort options to formatted and
+  unformatted JSON-only snapshots. Ten original walker comparisons
+  verify 150 joined and 150 ordinary rows. A dynamic replay verifies
+  the ordering after `setopt()` and preserves caller column order.
+  `cpu/dtrace-json-join-sort.nM0vIn/verification.json`
+
+- [x] Resolve SDK Watch `wchar_t` casts on a saved C core whose ELF
+  declares only `_Wchart`. The original dump and matching ELF verify
+  13 stock previews and 12 children with signed 16-bit storage.
+  `core/saved-watch-intrinsic-wchar.Re5YIo/verification.json`
+
+- [x] Route a command's stock single-target selector across the open
+  Target Manager roster. Fifteen managed cases verify the selected
+  target, including console and save import argument parsing. A
+  two-host loopback run routes three settings reads to their intended
+  units. The command checks the selected CPID again before dispatch.
+  `network/interactive-owner-roster.mtkCL2/verification.json`
+
+- [x] Verify the Occam logical ownership boundary after the mixed
+  `BLX LR` range. The mapped scheduler handoff is tick 650260 and the
+  recorded ULT stop marker is 464 ticks later. Original stock exports
+  provide only physical function attribution. The mixed ULT report
+  stops at the verified ownership boundary.
+  `cpu/occam-mixed-ult-owner-boundary.wiIY6C/verification.json`
+
+- [x] Decode default-order joined `quantize()`, `lquantize()` and
+  positive-count `stddev()` in JSON-only DTrace. Six stock comparisons
+  verify 72 cells. The native descriptor and saved program confirm
+  `lquantize()` geometry for a column with zero samples.
+  `cpu/dtrace-json-join-distributions.0jeFpJ/verification.json`
+
+- [x] Apply bare `na` to the captured mixed `FILE*` layout. The
+  original SDK renderer matches the root and 25 child values, including
+  two null fields and a nested mutex array. Removing addresses makes
+  `_Rend` fit in the original preview budget.
+  `core/saved-watch-file-na.7bhsnM/verification.json`
+
+- [x] Keep Target Manager prompt connections active across commands.
+  Ten original managed cases verify target selection, order, partial
+  success and disconnected output. Native loopback starts three
+  real debug hosts, runs `fsroot` through the first two, and verifies
+  release on explicit disconnect, EOF and SIGTERM. The unrelated
+  observer stays connected.
+  `network/interactive-connections.QtpzXc/verification.json`
+
+- [x] Apply bare `na` to saved pointers to numeric C structs and
+  unions. The original SDK renderer matches 12 previews and 70 child
+  names and values on two original dumps. Five anonymous union type
+  labels use GDB's spelling.
+  `core/saved-watch-record-na.MJZXT2/verification.json`
+
+- [x] Preserve stock Occam projection of a captured `BLX LR` alongside
+  its measured return history. Twelve original SDK cutoffs and
+  437 original PA packets match. The last selected range has
+  26 calls over 9,020 PA ticks. The next register transfer lacks
+  the preceding logical owner and parent in the measured history.
+  `cpu/occam-mixed-blx-lr.nVKn8F/verification.json`
+
+- [x] Decode formatter-free joined `min()`, `max()` and `avg()` with
+  default stock ordering. The original walker matches eight orders,
+  46 rows and 138 cells. The JSON preserves raw average counts and
+  sums and the stock zeros for missing values.
+  `cpu/dtrace-json-join-values.4NEkBz/verification.json`
+
+- [x] Dispatch stock `set-setting` from the Target Manager prompt.
+  Seventeen original managed cases verify typed values, target selection,
+  and refusal without a write. Framed loopback verifies native uint32,
+  UTF-8, and empty-string writes, including quoted prompt input. An
+  additional original managed action verifies the resync integer operand.
+  `network/interactive-typed-settings.6p0b7O/verification.json`
+
+- [x] Dispatch `set-battery-charge` from the Target Manager prompt.
+  Thirteen original managed cases verify percentage and selector
+  handling. The CP codec writes field 8 then reads IDs 0–8, reproducing
+  the original nine-line report from the returned values.
+  `network/interactive-battery-charge.kf4yce/verification.json`
+
+- [x] Resolve a whole unseen count or sum column in a JSON-only DTrace
+  join when the native aggregate descriptor uniquely matches an
+  exact compiled statement token. The SDK joined walker confirms
+  zero and a divisor of one when no observed row supplies a template.
+  `cpu/dtrace-json-unseen-join.ZuRnzj/verification.json`
+
+- [x] Apply bare `na` to nested saved integer arrays and pointers to
+  them. Two original dump/ELF pairs verify seven parent previews and
+  22 child records, including all 13 subarrays of a 13 by 1 array.
+  `core/saved-watch-nested-na.AwbFIB/verification.json`
+
+- [x] Continue the mapped Occam hierarchy through taken and not-taken
+  32-bit Thumb conditionals and wide stack returns. Nineteen cutoffs
+  and 301 PA packet comparisons match the original SDK and saved trace.
+  The final cutoff contains 12 calls across 6,430 PA ticks.
+  `cpu/occam-mixed-thumb2.yMoPeC/verification.json`
+
+- [x] Continue the same hierarchy through a mapped register-indirect
+  Thumb call and its early descendants. Eighteen cutoffs and 412 packet
+  checks match. The selected run has 22 calls over 8,152 PA ticks. Captured
+  returns after a wait establish frame membership for the selected run.
+  `cpu/occam-mixed-register-blx.zvy7eR/verification.json`
+
+- [x] Dispatch `name` and `resync-settings` from the Target Manager
+  prompt. Six original managed nickname cases match the selected
+  target, setter argument and immediate output. Four resync cases
+  match target selection through the stock connection request. IDA
+  identifies the original COM setting operand and a framed loopback
+  verifies both typed writes, the nickname readback and CPID refusal.
+  `network/interactive-settings.HuxEuF/verification.json`
+
+- [x] Emit joined count and sum `printa()` rows in JSON-only captures.
+  Two saved traces and the original SDK walker verify column order,
+  repeated columns, and synthesized zero cells with the stock divisor.
+  `cpu/dtrace-json-joined-printa.q6nOig/verification.json`
+
+- [x] Continue the mixed physical and logical Occam hierarchy through
+  mapped child calls and their returns. Thirteen cutoffs match the
+  original SDK call cursor and finalizer. Exact PA packets on two
+  cores verify the flow. At the last cutoff the selected total is
+  1,968 PA ticks across eight calls and the physical import retains 44
+  self ticks. `cpu/occam-mixed-mapped-child.faxjkn/verification.json`
+
+- [x] Apply bare `na` to one-dimensional saved 16-, 32- and 64-bit
+  integer arrays. Two retained dump and ELF pairs verify 237
+  children, including late paging, and the SDK's 149-character
+  truncated preview for a captured 200-element array.
+  `core/saved-watch-array-na.VH6wCo/verification.json`
+
+- [x] Parse source and selector operands at the end of grouped DTrace
+  compiler flags, including groups with `-w`. Emulation of the stock
+  scanner confirms attached and following operands. Grouped and split
+  forms produce equivalent program DOFs and byte-identical options
+  DOFs within ILP32 and LP64. All 169 linked DTrace tests pass.
+  `cpu/dtrace-compile-cluster-operands.NXF5nt/verification.json`
+
+- [x] Preserve typed aggregation rows for formatted singleton DTrace
+  `printa()` in JSON-only output. Two retained captures preserve
+  the format, raw sum 380,562 and normalization factors 2 and 1
+  at the statement boundaries. The stock walker also confirms
+  the low-word variable filter and full variable ID ordering.
+  `cpu/dtrace-json-formatted-printa.4tIzKH/verification.json`
+
+- [x] Apply bare `na` to pointers to saved 16-, 32- and 64-bit
+  integer scalars, including `_Wchart`. The original pointer preview
+  and saved leaves verify 24 root and child cases in both radices.
+  Null and unavailable referents preserve the stock bad-pointer text.
+  `core/saved-watch-numeric-na.cfJXLW/verification.json`
+
+- [x] Keep the physical import subtotal fixed after a verified SVC
+  when its destination is unmapped. The stock cursor emits no graph
+  event for the next physical branch and atom while the syscall is
+  pending. Four captured cutoffs match the stock runtime totals of
+  702, 740, 742 and 792 PA ticks and physical self time of 44 ticks.
+  The following logical atom remains outside this verified range.
+  `cpu/occam-mixed-post-svc.J18yns/verification.json`
+
+- [x] Continue a mixed logical and physical cutoff across verified
+  loaded import flow. Original PAMP, loaded bytes and the stock
+  cursor match three more ULT ranges at 602, 638 and 700 PA ticks.
+  The projected SVC caps physical self time at 44 ticks. The
+  re-authored input preserves the original PTM slices and scheduler
+  timing and ownership.
+  `cpu/occam-mixed-import-continuation.5xMNsc/verification.json`
+
+- [x] Complete the stock prompt's discovery-to-registration workflow.
+  `add` reuses prompt discovery and verifies new CPIDs. `pop` reports
+  additions and skips from named hosts or the local relay. Five
+  original managed cases match output byte for byte, including a
+  host refusal and an empty inventory. The portable control resolves
+  moved unit numbers and preserves existing registrations.
+  `network/interactive-add-pop.2J203y/verification.json`
+
+- [x] Snapshot unformatted singleton DTrace `printa()` in JSON-only
+  output. Two retained captures match the original formatter at
+  each statement, including before and after a clear.
+  `cpu/dtrace-json-printa.FlCdhA/verification.json`
+
+- [x] Apply bare `na` to saved narrow character pointers. Six
+  original pointer cases match detached stock addressless previews
+  in both radices, including null and empty strings.
+  `core/saved-watch-pointer-na.mq4R9k/verification.json`
+
+- [x] Account for verified open imports on both logical and physical
+  scopes in a mixed cutoff query. Three retained ULT ranges match the
+  original SDK runtime totals of 550, 556 and 564 PA ticks. Original
+  trace packets verify both links and later returns. The physical
+  import subtotal is 0, 3 and 7 ticks at those cutoffs.
+  `cpu/occam-logical-physical-call.iGNZxp/verification.json`
+
+- [x] Support bare `na` for saved narrow character arrays. The
+  detached stock formatter matches nine genuine previews and the
+  saved SDK Core File API matches 152 child records, including
+  the final element of a 122-byte array.
+  `core/saved-watch-bare-na.2OhFDh/verification.json`
+
+- [x] Set or remove local registrations through the stock prompt.
+  Eleven managed stock cases verify `default DEVKIT` and `delete`
+  selections, default-last ordering, exact diagnostics and output.
+  The temporary SQLite controls verify the resulting state and
+  roll back an injected mid-delete failure.
+  `network/interactive-registry-edits.PjqMx1/verification.json`
+
+- [x] Rank native DTrace `stddev()` rows during JSON-only `trunc()`.
+  Ten stock comparator controls verify the integer operations on
+  full 128-bit sums of squares. Ranked selection requires positive
+  counts and consistent moments.
+  `cpu/dtrace-json-stddev-trunc.Djiio8/verification.json`
+
+- [x] Verify the Vita SDK histogram action boundary. The stock
+  compiler, Windows aggregation dispatch and 3.65 firmware end at
+  action `0x708`. The detached Oracle compiler assigns `llquantize()`
+  action `0x709` in ILP32 and LP64.
+  `cpu/dtrace-sdk-llquantize-limit.DaVtbL/verification.json`
+
+- [x] Include independently verified physical loop flow in mixed
+  logical cutoff queries. Three retained nested ULT ranges match
+  the stock event cursor and scheduler totals. The original DLL
+  emits no function event for the two captured loop branches.
+  `cpu/occam-logical-visible-flow.qIULsC/verification.json`
+
+- [x] Suppress the address prefix in saved memory Watch displays.
+  The original SDK decoder and formatter match all six memory
+  formats with the spaced or compact `na` modifier, including
+  partial reads and unavailable data.
+  `core/saved-watch-no-address-memory.eMTED9/verification.json`
+
+- [x] Run targeted `discover START END [SUBNET]` in the stock prompt.
+  Nine matched stock plug-in cases cover rule fields, legacy IPv4
+  spelling, empty output, and address refusals. Native UDP loopback
+  verifies the masked and paced unicast forms.
+  `network/interactive-discover-range.hgmqpW/verification.json`
+
+- [x] Rank native DTrace `quantize()` rows during JSON-only
+  `trunc()`. The original comparator and Linux output select the
+  same keys and zero-bucket ties. Fifteen saved histogram reports
+  reproduce their original output.
+  `cpu/dtrace-json-quantize-trunc.hr2Vmi/verification.json`
+
+- [x] Rank native DTrace `avg()` rows during JSON-only `trunc()`.
+  Eight stock selection cases verify signed division, zero counts,
+  raw key ties and the signed overflow boundary. Selected rows retain
+  their raw count, sum and normalization.
+  `cpu/dtrace-json-avg-trunc.kSqGxd/verification.json`
+
+- [x] Include quiet visible physical runtime in stock logical cutoff
+  queries. Three saved mixed fiber/ULT ranges match the original
+  scheduler and event selection, with totals of 60, 14 and 40 PA ticks.
+  The carrier contributes its logical time once. Earlier logical
+  and physical cutoff controls compare unchanged.
+  `cpu/occam-logical-carrier-range.WbNwWf/verification.json`
+
+- [x] Preserve saved SDK Watch context in explicit numeric, memory
+  and UTF-16 formats. The detached stock renderer and Linux evaluator
+  agree on 12 numeric results across two original dumps. Saved module
+  memory and UTF-16 controls verify the same bindings.
+  `core/saved-watch-context-formats.y69xFa/verification.json`
+
+- [x] Run zero-argument `find` from the Target Manager prompt.
+  The original managed plug-in matches stdout, stderr and success
+  in populated and empty inventory cases. The local UDP fixture
+  receives all three native discovery requests from the public
+  Linux command. `network/interactive-find-all.o0NotV/verification.json`
+
+- [x] Apply DTrace aggregate normalization in JSON-only output.
+  Retained Oracle and SDK captures match the stock divisor and raw
+  value. Detached stock tests verify 1-, 2-, 4- and 8-byte factors,
+  per-key inheritance, zero-factor walk behavior and denormalization.
+  `cpu/dtrace-json-normalize.SFFpMJ/verification.json`
+
+- [x] Apply native DTrace aggregate truncation in JSON-only output.
+  Retained Oracle and SDK records verify zero-limit removal. The
+  original comparators verify signed limits and key ordering for
+  ranked scalar and exact linear histogram cases.
+  `cpu/dtrace-json-truncate.VvhLm1/verification.json`
+
+- [x] Refresh native Event Viewer schemas from the owned CP observer.
+  Three stock attach-state controls and seven local owned-monitor cases
+  verify the native request, retained multipart replies, matching-cache
+  suppression, native refusal and refresh after cold power-on. A power
+  completion within a multipart response preserves both query results
+  and interleaved notices. `event/owned-provider-refresh.A455ct/verification.json`
+
+- [x] Apply native aggregation `clear()` in JSON-only DTrace output.
+  Retained SDK and Oracle recordings match the stock formatter for
+  cleared counts and subsequent samples. Keys and linear histogram
+  parameters remain available. `cpu/dtrace-json-clear.i2QcEh/verification.json`
+
+- [x] Print saved heap view output independently of free-list checker
+  completion. The original SDK matches reports from intact native
+  cores and saved heaps. A local unavailable-checker control still
+  prints the captured linear chunks in view mode.
+  `core/saved-heap-view-mode.8T91oy/verification.json`
+
+- [x] Use an exactly reconciled counted normal I-sync in inferred-clock
+  PFT elapsed timing. Original PAMP and the SDK parser verify two new
+  exact spans on core 0 of the retained two-core archive. Seven
+  control histories are byte-identical.
+  `cpu/pft-counted-inferred-restart.3kjqvy/verification.json`
+
+- [x] Use a uniquely reconstructed partial PTM timestamp after a
+  normal restart in inferred-clock mode. Original PAMP and the SDK
+  decoder verify a 162,189-tick exact span and a 10,826,331–10,826,332-tick
+  parent range on core 0 of the retained two-core capture. Seven
+  control histories compare byte for byte.
+  `cpu/pft-inferred-post-restart.apTa2k/verification.json`
+
+- [x] Match replay heartbeat and display-queue selection. Ten ARM
+  comparisons use retained surface templates and boundary controls.
+  Early scene reads use a null heartbeat and full frames keep the last
+  display-compatible surface. The explicit offscreen path queues while
+  the capture starts and completes, then returns to the null heartbeat.
+  `gpu/replay-heartbeat-selection.6QFZpj/verification.json`
+
+- [x] Provision exact timers through DTrace provider patterns. Three
+  compiled count fixtures and the stock 3.65 matcher agree on the
+  requested 31, 37 and 41 ms timers. One lookup per exact name runs
+  before the original probe descriptions are enabled.
+  `cpu/dtrace-patterned-timer-selectors.sFTGWp/verification.json`
+
+- [x] Resolve saved `$module_base_address` as the lowest executable
+  address of the selected SDK frame's module. The detached stock
+  handler matches 30 saved module rows and the Linux evaluator checks
+  13 frames from two exact retained dump/ELF pairs.
+  `core/saved-watch-module-base.Y7QMW0/verification.json`
+
+- [x] Bound unstamped PFT endpoints with native syscall edges and an
+  adjacent hardware timestamp in the same scheduler run. Original
+  PA packets and stock scheduler rows verify 51 newly bounded calls
+  across four captures, including six cross-core delay calls. The
+  two four-core control histories compare byte for byte.
+  `cpu/pft-cross-core-endpoints.W9V75w/final-verification.json`
+
+- [x] Resolve saved `$frame` as the SDK's signed stack frame index.
+  The original evaluator path and Linux output match 11 saved
+  SDK frames, including distinct inline and caller indices at one PC.
+  `core/saved-watch-frame-index.mUQHh9/verification.json`
+
+- [x] Provision exact unqualified and wildcard DTrace timer names
+  before ENABLE. Three detached count programs and the original 3.65
+  provider agree on a 17 ms timer. Linux sends one lookup for each
+  distinct timer and retains the compiled probe selector.
+  `cpu/dtrace-unqualified-timers.6pwFYT/verification.json`
+
+- [x] Match stock scene finishing in overlapping replay. The original
+  and VitaSDK ARM render loops both call GXM Finish 0, 9, and 0 times
+  on an ordinary nine-scene frame as overlap changes. The VitaSDK
+  player waits at stop, successful reload, CPU clear and result
+  reset, and error boundaries. A ready readback waits for all three
+  selected scenes. `gpu/replay-overlap-fence.isYrW8/verification.json`
+
+- [x] Convert independently counted PFT self time when an unmapped
+  child leaves inclusive time unknown. Four mapped fragments at
+  333/444 MHz establish 74 self cycles and 281 quarter PA ticks in
+  a retained capture. The inferred XML and SQLite exports carry that
+  value separately from the stock clock estimate. Four other
+  archived call histories compare unchanged.
+  `cpu/pft-adjacent-edge-clock.sYMUBj/verification.json`
+
+- [x] Evaluate saved `$tpid` as the SDK's unsigned 32-bit process ID.
+  The native stock dispatcher, process getter and numeric type path
+  match both saved process notes. The Linux evaluator verifies the
+  type, arithmetic, radices and stable value across saved threads.
+  `core/saved-watch-process-id.BAodSo/verification.json`
+
+- [x] Match usable 64-bit DTrace rate conversions and active option
+  diagnostics. Twenty active stock inputs confirm integer and unit
+  boundaries. One wrapped nonnegative interval produces the same next
+  aggregation deadline in both schedulers. The Linux scheduler still
+  rejects negative intervals.
+  `cpu/dtrace-rate-boundaries.eUbe9o/verification.json`
+
+- [x] Match stock replay file-window progress. Three saved REP streams
+  produce identical progress notifications in both ARM binaries,
+  including the retained `46, 92, 100, 100` sequence. All 282
+  pre-relocation payloads and reserved allocations match their expected
+  byte hashes. A short second-window read keeps the current replay loaded.
+  `gpu/replay-file-progress.SsOwfk/verification.json`
+
+- [x] Recover exact elapsed PFT endpoints near a slice edge using
+  fully counted exceptions. Three saved captures contribute 172
+  additional exact spans. Raw PAMP packets independently verify
+  both endpoints and scheduler ownership. The two four-core control
+  histories and the separate stock callgraph outputs compare unchanged.
+  `cpu/pft-edge-handler-clock.FGK3nU/verification.json`
+
+- [x] Accept native DTrace rate spellings in active `setopt()` records.
+  The stock setter and scheduler agree with the Linux callback path
+  on new aggregation and principal-buffer deadlines. The stock
+  status interval remains a setup-only option.
+  `cpu/dtrace-dynamic-rates.bKownz/verification.json`
+
+- [x] Preserve native replay loader errors in the player and CLI.
+  The stock ARM reader and the VitaSDK player agree on eleven read,
+  record and capacity failures and accept three valid REP streams.
+  Failed staged loads retain the project player's previous slots.
+  `gpu/replay-loader-status.YgPnUC/verification.json`
+  A rebuilt host reader also accepts 62 corpus outputs, including
+  two footerless outputs with warnings, and refuses two incomplete
+  inputs. `gpu/replay-loader-status.YgPnUC/corpus-regression.json`
+
+- [x] Print the full saved child collection in stock-text evaluation
+  of explicitly formatted UTF-8 and UTF-16 arrays. The original
+  managed renderer matches all 372 child rows using a property
+  adapter checked against the retained dump.
+  `core/saved-watch-complete-text-children.piOHYh/verification.json`
+
+- [x] Find visible physical-thread PFT invocations by name or address.
+  The original SDK collector and sorter match 1,242 rows across 64
+  saved comparisons, including elapsed overlap across a scheduler
+  gap and a stock IRQ clock correction. A nested same-address control
+  confirms the SDK lookup's recursive-call behavior.
+  `cpu/occam-function-find.ySEne4/verification.json`
+
+- [x] Initialize both replay mask controls at base load and preserve
+  the requested trace mode across a successful load. Nineteen stock
+  and VitaSDK ARM command sequences compare preloading slot 1's masks,
+  applying them when its file arrives, resetting them with a new base,
+  and continuing to render through both kinds of trace reload. The
+  stock dispatcher also confirms the unknown-command reply and mask
+  cancellation.
+  `gpu/replay-pending-alternate.oP0wCn/verification.json`
+
+- [x] Page saved UTF-16 Watch expressions explicitly formatted with
+  `, su`. The saved SDK comparison matches all 11 child records across
+  four array and pointer cases. A late page also matches the original
+  saved bytes.
+  `core/saved-watch-explicit-utf16-pages.qgdFmu/verification.json`
+
+- [x] Accept grouped detached DTrace compiler switches such as `-eFqS`.
+  The stock x86 option scanner returns the same switches and operands
+  as separate flags. The linked Linux compiler produces equivalent
+  program DOF and identical options DOF under ILP32 and LP64.
+  `cpu/dtrace-compile-short-clusters.78gASI/verification.json`
+
+- [x] Batch replay allocation reads and match ready-state readback
+  and draw handling. Both ARM binaries match the replies and effective
+  render masks for 21 offline requests. The comparisons cover splitting
+  a range across packets, reading from either compatible slot, returning
+  per-range errors, preserving masks after surface reads and changing
+  the inactive draw mask without changing the active playback binding.
+  `gpu/replay-readback-ranges.Ye6V6f/verification.json`
+
+- [x] Apply stock thread visibility to Occam marker searches. The
+  SDK agrees on 1,280 rows across 240 comparisons from five saved
+  inputs. The unfiltered marker output and raw XML compare byte for
+  byte with the prior outputs.
+  `cpu/occam-marker-search-visibility.nRcLst/verification.json`
+
+- [x] Accept explicit UTF-8 suffixes in saved indexed and paged
+  Core View queries. Two saved native dumps verify 67 child rows in
+  13 original SDK cases. A separate late-page check uses the original
+  collection for the same saved array.
+  `core/saved-watch-explicit-utf8-pages.GWDOnn/verification.json`
+
+- [x] Accept the stock `-F` flow-indent shorthand in the detached DTrace
+  compiler. A timer aggregation verifies equivalence with `-x flowindent`
+  and clearing the option with a source pragma. All 159 linked DTrace
+  tests pass. `cpu/dtrace-compile-flowindent.rA2SDa/verification.json`
+
+- [x] Accept the stock `-q` shorthand in the detached DTrace compiler.
+  The option follows `-x quiet` through libdtrace. A timer aggregation
+  produces the same program and options DOFs for both spellings, and a
+  source `quiet=unset` clears the setting. All 159 linked DTrace tests
+  pass. `cpu/dtrace-compiler-retry-host.hF9pZL/linked-dtrace-final.log`
+  and `cpu/dtrace-display-source.xgNjA5/compiler-comparison.json`
+
+- [x] Match native replay slot selection and load transitions. Fifteen
+  offline comparisons exercise both ARM binaries, including loading the
+  alternate without switching, rendering upon selection, rejecting a
+  switch during tracing, and clearing the binding for an empty alternate.
+  The VitaSDK player also preserves the prior slots after a staged load
+  fails. `gpu/replay-slot-lifecycle.N7usVb/verification.json`
+
+- [x] Apply the stock right-edge cutoff to named logical callers with
+  direct Thumb leaf children. Ten saved ULT ranges match the original
+  hierarchy, call counts and inclusive and exclusive times.
+  `cpu/occam-logical-stock-nested.O40yCC/verification.json`
+
+- [x] Display explicit `, s` and `, s8` UTF-8 previews in SDK-text mode.
+  Two native dumps match 11 SDK results and all 67 child rows. Two stock
+  previews extend past the declared array extent. This tool stops at
+  that extent and marks the preview with an ellipsis.
+  `core/saved-watch-explicit-utf8.fPZA5e/verification.json`
+
+- [x] Refresh Event Viewer provider definitions when a passive observer
+  attaches. The compiled SDK request matches the monitor's tagged TSMP
+  body. A retained 9,508-byte multipart response matches the captured
+  XML and stays ordered with native events. A retained refusal delivers
+  the original result while later native events continue. A controlled
+  inline change takes precedence over its attach snapshot.
+  `event/passive-provider-refresh.i3f3aK/verification.json`
+
+- [x] Apply the stock right-edge cutoff to a proven fiber or ULT leaf.
+  The original SDK finalizer and scheduler code match six retained
+  logical leaf ranges, including migrated contexts and a ULT wait
+  capture. The exact saved history and decoder clock prove both call
+  edges and the single logical activation.
+  `cpu/occam-logical-stock-right.wKJbXU/verification.json`
+
+- [x] Apply SDK Watch formatting to explicit child and paged property
+  queries. The original Core File API matches all ten WatchBits fields
+  in both radices and 25 FILE members through the saved CLI. An array
+  page at indices 196–199 matches its saved byte reference.
+  `core/saved-sdk-property-pages.p5jqrG/verification.json`
+
+- [x] Monitor registered targets without an owned debugger socket.
+  Five default, named, hardware-ID and invalid-selector controls match
+  the compiled SDK plug-in after deduplication. Two framed TCP units
+  deliver their own power notices with verified CPIDs and retain their
+  existing protocol owners. A new passive registration is observed
+  after its registry event in the follow-mode fixture.
+  `network/monitor-passive-registered.CXZaXh/verification.json`
+
+- [x] Use saved CPSR.E to predict next PCs for BE-8 data loads. The
+  Cortex-A9 emulator matches 28 ARM and Thumb cases, including ten
+  corrected LDR, LDM, POP and TBH targets. Little-endian controls,
+  byte table branches and direct instruction decoding match the baseline.
+  `debug/arm-be8-step.OAuxWi/verification.json`
+
+- [x] Include verified fiber and ULT invocations in native function
+  range queries with physical thread filters. Complete-call placement
+  checks cover a fiber, dual and migrated ULTs, and a blocking ULT wait.
+  The range requires scheduler ownership and bounds for each endpoint.
+  One-tick boundary controls and a conflicting saved endpoint are refused.
+  `cpu/occam-logical-hierarchy-range.B0eMzM/verification.json`
+
+- [x] Preserve explicit RAW SELF paths that look like an installed title ID.
+  Both Linux launch clients select native LOADP opcode 0 for these
+  executable paths. The stock client prefix and AppMgr option normalizer,
+  followed by the original server serializer, match eight complete
+  LOADP bodies. The controls cover normal and create-only flags,
+  host-relative options, Unicode, empty fields and exact argv strings.
+  `network/loadp-explicit-raw-path.ZYDEu2/verification.json`
+
+- [x] Match the SDK's whole-capture function runtime denominator. Exclude
+  scheduler-only threads and account for verified fiber and ULT execution
+  separately from physical-thread time. Original SDK routines confirm the
+  behavior across ten saved logical-scope tables, two native histories and
+  two scheduler-only controls. The selected ARM control reports 338,727
+  ticks after excluding a thread that has no function records.
+  `cpu/occam-logical-hierarchy.W1sQvC/verification.json`
+
+- [x] Dispatch the six SDK power commands for a registered target list.
+  Original compiled plug-ins match ten cases covering selector order,
+  default selection, deduplication and a failed target alongside successful
+  peers. Detached CP replies verify per-unit wire modes, standby wake and
+  the acknowledged shutdown recovery through mode `0x8001`.
+  `network/registered-power-batch.zgb9Mg/verification.json`
+
+- [x] Clip the selected function tree at the SDK's right edge across
+  multiple physical threads. The original SDK finalizer and runtime
+  routines match 18 clipped invocations across nine shared cutoffs in
+  two saved captures. Four single-thread results match byte for byte.
+  `cpu/occam-stock-multithread-cutoff.QMXMZO/verification.json`
+
+- [x] Match saved Core View link-mismatch diagnostics for captured free
+  lists. Both CLI routes match the six stock reports from two detached
+  reciprocal-link controls. Another 21 prior reports match their stock
+  outputs.
+  `core/saved-heap-reciprocal-links.ASi35N/verification.json`
+
+- [x] Compile a complete zero-draw frame and load the resulting REP.
+  The original SDK exporter and both replay readers accept an isolated
+  retained drawless job. Both images retain the same scene, job, render
+  target and 2,088,960 captured color bytes. The original ARM VDM builder
+  reports zero submitted bytes for each image.
+  `gpu/replay-zero-draw.SzcYpx/verification.json`
+
+- [x] Submit the SDK's empty draw bitmap for a zero-draw replay. The
+  original ARM request processor and response builder accept the
+  two-byte final mask in either slot. The identical request preserves
+  the previous mask and returns `0x40003` for a nine-draw image.
+  `gpu/replay-zero-draw-mask.LbFAXH/verification.json`
+
+- [x] Apply stock per-process thread visibility to saved function
+  hierarchies. The SDK filter and clipped-runtime routines match 23
+  comparisons. A native selection retains 64 calls on two physical
+  threads. A tighter range returns two visible calls by excluding an
+  unselected thread before resolving PA endpoints. Raw XML is byte-identical.
+  `cpu/occam-function-hierarchy-visibility.1WtTQJ/verification.json`
+
+- [x] Inspect a saved SDK frame's source by ordinal, including source-only
+  inline frames. GDB matches the stock document ranges for the original
+  inline frame and caller. A raw-ELF diagnostic resolves the inline
+  source-only row and returns its exact local lines with the evaluator
+  frame preserved.
+  `core/saved-sdk-source-frame-selection.6iYRAN/verification.json`
+
+- [x] Decode Event Viewer query errors from the SDK host IPC format.
+  The original server IPC writer and client notification writer and
+  reader match four complete host frames. Offline inspection and Monitor
+  follow preserve the SDK target ID, error word and file offset. A genuine
+  stock producer and its delivery audience still need verification.
+  `event/sdk-host-query-errors.av9HWK/verification.json`
+
+- [x] Decode SDK host schema notifications in native IPC order. The
+  original stock writer and client reader match two retained
+  `_TMSERVER_` XML versions byte for byte. Inspection and Monitor keep
+  both versions and the interleaved SDK query error for the chosen
+  target. A different target is excluded. Native provider replacement
+  on the DevKit remains pending.
+  `event/sdk-host-schema.u3tuTv/verification.json`
+
+- [x] Import native Event Viewer records from a saved SDK host IPC stream.
+  Original SDK writers and readers verify 93 stored event records across
+  three captures. All three imported EVNT files match the retained bytes,
+  including provider revisions and a stock-saved DevKit capture. The
+  revision fixture verifies exclusion of another SDK target. Inspection
+  and Monitor also expose the unmodified payload and native event fields.
+  `event/sdk-host-event-records.dv9E12/verification.json`
+
+- [x] Compare Monitor custom protocol callbacks with the stock CLI.
+  The original compiled sink and a local control-socket test agree on
+  all nine callback messages. The observer follows the existing owner's
+  registrations. It skips valid and malformed setting notices from other
+  units before decoding them.
+  `network/monitor-custom-callbacks.1n8P0g/verification.json`
+
+- [x] Compare the saved Core View source ranges. GNU GDB 15.1 reproduces
+  seven original COM document ranges on two saved core/ELF pairs, with and
+  without explicit local source. SDK and GDB ranges remain independently
+  available. A range remains absent where the original scope is ambiguous.
+  `core/saved-stock-source-ranges.ndG8dN/verification.json`
+
+- [x] Reduce the cost of decoding OpenCSD records for invocation histories.
+  A rebuilt bridge sends buffered binary records and older helpers fall
+  back to text. Three alternating runs on a 110 MB history reduce median
+  wall time from 7.900 to 6.782 seconds. An independent 160 MB history
+  takes 16.154 seconds, down from 18.785. Histories, summaries, detailed PA
+  events, aggregate reports and raw companion results match byte for byte.
+  `cpu/pft-call-history-hotpath.1jGPRM/verification.json`
+  The current parser also reproduces the retained 822,562-range startup
+  history and summary byte for byte in 16.3 seconds.
+  `offline-parity-source-and-enum-tags.80ZZ5b/pft-startup-verification.json`
+
+- [x] Read and format `ITarget.ActivationKey` and `FormattedActivationKey`
+  offline. A loopback relay verifies the named TSMP property request and
+  rejects wrong names, types and lengths. The original SDK formatter
+  matches three synthetic 20-byte replies and rejects two invalid lengths.
+  `network/activation-key-offline.NkY5dP/formatter-verification.json`
+
+- [x] Stage a supplied signed activation file and check the apply and
+  restart sequence offline. The original SDK serializer matches seven
+  TSMP bodies with ASCII and UTF-8 paths. The loopback queue verifies
+  byte-identical staging, CP identity, rejection, loss of a reply and
+  restart ordering after a successful reply.
+  `network/activation-file-offline.JeutRM/stock-serialization.json`
+- [x] Run standalone activation from cold power. The host test waits
+  for startup, binds the returned CPID, and serves the original file over
+  DRFP while the CP handles TSMP 4/4. Acceptance precedes restart. Verify
+  the SDK's Syscon mode `0x8001` fallback on native shutdown failure or
+  transition timeout, and graceful shutdown after a standby resume.
+  `network/activation-managed-offline.q2zhE2/verification.json`
+- [ ] Verify the real CP route and complete activation with a genuine
+  signed file on the DevKit.
+
+- [x] Implement the local CPUP package transfer and completion sequence.
+  The original x64 serializers match all six command bodies across
+  twelve requests. The mock USB tests verify extraction of PUP segment
+  `0x2006`, unchanged bytes, 16 KiB transfers, native progress, and
+  context abort after a transfer or completion failure.
+  `network/cpup-recovery-offline.XIzuhJ/serialization.json`
+- [x] Reacquire the original CP after an acknowledged recovery. IDA confirms
+  stock's 12-second arrival deadline and CPID selection. The offline USB
+  fixture accepts a matching CPID and package version after initial absence,
+  a different board, and a stale version reply. A persistent foreign CPID
+  expires without a version query or another update request.
+  A same-version recovery requires a USB reappearance and accepts reuse
+  of the original USB address after a witnessed absence.
+  `network/cpup-reconnect-offline.RwXcxT/verification.json`
+- [ ] Verify CP recovery and post-restart readback of a genuine package
+  on the DevKit. Three original PUPs confirm the little-endian `pUpC`
+  package signature and the exact `0x2006` extent.
+  `network/vitaos-update-offline.eWC1sk/genuine-pup-validation.json`
+
+- [x] Supervise the stock `cpupd` workflow offline. Three original PUPs
+  stage unchanged with their original `0x204` worker. The x64 SDK matches
+  three launch bodies and 13 notice cases. Run one launch, two detach
+  phases, renewed file serving and final version readback in the host
+  fixture. Verify failure and busy handling, and distinguish an ordinary
+  TCP loss from a direct USB detach.
+  `network/vitaos-update-offline.eWC1sk/verification.json`
+  `network/system-update-protocol.3Znt1C/verification.json`
+- [ ] Verify actual VitaOS installation and both CPID-matched reboots on
+  the DevKit with an applicable SDK PUP.
+
+- [x] Compare Occam thread plots with stock process-scoped visibility.
+  The original scheduler-bar filtering and clipping match 6,629 rows
+  across 112 saved-capture comparisons. Raw XML is byte identical.
+  `cpu/occam-thread-plot-visibility.7ptPpg/verification.json`
+
+- [x] Apply the same thread visibility rules to Occam Summary View. The
+  stock process, core and syscall routines match 88 scopes across six
+  saved inputs. Hidden thread bars still count toward observed core time,
+  and frame statistics, the companion timeline and raw XML match their
+  prior output.
+  `cpu/occam-summary-thread-visibility.U7M5cX/verification.json`
+
+- [x] Refine inferred-rate PFT elapsed intervals inside verified clock
+  windows. Across four retained archives, ten intervals narrow and nine
+  become exact. All non-elapsed fields match on 65,498 records. The raw
+  PAMP comparison verifies both named wait durations in Perfetto.
+  `cpu/pft-inferred-anchor-refinement.8fPfCX/verification.json`
+
+- [x] Verify exact PFT timing inside the final timestamp interval of a
+  saved slice. The last three agreeing intervals supply the clock rate.
+  Both raw PAMP cycle counts and stock scheduler intervals verify 33
+  newly exact invocations. All non-elapsed fields match across 26,096
+  records.
+  `cpu/pft-mirror-parent-handoff.QSZAZL/terminal-verification.json`
+
+- [x] Recover active rates for PFT calls at a saved slice boundary.
+  Three agreeing complete intervals establish the rate when the call
+  lies between captured stamps. Across six archives, 36 returns gain
+  rate and bracket fields, with other fields equal across 84,530 records.
+  Original PAMP verifies three mixed-clock calls, including the
+  111,005.25 PA-tick measurement. The separate stock whole-tick aggregates
+  match the original SQLite exports.
+  `cpu/pft-active-rate-edge.eYORDr/verification.json`
+
+- [x] Complete measured before-wait and after-wait totals in both
+  retained mixed-clock captures. Successful native clock requests and
+  same-run PTM calibration provide the rates. Raw PAMP checks 14 newly
+  timed named calls. Both stock projections retain their original
+  bytes. The first capture's unmapped parent interval still leaves its
+  measured inclusive total unknown.
+  `cpu/pft-measured-rate-groups.S1D5IC/verification.json`
+
+- [x] Match saved Sulpha range queries with the stock reader. The 160
+  Local range queries match under UTC and Europe/Zurich, including the
+  daylight saving gap and overlap. Verify 644 CLR timestamp conversions
+  and retain the 36 UTC-tagged and untagged query matches.
+  `sulpha/stock-tagged-event-range.VrvLfT/verification.json`
+  `sulpha/stock-local-event-range.sDcCpZ/verification.json`
+
+- [x] Compare compound and function Watch types with stock. GNU GDB 15.1
+  reproduces nine stock C array and pointer declarations, three scalar
+  controls and 24 function and function-pointer declarations on the original
+  saved dump and ELF.
+  `core/saved-watch-compound-type.zZf9pF/verification.json`
+  `core/saved-watch-function-type.dlRAJP/verification.json`
+
+- [x] Render narrow C string literals in saved Core View. The original
+  COM result, stock formatter and GNU GDB 15.1 agree on the SDK type
+  and decoded quote, backslash and newline. Verify both value commands,
+  four saved-pointer controls, and the formatter's empty and NUL cases.
+  `core/saved-watch-string-literal.WOK5Xo/verification.json`
+
+- [x] Compare PFT parser performance and output on the same saved captures.
+  Skip building unused range events, retain the compact JSON encoder, and
+  index code and symbol ranges once per stock callgraph. Compare byte-for-byte
+  call logs and summaries from two complete archives, estimated PA timing
+  and the detailed event export. Compare overlapping entries and three stock
+  hierarchy projections against the previous parser. Verify direct function
+  and call-site aggregation against the invocation log without requiring
+  JSONL output in the aggregate workflow.
+  `cpu/pft-parser-performance/verification.json`
+
+- [x] Recheck the full direct call profile with the packed bridge.
+  The retained core-2 capture contains 37,766,812 ranges, 5,989,759
+  calls and 4,577,851 timed returns. The current command produces a
+  byte-identical 3,609,596-byte summary in 151.65 seconds using the
+  embedded executable maps. An independent startup capture also
+  matches all function and call-site totals from its saved JSONL.
+  `cpu/pft-retained-whole-profile.GgmQ6r/{verification,startup-comparison}.json`
+  A repeat with the current host code matches the same summary in
+  145.7 seconds using direct aggregation.
+  `offline-parity-declarators-indexing.hYQX4k/pft-full-profile-verification.json`
+
+- [x] Verify standalone vertex-processing resource references through both
+  complete saved-capture readers. Clear two fence flags in a copy of a native
+  SGX and preserve the executable pointers and backing bytes. Stock and Linux
+  agree on 148 resource IDs, 298 set references and 434 use references with
+  kinds 6 and 13 present. Two more authored controls verify ungrouped texture
+  sets and uses at a single draw and at the terminal position. A live GXM
+  title that emits these standalone commands remains unwitnessed.
+  `gpu/standalone-sgx-control.YHrq1f/comparison.json`
+  `gpu/standalone-sgx-control.YHrq1f/texture-comparison.json`
+
+- [x] Verify standalone resource queries on complete SGX emitted by the
+  original target module. Detached ARM controls cover standalone PDS,
+  its compiled USSE launch, and its texture input on separate pages.
+  Three terminal cases and two retained eight-draw cases match the
+  stock reader on 91 resource identities, 123 sets and 157 uses. The
+  embedded RZR reports the same results. Both REP compilers preserve
+  the job bounds, and the C loader accepts all ten images. The compiler
+  now rejects render target capacities that the player would refuse.
+  The query is verified offline. Live title emission remains unverified.
+  `gpu/native-standalone-salvage.lDLLgv/verification.json`
+
+- [x] Preserve native replay macrotile grids. Eight SGX controls match
+  all 160 target words emitted by the stock host and the original ARM
+  setup's complete GXM parameter blocks. The writer handles explicit
+  custom counts and the legacy single-sample inference when the flags
+  record is absent. The host loader accepts all sixteen files, and the
+  project SELF builds with the hard-float VitaSDK ABI.
+  `gpu/replay-target-flags.2Rndvw/verification.json`
+  `gpu/replay-target-flags.2Rndvw/target-abi.log`
+
+- [x] Compile standalone vertex state and honor native replay job bounds.
+  Compare five authored SGX variants using the original stock writer.
+  Match all 515 submitted VDM commands after normalizing per-job draw
+  ordinals, and follow each standalone relocation to its captured PDS,
+  USSE or texture data, including split and swapped DOUTT constant pairs.
+  The native player excludes the closing slot at each job's exclusive end.
+  The host loader accepted all ten comparison files and the 60 replay images
+  rebuilt from 30 original captures.
+  `gpu/standalone-replay.3JhEZg/verification.json`
+  `gpu/standalone-replay.3JhEZg/corpus-verification.json`
+
+- [x] Compile textures captured across adjacent memory sections. Split one
+  memory section in a retained SGX without changing the captured payload.
+  Both texture references relocate to the original 256 bytes. The stock
+  model emits diagnostics 7 and 18 and its writer uses `0xcd` placeholders.
+  The project output matches all 103 submitted VDM commands. The C loader
+  validates both files and 60 images from the 30 original capture controls.
+  All 60 original-control images match the prior compiler byte for byte.
+  A host fixture also verifies that a four-byte gap causes rejection.
+  `gpu/replay-split-memory.L4ZAmh/verification.json`
+  `gpu/replay-split-memory.L4ZAmh/prior-compiler-byte-comparison.json`
+
+- [x] Apply per-process thread selection to Occam function plots. The original
+  x86 predicates and chart calculations match 2,967 point comparisons in
+  48 scopes. Single-thread output remains byte identical. The initial
+  synchronized ARM comparison verified 130 of 136 stock-counted invocations.
+  `cpu/occam-function-thread-visibility.ri4HTM/verification.json`
+
+- [x] Recover five more exact PFT chart points in the synchronized ARM
+  witness. Original PAMP counts verify four continuous IRQ spans and one
+  partial timestamp recovered from a later complete anchor. The RZR alone
+  now yields 135 of 136 points. The last call's earlier timestamp exists
+  in the original PAMP stream before the retained RZR slice.
+  `cpu/pft-function-six-arm-endpoints.zRQjo7/verification.json`
+
+- [x] Recover the remaining exact point with the original PAMP companion.
+  The complete physical slice and original scheduler ownership match.
+  The recovered point has 18,501 elapsed PA ticks and 8,682 on-core ticks.
+  All 136 points are present. The native RZR-only call history remains
+  byte identical. Unrelated, ambiguous and wrong-owner companions fail.
+  `cpu/pft-raw-pa-companion.ROqHMK/verification.json`
+
+- [x] Evaluate the saved `$tid` pseudo-register. Real GDB reproduces the
+  stock enum expression through both SDK-text value commands and reports
+  the selected native ID when switching between two saved threads.
+  `core/saved-watch-thread-id.E7O9BN/verification.json`
+
+- [x] Evaluate integer arithmetic on the selected saved frame's `$pc`.
+  The original SDK and real GDB agree on both the Thumb-aware result
+  and the explicitly aligned result across both SDK-text value commands.
+  `core/saved-watch-context.YhnWyk/verification.json`
+
+- [x] Render saved SDK-text wide literals with real GDB on the original
+  C core and ELF. Match the stock surrogate-pair and isolated-high and
+  isolated-low code-unit cases. Saved wide pointers and raw GDB behavior
+  retain their baseline output.
+  `core/saved-watch-wide-literal.vqfNAq/verification.json`
+
+- [x] Match stock wide-hex escape narrowing. Real GDB verifies the
+  archived COM result and three additional numeric controls on the
+  original C core and ELF. Native stock lexer execution confirms the
+  full hex run and low-16-bit result.
+  `core/saved-watch-wide-hex-escape.SSvVe8/verification.json`
+
+- [x] Preserve escaped backslashes in saved SDK-text wide literals.
+  Four actual stock lexer and formatter controls match GDB on the
+  original C core and ELF. Eleven existing literal and pointer
+  controls match their baseline, along with raw GDB and a composite
+  C expression.
+  `core/saved-watch-wide-backslash.nML8jC/verification.json`
+
+- [x] Match the saved SDK-text type of a complete parenthesized
+  `sizeof(...)` expression. On the exact saved core and ELF, GDB
+  evaluates the array expression and displays stock's `unsigned int`
+  result. Eight existing controls match their baseline.
+  `core/saved-watch-sizeof-type.Xv3f2f/verification.json`
+
+- [x] Match the stock SGX warning model at replay compilation. Compare
+  original, closed-at-scene and closed-at-memory inputs with one and
+  three captured scenes. Each writer produces identical REP bytes across
+  the ending variants. The command stream matches stock, and the host
+  loader accepts all twelve outputs. Both readers reject an input that
+  ends before memory-end. The SDK browser exports retain the resource maps
+  and report the missing metadata boundaries. A capture produced by the
+  native salvage handler is still needed for loss-path acceptance.
+  `gpu/footerless-replay.qcuq0e/verification.json`
+
+- [x] Recover an opaque PFT return immediately before an IRQ when the
+  trace records the branch and the same continuation address. In the
+  retained Mirror's Edge capture, withholding the leaf instructions
+  preserves the parent link, native return offset and 30 measured inclusive
+  and elapsed cycles. The later unresolved parent handoff and leaf's
+  exclusive time remain unknown. Exact-map output is byte-identical, and
+  2,512 opaque returns match their original branch offsets and ancestry.
+  `cpu/pft-unmapped-return-before-irq.hJfDkW/verification.json`
+
+- [x] Audit the next saved Mirror's Edge parent handoff against the raw
+  stream. Its later return branch is present. An intervening exception
+  lacks a return PC, its raw syscall entries lack paired exits, and trace
+  restarts at a kernel address after a 115,410 PA-tick scheduler gap. The
+  data leaves the original parent stack unresolved. Exact-map, masked,
+  migration and ULT controls remain byte identical.
+  `cpu/pft-mirror-parent-handoff.QSZAZL/verification.json`
+
+- [x] Compare Sulpha time ranges and saved Watch type queries with stock.
+  Match eleven native DataStore interval results, including tied seek
+  checkpoints and the positive-tick terminal omission. The ordinary
+  event listing keeps the final row. Reproduce ten stock builtin type
+  spellings for the saved Core View `, t` option using GNU GDB 15.1 and
+  the original dump and ELF. Complex type spellings remain open.
+  `sulpha/stock-event-range.cfSjQX/verification.json`
+  `core/saved-watch-type-query.mEuNi0/verification.json`
+  `core/saved-watch-type-query.mEuNi0/real-gdb-verification.json`
+
+- [x] Verify saved companion reports against stock code and data. Occam's
+  syscall plot selection matches 5,932 points in 64 comparisons. Its
+  raw XML output is unchanged when visibility filters apply to the plot.
+  DTrace reads saved probe listings and reproduces stock plain and verbose
+  reports. Core dump filename identity matches four completed dumps and
+  one cancelled dump, and the original 3.65 destination selector passes
+  twelve offline scenarios. A later live selector-0 run also verifies
+  fallback from the unavailable host path to `ux0:data/`.
+  `cpu/occam-syscall-visibility.opGUdW/verification.json`
+  `cpu/dtrace-saved-probes.o4Ut6E/verification.json`
+  `core/saved-native-name-report.V5V3Vm/stock-destinations.json`
+
+- [x] Compare three stock host behaviors using retained captures and code.
+  The Occam timeline thread selection matches 371 filtered records. Core View
+  accepts bare C enum tag casts across eight saved Watch cases. DTrace runtime
+  `setopt()` matches 128 integer setter cases, including refusal callbacks
+  and unchanged state on invalid input.
+  `cpu/occam-timeline-thread-visibility.LrcLSQ/verification.json`
+  `core/saved-watch-format-extension.acjU9m/verification.json`
+  `cpu/dtrace-runtime-integer-option.nXX20W/verification.json`
+
 - [x] Verify all 54 GPU groups and the native counter and correlation pipeline
   on a repeatable GXM workload.
   - [x] Configure all 54 groups, decode counted and sampled signals, and
@@ -50,6 +4295,21 @@ API methods and capture options to their Linux equivalents and evidence.
     bookmarks. The fixture PID decodes in all 54 groups, including
     the 11 that lack activity counters for timed jobs. Confirm the
     PID and frame fields in JSON and the Perfetto bookmark export.
+  - [x] Recheck the public PMON summary over 76 distinct retained
+    inputs, all 54 groups and all three counter modes. All inputs
+    decode. The 17 wrapped rings report an incomplete trace.
+    The original per-group packet counts match 47,885 counted
+    records, 47,885 sampled records and 1,738 bookmarks.
+    Fourteen archived trace selections also match the decoded
+    summary of their extracted PMON stream. The overview retains
+    its own archive and path metadata.
+    `gpu/retained-pmon-summary-audit.y0yzXw/{verification,stock-packet-comparison,rzr-stream-comparison}.json`
+  - [x] Recheck current metric values against the saved all-group captures.
+    The original series evaluator matches 22,384,380 values across
+    all 54 groups. The independent selector extraction also matches
+    all 15,560,160 named fields, including 46,368 sampled fields
+    crossing a native column boundary.
+    `gpu/current-54-group-stock-audit.bORTZ3/verification.json`
 - [x] Verify Linux GPU capture control against Sony's DevKit modules.
   - [x] Implement HUD configuration, discovery, start, stop and cancel and
     the frame capture trigger through the existing DECI4p host.
@@ -220,6 +4480,13 @@ API methods and capture options to their Linux equivalents and evidence.
     IDA confirms that the separate registration lookup requires the
     bound descriptor's bit 16. The fixture's descriptor has that bit clear.
     `gpu/capture-buffer-removal.UI5SBd/native-range-proof.json`
+    A corpus scan found no qualifying descriptor among 93 distinct GXP
+    programs from standalone files and 31 readable captures.
+    `gpu/uniform-descriptor-corpus.rp4x129_/verification.json`
+    The detached firmware writer verifies the flag-enabled register and
+    remove paths, the emitted extent and page marks. A title with a native
+    qualifying descriptor is still needed for the live capture pair.
+    `gpu/registered-extent-offline.IDvjAt/firmware-verification.json`
   - [x] Capture native group 53 during repeated rendering by the VitaSDK
     player. Decode five frames, 30 native scene groups and 87,088 counted
     samples with no wrap or PA loss. Produce occupancy and efficiency maps
@@ -273,6 +4540,27 @@ API methods and capture options to their Linux equivalents and evidence.
     records and retains the baseline call counts on every address. Giving
     these stub labels a nonzero function body size drops one stock
     call-graph fragment. The writer keeps their body size zero.
+    A current offline decode recovers 375,327 timed returns from the
+    same archive. The two additional returns occur immediately before
+    interrupts and account for 30 and 3 cycles. Both return packets
+    also decode in their individual core-2 slices.
+    `offline-parity-declaration-and-modifier-families.ptr6jj/{low-va-pft-verification,low-va-recovered-returns}.json`
+    The current packed and forced-text transports produce the same
+    1,052,485-byte call-profile report for all 461 slices. The
+    measured runs took 14.76 seconds and 20.12 seconds, respectively.
+    `offline-parity-legacy-pft.AYRzU1/pft-transport-verification.json`
+    Re-authoring from the retained PAMP dump and exact captured
+    Mach-O text preserves all 461 PTM headers and payloads, symbol
+    entries and instruction ranges. The decoded call profile matches
+    apart from the file offset of the identical embedded code region.
+    `offline-parity-rzr-roundtrip.VWwYhi/rzr-roundtrip-verification.json`
+    Public XML and SQLite exports of the re-authored archive contain
+    the same rows in all 17 tables. The `FunctionRecord` and `Syscall`
+    row order differs. All 466 scheduler bars match their raw PAMP
+    intervals and stop reasons, including 453 Wait and 13 Preempted
+    bars. The retained archive had labeled all 466 stops Preempted.
+    `offline-parity-native-export.oHhkT7/export-verification.json`
+    `offline-parity-native-export.oHhkT7/raw-scheduler-stop-reasons.json`
   - [x] Verify Thumb-2 waypoint instruction coverage. In the saved Mirror's
     Edge trace, the waypoint at `0x17b0c` points to the second halfword of
     the instruction at `0x17b0a`. IDA shows that stock Occam recognizes
@@ -293,6 +4581,14 @@ API methods and capture options to their Linux equivalents and evidence.
     are 13–20 cycles larger per call. A separate migration between cores 1
     and 2 preserves the call pairing and leaves the total unknown when
     a cycle interval is missing.
+    Running the current decoder on the archive gives the same 136 pairs
+    and cycle counts with all cores selected or each core selected alone.
+    Two core-2 returns count 4,175 cycles. The earlier 4,174 values
+    omitted the counted timestamp cycle between the call branch and
+    the first callee instruction range. The raw PTM reproduces all 35
+    current core-2 timings.
+    `offline-parity-fixture-controls.2QGXSb/four-core-pft-verification.json`
+    `cpu/pft-four-core-cycle-audit.yjMoJr/verification.json`
 - [x] Verify native CPU events and marker counters.
   - [x] Check scheduling, thread priority and paired syscall entry/exit on
     real raw traces. Import saved scheduling, priority and syscall spans
@@ -792,6 +5088,12 @@ API methods and capture options to their Linux equivalents and evidence.
   The audited public title headers expose `sceAppMgrLoadExec` with
   replacement semantics under `0x4`. The host create-only witness has an
   unspecified parent. `debug/child-load-public-boundary.1wdpvc/verification.json`
+  An archive audit checks 905 LOADP creation notices across 515 logs.
+  Seventy name a non-kernel parent PID. Thirteen preserve an earlier
+  parent exit, including the recorded AppMgr replacement. The other
+  57 lack a matching host launch for the parent in their logs. A
+  qualifying owned child-entry hold still needs a live witness.
+  `offline-parity-native-parentage.76zS2b/archived-native-parentage.json`
 - [x] Expose the native DBGP `20/21` manual-suspend snapshot in GDB.
   On `memoryhunter`, match both suspended thread IDs and PCs to an
   independent `30/02` thread snapshot after Ctrl-C. Keep the native
@@ -831,6 +5133,17 @@ API methods and capture options to their Linux equivalents and evidence.
   LOADP `0x30083` with detail `0x80010058`. The first stock title
   stays available and exits normally. This run supplies no second PID.
   `debug/stock-ordinary-bare-spawn.9BX9s2/live/retrieved/verification.json`
+  A later live create-only run succeeds for the second title and reports
+  it debug-suspended. The target removes the first title before reporting
+  the second creation. RDRFP `stat sd0:/` returns `0x1200d` in the same
+  boot. The fixture is cleaned up and the CP confirms the kit is off.
+  `live-remote-acceptance.NLHa7J/verification.json`
+- [x] Run both inferiors through the production GDB bridge CLI. GNU GDB
+  15.1 uses extended-remote against a simulated DBGP device reached
+  through the length-prefixed Unix control socket. All 139 requests
+  complete. Identical native TIDs retain distinct memory reads, the
+  stop PC belongs to the second inferior, and both detach.
+  `debug/multiprocess-public-cli.ByTe9z/verification.json`
 - [x] Match the SDK memory-block and ordinary thread-info fields.
   The stock converter matches all 11 retained memory-block records
   and every scalar slot in the paired thread records. The named
@@ -1080,6 +5393,14 @@ API methods and capture options to their Linux equivalents and evidence.
   the report groups at `fixture.elf` offset `0x1b4`. Exercise optional UTF-8
   comments, malformed framing and duplicate submissions in the host test.
   Restore the original DevKit settings and verify power off.
+- [x] Submit a manual crash report with an optional comment.
+  With Auto Upload disabled, the DevKit's system prompt opens Report
+  This Problem. Portable touch input enters `Vita` and confirms the
+  report. The private receiver returns HTTP 200. The stored 68,752-byte
+  blob and its authenticated readback match the independently retrieved
+  `host0:` dump. The native process note matches the launched fixture PID.
+  Restore all changed settings and confirm the DevKit is off.
+  `live-manual-crash-report.TbHIfN/verification.json`
 - [x] Verify the stock 3.650 uploader settings offline. SceShell gates the
   manual report control on Enable Uploader for ordinary dumps. Auto Upload
   independently queues those dumps and reached the NPXS10077 launch stub
@@ -1108,6 +5429,20 @@ API methods and capture options to their Linux equivalents and evidence.
   capture-time checks found no pair, including renamed files. The NBA
   incident remains report-only within this archive.
   `core/native-gpu-pair-inventory.6jSN8G/pair-verification.json`
+  A wider filename census checks 6,830 retained paths and compares
+  eight distinct process dumps with GPU notes against 13 distinct
+  native sidecars. Only the two authored controls pair successfully.
+  The additional genuine process dump is from a retail run and has
+  no matching sidecar. The public CLI preserves the four core reports
+  and raw firmware text for all 13 sidecars. Directory selection
+  accepts both controls and refuses the other six process dumps.
+  `core/native-gpu-pair-retained-census.d5LXlC/{verification,cli-verification}.json`
+  A read-only audit of 19 candidates in the remote test archive finds
+  three native sidecars and no process core with GPU_INFO. Two sidecar
+  hashes match retained inputs. The public CLI decodes all four core
+  reports from the newly retained sidecar. It mismatches each of the
+  three genuine retained process dumps.
+  `offline-parity-native-evidence.EYkoWe/remote-gpu-verification.json`
 - [x] Read and write native Event Viewer files with their typed headers,
   provider schemas and raw payloads. Sony's Event Viewer opens the authored
   three-event fixture and reports all three records loaded.
@@ -1686,6 +6021,27 @@ API methods and capture options to their Linux equivalents and evidence.
   and keep SGX, PMON and association bytes intact across replay edits.
   `gpu/cg-associations.5AsR4B/verification.json`
 
+- [x] Write native indexed path-only Cg associations. The original GPU
+  archive body and Cg serializer emit five staged records, including a
+  duplicate path, an external path and embedded Japanese filenames.
+  The project CLI matches all descriptor, filename and payload bytes,
+  including the four-byte empty payload in each path-only row. Appending
+  one reference to the stock archive preserves its SGX and all original
+  records. The stock reader accepts the resulting six associations.
+  `gpu/native-cg-save.WRQ59W/verification.json`
+
+- [x] Upgrade legacy Cg associations when appending to a GPU RZR.
+  The first-frame compiled-program registry and both embedded GUID words
+  resolve the old entries to the same 8 fragment and 10 vertex slots as
+  the original reader. The two retained SGX frames match all 30 program
+  GUID pairs. The stock archive reader accepts all 22 upgraded and added
+  rows. The original SGX, embedded SDB and filename bytes are preserved.
+  Eight bad identities or slot conflicts leave no output file.
+  `gpu/legacy-cg-upgrade.0v3yQP/verification.json`
+  An authored combination of two retained frames also matches all eight
+  first-frame GUID pairs and excludes two pairs found only in the second.
+  `gpu/legacy-cg-upgrade.0v3yQP/two-frame/verification.json`
+
 - [x] Export native Occam static-analysis tables. Round-trip the stock
   SELF XML and SQLite exports, preserving each format's documentation
   and data rows. Use a matching VitaSDK ELF to export the same 302
@@ -2007,6 +6363,100 @@ API methods and capture options to their Linux equivalents and evidence.
   Raw PCM export matches both buses and retains the complete crossing packet.
   `sulpha/audio-time-query.ftB4pR/`
 
+- [x] Convert a filtered late-attach Sulpha capture with a matching schema.
+  The original raw capture omits the PCM profile and retains three
+  source teardown events. The existing `--schema-raw` option supplies
+  the exact recorded definition. The SDK reader accepts all 383
+  events and six seek checks. Event and index bytes match the
+  control with the same profile present in its raw stream.
+  A separate census checks 31 ordinary raw conversions and 36
+  byte-identical datastore copies. The missing-profile refusal
+  publishes no output when the companion is omitted.
+  `sulpha/retained-capture-roundtrip.3RNXHV/{verification,stock-late-attach/verification}.json`
+  `sulpha/schema-fallback-writer.bOkkV3/verification.json`
+
+- [x] Save a selection directly from a raw capture with a companion schema.
+  `--save-as --capture-range` uses the existing exact wire-profile
+  fallback when paired with `--schema-raw`. Five independent
+  direct exports match their explicit two-step archives. The original
+  reader accepts 1,051 events and 22 seeks. The teardown range keeps
+  nodes 31, 26 and 12. Three refusal cases leave no output and a
+  separate control preserves a pre-existing destination.
+  `sulpha/late-attach-direct-selection.4U6Vdb/verification.json`
+  `sulpha/raw-schema-save-selection.YkaQmH/verification.json`
+
+- [x] Inspect raw Sulpha captures with companion agent profiles.
+  Raw queries use the matching companion when the capture omits an
+  agent profile. Embedded profiles take precedence. The retained
+  late-attach capture matches 378 typed events, including PCM
+  teardowns for nodes 31, 26 and 12, across eight views and both
+  cursor directions. A second control matches 915 raw events, four
+  NGS graph snapshots and a PCM property history.
+  `sulpha/raw-view-profile-fallback.yntRrd/verification.json`
+  `sulpha/raw-view-profile-fallback.yntRrd/cursor-verification.json`
+  `sulpha/raw-view-schema.97tSeu/verification.json`
+
+- [x] Save and trim stable UTC and Local Sulpha time selections.
+  Sixteen tagged outputs match their untagged selection controls
+  across 4,522 events and 252 snapshot nodes. The original reader
+  agrees on event identity, binary timestamps and 96 seek checks.
+  Event and index records retain the native timestamp kind. Local
+  snapshot records preserve CLR wall-time date data.
+  UTC and Local outputs also pass reselection and NGS cursor
+  checks. Twelve of 13 headless original writer comparisons match
+  the full event and index sections. The portable writer preserves
+  source order among equal timestamps. The original queue reorders
+  those records in the engineered tie case.
+  `sulpha/retained-tagged-selection-roundtrip.Em82w1/verification.json`
+  `sulpha/retained-tagged-selection-roundtrip.Em82w1/reselection-verification.json`
+  `sulpha/stock-tagged-selection.9WYoei/verification.json`
+
+- [x] Save and trim chronological mixed UTC and Unspecified Sulpha clocks.
+  Ten paired selections match the untagged controls while keeping
+  the original per-event binary timestamps and snapshot creation
+  date data. The original reader accepts 4,672 events and 60
+  seeks, and the paired comparison covers 112 snapshot nodes.
+  Eight independent original Save Selection windows match 3,067
+  event records and 35 seek entries byte for byte. Mixed Local
+  clocks and backward wall times leave the destination absent.
+  `sulpha/retained-mixed-selection-roundtrip.Rk9d12/verification.json`
+  `sulpha/stock-mixed-selection.WsNX71/verification.json`
+
+- [x] Preserve later teardown times in Sulpha selection snapshots.
+  The snapshot keeps the graph and properties at the cursor and
+  records the first later teardown of each verified incarnation.
+  Nine headless original-analyzer windows match all 208 node
+  timestamps and 2,095 selected records. The independent paired
+  check restores 111 missing teardown fields across four selections
+  with identical event and index bytes. Reselecting from a saved
+  output preserves all 28 known lifetimes. Retention trim passes
+  its previous byte comparison.
+  `sulpha/stock-snapshot-lifetimes.0eehOi/verification.json`
+  `sulpha/retained-snapshot-lifetimes.s80Wv9/verification.json`
+
+- [x] Save and trim chronological Local time across a forward offset change.
+  Eleven original-analyzer windows match 3,874 event records,
+  47 checkpoints and 308 node lifetime fields. An independent
+  wall-time comparison covers eight exports, 3,271 events and
+  140 snapshot nodes with 46 original seek checks. A Save Selection
+  stop inside the skipped hour includes the first crossing event.
+  Starts in the skipped hour and backward wall clocks fail before
+  publication.
+  `sulpha/stock-forward-selection.gNkuKV/verification.json`
+  `sulpha/retained-forward-transition-selection.yTbIZv/verification.json`
+
+- [x] Save a Local fall-back selection within one recorded occurrence.
+  The original cursor date data and per-event binary timestamps
+  survive selection when the capture proves one occurrence of
+  the repeated hour. Nine stock windows match 2,848 events and
+  252 node lifetimes. Seven independent selection and trim
+  controls verify 1,750 events and 38 original-reader seeks.
+  A capture spanning the actual rollback still refuses. The
+  original cursor clamp emitted the first event for four different
+  requests on that capture.
+  `sulpha/stock-fallback-selection.hurhp8/verification.json`
+  `sulpha/retained-fold-selection-roundtrip.DayNeb/verification.json`
+
 - [x] Verify Sulpha Brief, Detailed without negotiation and group/property
   filters on `memoryhunter`. Compare outgoing frames and acknowledgements.
   The saved projection keeps the requested Rack, Voice, API, Module, Named
@@ -2306,6 +6756,11 @@ API methods and capture options to their Linux equivalents and evidence.
   the DevKit powers off.
   `debug/loader-callback-actions.RhRtoi/live.mJe7O7/retrieved/verification.json`
 
+- [x] Match the launcher request for `sd0:` to the original client and
+  server. All eight normal and suspended requests match their complete
+  LOADP bytes, including root-relative and explicit-root paths, Unicode,
+  spaces, arguments, priority, stack size and mapping data.
+  `network/loadp-sd0-serializer.5VZpog/verification.json`
 - [ ] Verify a launcher run from a mounted `sd0:` volume. On
   `memoryhunter`, RDRFP listed `ux0:` and `Memory Card:` and refused
   `stat sd0:/` with `0x1200d` (EACCES). The preflight ended before
@@ -4028,6 +8483,15 @@ API methods and capture options to their Linux equivalents and evidence.
   for byte.
   `cpu/pft-mixed-veneer-self.1mk7Qi/verification.json`
 
+- [x] Recover the first mixed-clock wait's active cycles with its original
+  PAMP companion and exact executable maps. Counted IRQ and syscall
+  boundaries measure 107 inclusive cycles for the wait wrapper and
+  281,837 inclusive cycles for its caller. The caller retains 74 self
+  cycles and bounded elapsed time. The wrapper's self time remains
+  unknown. The stock projection and archive-only output retain their
+  previous measurements.
+  `cpu/pft-correlated-elapsed-bounds.V5gjOz/verification.json`
+
 - [x] Compare saved Vita Watch floating formatting with the stock SDK.
   All 34 cases match through `var`, `stack evaluate --sdk-text` and
   `var info`, including raw IEEE inputs and a literal negative zero.
@@ -4480,9 +8944,106 @@ API methods and capture options to their Linux equivalents and evidence.
 
 - [x] Match saved Core View's default finite floating-point display.
   The retained stock comparison matches 34 default results, corrects
-  30 displays and preserves 44 raw GDB results. Four arithmetic
-  negative-zero expressions still evaluate to positive zero in GDB.
+  30 displays and preserves 44 raw GDB results.
   `core/stock-authored-watch.jOaQP4/default-float-stock.3cjmVb/verification.json`
+
+- [x] Preserve computed negative zero in saved Core View's default display.
+  With SDK-format output, a negated float or double cast of a proved
+  integral zero retains the IEEE sign even if GDB normalizes it.
+  The guard checks the expanded expression and symbol types while
+  keeping one root evaluation. On the exact saved dump and ELF,
+  both types match the original in decimal and hexadecimal views.
+  The public console evaluation also preserves the sign.
+  `offline-parity-profile-and-saved-controls.bOhnjc/signed-zero-cli/after-verification.json`
+
+- [x] Match saved Core View's explicit character type display.
+  The SDK-format `, c` display names a signed narrow character
+  `char` and retains `unsigned char` for the unsigned type. All 46
+  original type comparisons across both radices and 23 console values
+  agree. Two type labels change and 120 earlier controls match.
+  `core/saved-watch-explicit-char-type.i7_iu61p/verification.json`
+
+- [x] Match type-only names for saved named structs and unions.
+  The SDK-format `, t` query preserves qualifiers, typedefs and
+  declarator dimensions with the original record type spelling.
+  Two saved dump and ELF pairs match 26 original type results and
+  13 public console outputs. Sixty-two controls preserve prior raw,
+  counted, anonymous-record, character and signed-zero output.
+  `core/saved-watch-record-type-only.r70a1irv/verification.json`
+
+- [x] Omit addresses from saved floating-point array preview text.
+  SDK-format `, na` now matches the original for float and double
+  arrays, matrices and pointers to those arrays. Root previews require
+  known bounds and captured storage. Children retain their captured
+  addresses and can still be paged. GNU GDB matches 64 positive
+  checks, including all 16 original root previews. Twenty-nine
+  earlier controls retain their exact output.
+  `core/saved-watch-addressless-float-array.zluajneb/verification.json`
+
+- [x] Match saved named enum arrays with `, na` and `, naen`.
+  Both suffixes suppress address text in verified 16-bit and 32-bit
+  enum arrays, matrices and pointers to arrays. The combined suffix
+  uses stock names-only flag formatting. Thirty-two original root
+  previews and 48 child descriptors match. Root previews require
+  complete saved storage and known bounds. Independent pages still
+  expose individually captured words.
+  `core/saved-watch-addressless-enum-array.7w_b0qro/verification.json`
+
+- [x] Match saved named-record array previews with `, na`.
+  Supported structs and unions appear without address text in
+  arrays, matrices and pointers to arrays with captured bounds and
+  storage. GNU GDB matches 34 original root previews and 25 inline
+  child descriptors, including saved FILE fields. Independent pages
+  still expose complete child records.
+  `core/saved-watch-addressless-record-array.awt3gaw0/verification.json`
+
+- [x] Preview saved scalar floating-point pointers in Core View.
+  SDK-format `float*` and `double*` roots display the captured
+  scalar, including NaN classifications. The `, na` form omits
+  address text. Null and short saved referents display
+  `<Bad Ptr>` without a dereference read. GNU GDB matches all
+  20 original roots and 12 archived child values.
+  `core/saved-watch-floating-scalar-pointer.h10air0p/verification.json`
+
+- [x] Preview saved scalar pointers to named enums in Core View.
+  The SDK-format preview applies the native flag names, residual
+  bits and radix to captured 16-bit and 32-bit enum words. The
+  `, na` and `, en` options apply to the preview. An unavailable
+  referent displays `<Bad Ptr>`. GNU GDB matches 64 original roots
+  and 48 captured child values.
+  `core/saved-watch-named-enum-scalar-pointer.9xutue09/verification.json`
+
+- [x] Preview saved boolean pointers, arrays and matrices.
+  SDK-format previews preserve the captured byte, including
+  `true (11)` for a noncanonical value. The `, na` format omits
+  address text. GNU GDB matches 44 original roots and 52 child
+  values. Root previews require complete saved storage, and pages
+  retain independently captured elements.
+  `core/saved-watch-boolean-previews.dfxyfovr/verification.json`
+
+- [x] Match the stock result type of simple unparenthesized `sizeof`.
+  SDK-format display uses `unsigned int` for the verified local,
+  address and scalar literal forms. GNU GDB evaluates the operand.
+  The original parser and evaluator match eight cases on two saved
+  dump and ELF pairs. Surrounding arithmetic retains its own type.
+  `core/saved-watch-unparenthesized-sizeof.fwpd1bb9/verification.json`
+
+- [x] Match stock `sizeof` for saved member and subscript operands.
+  The verified member, arrow, index and dereference forms use the
+  original `unsigned int` result type. The original path matches
+  nine expressions on two saved dump and ELF pairs, including a
+  bit-field’s declared integer size and an index using a captured
+  same-frame scalar. Surrounding arithmetic keeps its own result
+  type.
+  `core/saved-watch-sizeof-postfix.nl_dv3jt/verification.json`
+
+- [x] Preview saved `float**` and `double**` values in SDK text.
+  Read the complete outer pointer word before following it. Preserve
+  the original short-storage, null-pointer and addressless displays.
+  GNU GDB on the retained FILE dump and matching ELF agrees with 32
+  native root previews and 16 nested pointer children. All 49
+  established controls match, including raw GDB and explicit `x`.
+  `core/saved-watch-floating-indirect-pointer.g1sratlt/verification.json`
 
 - [ ] Verify the documented DTrace breakpoint stop. The detached
   stock compiler emits the single native `0x206` action and exact
@@ -5138,6 +9699,14 @@ API methods and capture options to their Linux equivalents and evidence.
   native user-return context with a real `DTRACE_BRKPT` stop is still needed.
   `debug/dtrace-action-and-shared-save-mount.vtNvNI/retry.Ne4hfe/retrieved/breakpoint/verification.json`
   `cpu/dtrace-breakpoint-preconditions.8AzfPS/README.md`
+  The live USDT comparison matches two probes and records 64 same-PID
+  firings in each of the passive and breakpoint runs. Both processes
+  have an active debugger attachment, and the active options readback
+  confirms the destructive flag. The active run yields zero errors,
+  zero drops and no native stop notification. Both fixtures detach
+  with an empty software-point list and exit. CP confirms power off.
+  `live-usdt-breakpoint.Ev3NZv/verification.json`
+  `live-usdt-breakpoint.Ev3NZv/dtracep-usdt-verification.i64`
 
 - [x] Verify priority and stack overrides through the launch-console CLI.
   The same SELF starts suspended with priority 160 and a 262,144-byte
@@ -5179,6 +9748,14 @@ API methods and capture options to their Linux equivalents and evidence.
   Linux output. All three 2,088,960-byte readbacks match, and the DevKit
   powers off.
   `gpu/replay-compile-corpus.NXnwIV/empty-job-verification.json`
+
+- [x] Exercise more saved replay images with the current C loader.
+  Of 94 distinct archived SGX files examined, 68 compile and pass
+  structural validation, payload loading, and all 34,034 relocation
+  operations at simulated pool addresses. The other files lack required
+  capture records or exercise authored rejection controls. This
+  comparison verifies host load and relocation.
+  `gpu/replay-offline-expanded.XliQHW/loader-verification.json`
   `gpu/replay-empty-scene-live.2fRRxz/retry.xOIQl1/retrieved/replay-verification.json`
 
 - [x] Separate title clock requests from the physical clock estimate.
@@ -5189,6 +9766,30 @@ API methods and capture options to their Linux equivalents and evidence.
   those rates to all 18 complete probes. A physical 222 MHz phase still
   needs a qualifying capture.
   `cpu/pft-elapsed-phase-audit.7bc7JS/captured-222/verification.json`
+  A recheck of ten distinct clock captures found this one explicit
+  request witness. Its embedded executable bytes, scheduler ownership
+  and all 18 current inferred returns agree with the recorded phases.
+  `cpu/pft-physical-222-retained-audit.6qNdHt/verification.json`
+  The exact 3.650.011 DevKit ScePower exports confirm the public setter
+  stores one process's ARM request, applies the maximum active request,
+  and returns the driver result. The public getter reads the caller's
+  request. The driver supports selector 6 for 167–222 MHz. The live
+  physical ratio remains the acceptance criterion.
+  `offline-missing-operation-audit.tgp51j/native-power-request-boundary.json`
+  A disposable VitaSDK fixture verifies the standard installed-app
+  promotion and captures 34,432 PAMP bytes with 13 readable executable
+  mappings. The kit returns `TAI_ERROR_NOT_ALLOWED` (`0x90010009`) before
+  starting the clock module. The 222 MHz phase never begins. The native
+  trace stops and the fixture exits with code 4. A follow-up readback
+  confirms the temporary title and staging paths are absent and the kit
+  is powered off.
+  `cpu/pft222-driver-fixture.hV6QDM/verification.json`
+  `cpu/live-applied-arm-clock.xGIFCW/verification.json`
+  A new live run waits 650 ms after each request. The 324 independently
+  measured intervals still establish 333, 444 and 333 MHz. The capture
+  includes all 13 executable mappings and six timed returns per phase.
+  The fixture restores its original clock request before the kit powers off.
+  `live-remote-acceptance.NLHa7J/verification.json`
 
 - [x] Verify final STATUS after software fill and stock buffered framing.
   The native fill delivers 253 decoded records in stock order. The owner

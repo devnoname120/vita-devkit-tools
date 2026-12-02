@@ -271,13 +271,16 @@ class Monitor:
             raise ValueError('Invalid CP AC state reply')
         return bool(WORD.unpack(data)[0])
 
-    def set_values(self, values):
+    def write_values(self, values):
         if not values or any(key not in FIELD_IDS.values() or not 0 <= value <= 0xffffffff
                              for key, value in values.items()):
             raise ValueError('Expected SDK battery fields with 32-bit unsigned raw values')
         payload = WORD.pack(len(values)) + b''.join(BATTERY_VALUE.pack(key, value)
                                                   for key, value in values.items())
         self.query(BATTERY, 6, payload)
+
+    def set_values(self, values):
+        self.write_values(values)
         return self.battery(list(values))
 
     def set_charge(self, level):

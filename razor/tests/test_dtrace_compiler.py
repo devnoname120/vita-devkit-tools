@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,29 @@ class DtraceCompilerTests(unittest.TestCase):
             subprocess.run([compiler, '--error-dof', '-64'], cwd=root, check=True)
             self.assertEqual((root / '-64').read_bytes()[:6], b'\x7fDOF\x01\x01')
 
+    def test_plain_char_casts_use_stock_signed_dif_in_both_models(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        inspector = Path(__file__).resolve().parents[2] / 'profile' / 'dtrace_script.py'
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'char.d'
+            source.write_text('BEGIN { trace((char)arg0 + 1); trace((signed char)arg0 + 1); '
+                              'trace((unsigned char)arg0 + 1); }\n')
+            for model in ('-32', '-64'):
+                with self.subTest(model=model):
+                    artifact = root / f'{model[1:]}.dof'
+                    subprocess.run([compiler, model, str(source), str(artifact)], check=True)
+                    report = subprocess.check_output([sys.executable, str(inspector), '--read-program', str(artifact)],
+                                                     text=True)
+                    rows = [json.loads(line) for line in report.splitlines()]
+                    difos = {row['section']: row for row in rows if row['kind'] == 'difo'}
+                    clause, = (row for row in rows if row['kind'] == 'clause')
+                    plain, signed, unsigned = (difos[action['difo']]['instructions'] for action in clause['actions'])
+                    self.assertEqual(plain, signed)
+                    self.assertEqual([insn['mnemonic'] for insn in signed],
+                                     ['ldgs', 'setx', 'sll', 'sra', 'setx', 'add', 'ret'])
+                    self.assertIn('srl', [insn['mnemonic'] for insn in unsigned])
+
     @unittest.skipIf(os.name == 'nt', 'uses the native Linux preprocessor')
     def test_target_macro_binds_d_values_without_changing_quoted_text(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -90,6 +114,224 @@ class DtraceCompilerTests(unittest.TestCase):
                         self.assertNotEqual(refused.returncode, 0)
                         self.assertIn('relocation remains against user symbol', refused.stderr)
 
+    def test_primary_link_mode_matches_stock_user_relocations_or_refuses_unpatched_backend(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'external.d'
+            source.write_text('extern unsigned int fixture_symbol;\n'
+                              'BEGIN { trace((uintptr_t)&D``fixture_symbol); }\n')
+            pragma = root / 'primary-pragma.d'
+            pragma.write_text('#pragma D option linkmode=primary\n' + source.read_text())
+
+            probe = subprocess.run([compiler, '-e', '-x', 'linkmode=primary', '-n', 'BEGIN { trace(1); }'],
+                                   cwd=root, capture_output=True, text=True)
+            if probe.returncode != 0:
+                self.assertEqual(probe.returncode, 1)
+                self.assertIn('Invalid value for specified option', probe.stderr)
+                for args in (['-x', 'linkmode=primary', '-s', source.name], ['-s', pragma.name]):
+                    refused = subprocess.run([compiler, '-x', 'errtags', *args, 'refused.dof'],
+                                             cwd=root, capture_output=True, text=True)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn('Invalid value for specified option', refused.stderr)
+                    self.assertFalse((root / 'refused.dof').exists())
+                return
+
+            baseline = root / 'dynamic.dof'
+            subprocess.run([compiler, '-x', 'linkmode=dynamic', '-x', 'kdefs', '-x', 'unodefs',
+                            str(source), str(baseline)], cwd=root, check=True)
+            for label, args in (
+                ('cli-kdefs', ['-x', 'linkmode=primary', '-x', 'kdefs', '-x', 'unodefs', '-s', source.name]),
+                ('cli-knodefs', ['-x', 'linkmode=primary', '-x', 'knodefs', '-x', 'unodefs', '-s', source.name]),
+                ('pragma-kdefs', ['-x', 'kdefs', '-x', 'unodefs', '-s', pragma.name]),
+                ('pragma-knodefs', ['-x', 'knodefs', '-x', 'unodefs', '-s', pragma.name]),
+            ):
+                with self.subTest(label=label):
+                    artifact = root / f'{label}.dof'
+                    subprocess.run([compiler, *args, artifact.name], cwd=root, check=True)
+                    raw = artifact.read_bytes()
+                    count, start = struct.unpack_from('<IQ', raw, 28)
+                    kinds = [struct.unpack_from('<I', raw, start + i * 32)[0] for i in range(count)]
+                    self.assertEqual(kinds.count(12), 1)
+                    self.assertEqual(kinds.count(13), 0)
+                    self.assertEqual(comparable_dof(artifact), comparable_dof(baseline))
+
+            for label, args in (
+                ('cli-udefs', ['-x', 'linkmode=primary', '-x', 'udefs', '-s', source.name]),
+                ('pragma-udefs', ['-x', 'udefs', '-s', pragma.name]),
+            ):
+                with self.subTest(label=label):
+                    refused = subprocess.run([compiler, '-x', 'errtags', *args, 'refused.dof'],
+                                             cwd=root, capture_output=True, text=True)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn('[D_ASRELO] relocation remains against user symbol D``fixture_symbol (offset 0x1)',
+                                  refused.stderr)
+                    self.assertFalse((root / 'refused.dof').exists())
+
+            invalid_pragma = root / 'invalid-pragma.d'
+            invalid_pragma.write_text('#pragma D option linkmode=invalid\nBEGIN { trace(1); }\n')
+            for args in (['-x', 'linkmode=invalid', '-s', source.name], ['-s', invalid_pragma.name]):
+                refused = subprocess.run([compiler, '-x', 'errtags', *args, 'invalid.dof'],
+                                         cwd=root, capture_output=True, text=True)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn('Invalid value for specified option', refused.stderr)
+                self.assertFalse((root / 'invalid.dof').exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux libdtrace-ctf')
+    def test_primary_kernel_classification_matches_sony_48_case_matrix(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        probe = subprocess.run([compiler, '-e', '-x', 'linkmode=primary', '-x', 'primarymods=',
+                                '-n', 'BEGIN { trace(1); }'], capture_output=True, text=True)
+        if probe.returncode != 0:
+            return
+
+        ctf_candidate = Path(compiler).parent / 'libdtrace-ctf.so.1'
+        libctf = ctypes.CDLL(str(ctf_candidate) if ctf_candidate.exists() else 'libdtrace-ctf.so.1')
+
+        class CtfEncoding(ctypes.Structure):
+            _fields_ = [('cte_format', ctypes.c_uint32), ('cte_offset', ctypes.c_uint32), ('cte_bits', ctypes.c_uint32)]
+
+        libctf.ctf_create.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        libctf.ctf_create.restype = ctypes.c_void_p
+        libctf.ctf_close.argtypes = [ctypes.c_void_p]
+        libctf.ctf_setmodel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        libctf.ctf_setmodel.restype = ctypes.c_int
+        libctf.ctf_add_integer.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p,
+                                           ctypes.POINTER(CtfEncoding)]
+        libctf.ctf_add_integer.restype = ctypes.c_long
+        libctf.ctf_import.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        libctf.ctf_import.restype = ctypes.c_int
+        libctf.ctf_parent_name_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        libctf.ctf_lookup_by_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        libctf.ctf_lookup_by_name.restype = ctypes.c_long
+        libctf.ctf_add_variable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long]
+        libctf.ctf_add_variable.restype = ctypes.c_int
+        libctf.ctf_update.argtypes = [ctypes.c_void_p]
+        libctf.ctf_update.restype = ctypes.c_int
+        libctf.ctf_arc_write.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
+                                         ctypes.POINTER(ctypes.c_char_p), ctypes.c_size_t]
+        libctf.ctf_arc_write.restype = ctypes.c_int
+
+        def build_ctfa(path):
+            err = ctypes.c_int(0)
+            shared = libctf.ctf_create(ctypes.byref(err))
+            self.assertTrue(shared)
+            libctf.ctf_setmodel(shared, 1)
+            enc = CtfEncoding(0, 0, 32)
+            self.assertNotEqual(libctf.ctf_add_integer(shared, 1, b'unsigned int', ctypes.byref(enc)), -1)
+            self.assertEqual(libctf.ctf_update(shared), 0)
+            mods = []
+            for mod_name, var_name in ((b'AuditPrimary', b'primary_word'), (b'AuditLoadable', b'loadable_word')):
+                fp = libctf.ctf_create(ctypes.byref(err))
+                self.assertTrue(fp)
+                libctf.ctf_setmodel(fp, 1)
+                self.assertEqual(libctf.ctf_import(fp, shared), 0)
+                libctf.ctf_parent_name_set(fp, b'shared_ctf')
+                u32 = libctf.ctf_lookup_by_name(fp, b'unsigned int')
+                self.assertNotEqual(u32, -1)
+                self.assertEqual(libctf.ctf_add_variable(fp, var_name, u32), 0)
+                self.assertEqual(libctf.ctf_update(fp), 0)
+                mods.append((mod_name, fp))
+            files = (ctypes.c_void_p * 3)(shared, mods[0][1], mods[1][1])
+            names = (ctypes.c_char_p * 3)(b'shared_ctf', mods[0][0], mods[1][0])
+            rc = libctf.ctf_arc_write(str(path).encode(), files, 3, names, 0)
+            for _, fp in reversed(mods):
+                libctf.ctf_close(fp)
+            libctf.ctf_close(shared)
+            self.assertEqual(rc, 0)
+
+        def dof_int_and_relocs(path):
+            raw = path.read_bytes()
+            count, start = struct.unpack_from('<IQ', raw, 28)
+            sections = [struct.unpack_from('<4I2Q', raw, start + i * 32) for i in range(count)]
+            ints = [list(struct.unpack_from(f'<{sz // 8}Q', raw, off))
+                    for kind, _, _, _, off, sz in sections if kind == 19]
+            krels = [i for i, (kind, *_) in enumerate(sections) if kind == 13]
+            urels = [i for i, (kind, *_) in enumerate(sections) if kind == 12]
+            return ints, len(krels), len(urels)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            ctfa = root / 'audit.ctfa'
+            ksym = root / 'audit.kallmodsyms'
+            build_ctfa(ctfa)
+            ksym.write_text(
+                '12340000 4 D primary_word [AuditPrimary]\n'
+                '20000000 4 B _end\n'
+                '23450000 4 D loadable_word [AuditLoadable]\n'
+            )
+            sources = {
+                'user': ('extern unsigned int user_word;\nBEGIN { trace((uintptr_t)&D``user_word); }\n',
+                         'D', '``', 'user_word', 0),
+                'primary kernel': ('BEGIN { trace((uintptr_t)&AuditPrimary`primary_word); }\n',
+                                   'AuditPrimary', '`', 'primary_word', 0x12340000),
+                'loadable kernel': ('BEGIN { trace((uintptr_t)&AuditLoadable`loadable_word); }\n',
+                                    'AuditLoadable', '`', 'loadable_word', 0x23450000),
+            }
+            for cls, (text, *_) in sources.items():
+                (root / f'{cls.replace(" ", "-")}.d').write_text(text)
+
+            policy = {
+                'kernel': {'user': 'UREL', 'primary kernel': 'fixed', 'loadable kernel': 'fixed'},
+                'primary': {'user': 'UREL', 'primary kernel': 'fixed', 'loadable kernel': 'KREL'},
+                'dynamic': {'user': 'UREL', 'primary kernel': 'KREL', 'loadable kernel': 'KREL'},
+                'static': {'user': 'fixed', 'primary kernel': 'fixed', 'loadable kernel': 'fixed'},
+            }
+            env = dict(os.environ, DTRACE_KALLMODSYMS=str(ksym), DTRACE_PRIMARY_MODULES='AuditPrimary')
+            for mode, table in policy.items():
+                for cls, (_, owner, sep, sym_name, value) in sources.items():
+                    src_name = f'{cls.replace(" ", "-")}.d'
+                    decision = table[cls]
+                    for kflag, has_k in (('kdefs', False), ('knodefs', True)):
+                        for uflag, has_u in (('udefs', False), ('unodefs', True)):
+                            out_name = f'{mode}-{cls.replace(" ", "-")}-{kflag}-{uflag}.dof'
+                            res = subprocess.run(
+                                [compiler, '-32', '-x', 'errtags', '-x', f'ctfpath={ctfa}',
+                                 '-x', f'linkmode={mode}', '-x', kflag, '-x', uflag, '-s', src_name, out_name],
+                                cwd=root, env=env, capture_output=True, text=True,
+                            )
+                            expect_fail = (decision == 'KREL' and not has_k) or (decision == 'UREL' and not has_u)
+                            if expect_fail:
+                                self.assertEqual(res.returncode, 1, (mode, cls, kflag, uflag, res.stderr))
+                                self.assertIn(
+                                    f'[D_ASRELO] relocation remains against {cls} symbol {owner}{sep}{sym_name} (offset 0x1)',
+                                    res.stderr,
+                                )
+                                self.assertFalse((root / out_name).exists())
+                            else:
+                                self.assertEqual(res.returncode, 0, (mode, cls, kflag, uflag, res.stderr))
+                                ints, nk, nu = dof_int_and_relocs(root / out_name)
+                                self.assertEqual(ints, [[value]])
+                                self.assertEqual((nk, nu), (int(decision == 'KREL'), int(decision == 'UREL')))
+
+            # Verify -x primarymods override (without env var), #pragma primary, inline propagation, and -A defaults
+            mixed = root / 'mixed.d'
+            mixed.write_text('#pragma D option linkmode=primary\n'
+                             'extern unsigned int user_word;\n'
+                             'inline unsigned int prim_alias = AuditPrimary`primary_word;\n'
+                             'BEGIN { trace(prim_alias); trace((uintptr_t)&AuditLoadable`loadable_word); '
+                             'trace((uintptr_t)&D``user_word); }\n')
+            override_env = dict(os.environ, DTRACE_KALLMODSYMS=str(ksym))
+            override_env.pop('DTRACE_PRIMARY_MODULES', None)
+            subprocess.run([compiler, '-32', '-x', f'ctfpath={ctfa}', '-x', 'primarymods=AuditPrimary',
+                            '-x', 'knodefs', '-x', 'unodefs', '-s', mixed.name, 'mixed.dof'],
+                           cwd=root, env=override_env, check=True)
+            ints, nk, nu = dof_int_and_relocs(root / 'mixed.dof')
+            self.assertEqual(ints, [[0x12340000], [0x23450000], [0]])
+            self.assertEqual((nk, nu), (1, 1))
+
+            # Verify primarymods option error handling
+            missing_val = subprocess.run([compiler, '-e', '-x', 'primarymods', '-n', 'BEGIN { trace(1); }'],
+                                         cwd=root, capture_output=True, text=True)
+            self.assertEqual(missing_val.returncode, 1)
+            self.assertIn('Invalid value for specified option', missing_val.stderr)
+            pragma_pm = root / 'pragma-pm.d'
+            pragma_pm.write_text('#pragma D option primarymods=AuditPrimary\nBEGIN { trace(1); }\n')
+            bad_ctx = subprocess.run([compiler, '-e', '-x', 'errtags', '-s', pragma_pm.name],
+                                     cwd=root, capture_output=True, text=True)
+            self.assertEqual(bad_ctx.returncode, 1)
+            self.assertIn('Option cannot be used from within a D program', bad_ctx.stderr)
+
     def test_detached_inputs_compile_in_order_on_one_handle(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
         with TemporaryDirectory() as folder:
@@ -126,6 +368,56 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn('first_value', failed.stderr)
             self.assertFalse((root / 'failed.jsonl').exists())
+
+    def test_source_host_option_companion_uses_accepted_pragmas(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            sidecar = root / 'host-options'
+            env = dict(os.environ, PSP2_DTRACE_HOST_OPTIONS_OUT=str(sidecar))
+            first, second = root / 'first.d', root / 'second.d'
+            first.write_text('#pragma D option droptags=off\nBEGIN { @samples = count(); }\n')
+            second.write_text('#pragma D option aggpercpu\nEND { printa(@samples); }\n')
+            subprocess.run([compiler, str(first), 'first.dof'], cwd=root, env=env, check=True)
+            self.assertEqual(sidecar.read_bytes(), b'droptags\n')
+            sidecar.unlink()
+            subprocess.run([compiler, '--emit-programs', 'compiled', '-s', str(first), '-s', str(second)],
+                           cwd=root, check=True)
+            self.assertEqual((root / 'compiled' / 'host-options').read_bytes(), b'droptags\naggpercpu\n')
+            first.write_text('/* #pragma D option droptags */\nBEGIN { trace(41); }\n')
+            subprocess.run([compiler, str(first), 'comment.dof'], cwd=root, env=env, check=True)
+            self.assertFalse(sidecar.exists())
+            first.write_text('#pragma D option droptags\n#pragma D option aggpercpu=1\nBEGIN { trace(41); }\n')
+            result = subprocess.run([compiler, str(first), 'rejected.dof'], cwd=root, env=env,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("failed to set option 'aggpercpu' to '1': Invalid value for specified option", result.stderr)
+            self.assertFalse(sidecar.exists())
+            self.assertFalse((root / 'rejected.dof').exists())
+
+    def test_host_option_companion_records_the_final_accepted_language_version(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            sidecar = root / 'host-options'
+            env = dict(os.environ, PSP2_DTRACE_HOST_OPTIONS_OUT=str(sidecar))
+            (root / 'first.d').write_text('#pragma D option version=1.4.1\nBEGIN { trace(41); }\n')
+            (root / 'second.d').write_text('#pragma D option version=1.2.2\nEND { trace(42); }\n')
+            subprocess.run([compiler, '-x', 'version=1.6.2', 'first.d', 'first.dof'], cwd=root, env=env, check=True)
+            self.assertEqual(sidecar.read_bytes(), b'version=1.4.1\n')
+            sidecar.unlink()
+            subprocess.run([compiler, '-x', 'version=1.6.2', '--emit-programs', 'compiled',
+                            '-s', 'first.d', '-s', 'second.d'], cwd=root, check=True)
+            self.assertEqual((root / 'compiled' / 'host-options').read_bytes(), b'version=1.2.2\n')
+            failed = subprocess.run([compiler, '-x', 'version=1.2.2', 'first.d', 'rejected.dof'], cwd=root, env=env,
+                                    capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('Requested version conflicts with earlier setting', failed.stderr)
+            self.assertFalse(sidecar.exists())
+            (root / 'plain.d').write_text('BEGIN { trace(43); }\n')
+            subprocess.run([compiler, '-x', 'version=4294967297.0.0', 'plain.d', 'plain.dof'], cwd=root, env=env,
+                           check=True)
+            self.assertEqual(sidecar.read_bytes(), b'version=1.0.0\n')
 
     def test_emits_ordered_dofs_and_one_companion_from_the_shared_handle(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -202,6 +494,199 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertFalse((root / 'invalid.jsonl').exists())
             version = subprocess.check_output([compiler, '-V'], cwd=root)
             self.assertEqual(subprocess.check_output([compiler, '--version'], cwd=root), version)
+
+    def test_display_shorthands_match_named_options_and_source_resets(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            program = ('#pragma D option aggrate=40ms\n'
+                       'BEGIN { trace(41); }\n'
+                       'profile:::tick-10hz { @ticks = count(); }\n')
+            (root / 'timer.d').write_text(program)
+            for short, option in (('-q', 'quiet'), ('-F', 'flowindent')):
+                with self.subTest(option=option):
+                    reset = f'{option}-reset.d'
+                    (root / reset).write_text(f'#pragma D option {option}=unset\n' + program)
+                    for name, flags in (('short', [short]), ('named', ['-x', option])):
+                        prefix = f'{option}-{name}'
+                        subprocess.run([compiler, *flags, '-s', 'timer.d', f'{prefix}.dof',
+                                        f'{prefix}.options.dof'], cwd=root, capture_output=True, check=True)
+                    self.assertEqual(comparable_dof(root / f'{option}-short.dof'),
+                                     comparable_dof(root / f'{option}-named.dof'))
+                    self.assertEqual((root / f'{option}-short.options.dof').read_bytes(),
+                                     (root / f'{option}-named.options.dof').read_bytes())
+
+                    for source, value in (('timer.d', 0), (reset, -2)):
+                        report = subprocess.check_output([compiler, short, '--getopt', option,
+                                                          '--getopt', 'aggrate', '-s', source], cwd=root, text=True)
+                        self.assertEqual([json.loads(line) for line in report.splitlines()],
+                                         [dict(name=option, value=value, set=value == 0),
+                                          dict(name='aggrate', value=40_000_000, set=True)])
+
+    def test_hardware_buffer_policy_preserves_stock_companion_and_source_order(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        inspector = Path(__file__).resolve().parents[2] / 'profile' / 'dtrace_script.py'
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            body = 'BEGIN { trace(41); }\n'
+            (root / 'base.d').write_text(body)
+            for policy in ('fill_hw', 'switch', 'fill', 'unset', 'FILL_HW'):
+                (root / f'{policy}.d').write_text(f'#pragma D option bufpolicy={policy}\n' + body)
+
+            def policy_value(path):
+                report = subprocess.check_output([sys.executable, '-B', str(inspector), '--read-program', str(path)],
+                                                 cwd=root, text=True)
+                _, table = list(map(json.loads, report.splitlines()))
+                return [(row['id'], row['value']) for row in table['options']]
+
+            for model in ('-32', '-64'):
+                for i, (prefix, source, expected) in enumerate((('fill_hw', 'base', 3), ('ring', 'fill_hw', 3),
+                                                               ('fill_hw', 'switch', 2), ('fill_hw', 'fill', 1))):
+                    with self.subTest(model=model, prefix=prefix, source=source):
+                        program, companion = f'program{i}{model}.dof', f'options{i}{model}.dof'
+                        report = subprocess.check_output([compiler, model, '--getopt', 'bufpolicy',
+                                                          '-x', f'bufpolicy={prefix}', '-s', f'{source}.d',
+                                                          program, companion], cwd=root, text=True)
+                        self.assertEqual(json.loads(report), dict(name='bufpolicy', value=expected, set=True))
+                        self.assertEqual(policy_value(root / companion), [(1, expected)])
+            for source in ('unset', 'FILL_HW'):
+                with self.subTest(source=source):
+                    refused = subprocess.run([compiler, '-x', 'errtags', '-x', 'bufpolicy=fill_hw',
+                                              '-s', f'{source}.d', 'refused.dof', 'refused-options.dof'],
+                                             cwd=root, capture_output=True, text=True)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn('[D_PRAGMA_OPTSET]', refused.stderr)
+                    self.assertFalse((root / 'refused.dof').exists())
+                    self.assertFalse((root / 'refused-options.dof').exists())
+            for name, first, second, expected in (('hw-last', 'switch', 'fill_hw', 3),
+                                                  ('hw-first', 'fill_hw', 'switch', 2)):
+                subprocess.run([compiler, '--emit-programs', name, '-s', f'{first}.d', '-s', f'{second}.d'],
+                               cwd=root, check=True)
+                self.assertEqual(policy_value(root / name / 'options.dof'), [(1, expected)])
+
+    def test_grouped_detached_flags_match_separate_flags_for_both_models(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'timer.d').write_text('#pragma D option aggrate=40ms\n'
+                                          'BEGIN { trace(sizeof(void *)); }\n'
+                                          'profile:::tick-10hz { @ticks = count(); }\n')
+            forms = {
+                'split': ['-e', '-F', '-q', '-w', '-S', '-Z', '-s', 'timer.d'],
+                'no-argument-group': ['-eFqwSZ', '-s', 'timer.d'],
+                'following-source': ['-eFqwSZs', 'timer.d'],
+                'attached-source': ['-eFqwSZstimer.d'],
+            }
+            for model, identifier in (('-32', 1), ('-64', 2)):
+                for form, flags in forms.items():
+                    with self.subTest(model=model, form=form):
+                        prefix = f'{form}{model}'
+                        result = subprocess.run([compiler, *flags, model,
+                                                 f'{prefix}.dof', f'{prefix}.options.dof'],
+                                                cwd=root, capture_output=True, text=True, check=True)
+                        self.assertIn('Disassembly of :::BEGIN', result.stderr)
+                        self.assertEqual((root / f'{prefix}.dof').read_bytes()[4], identifier)
+                        self.assertEqual(comparable_dof(root / f'{prefix}.dof'),
+                                         comparable_dof(root / f'split{model}.dof'))
+                        self.assertEqual((root / f'{prefix}.options.dof').read_bytes(),
+                                         (root / f'split{model}.options.dof').read_bytes())
+
+    def test_detached_cli_distinguishes_setter_rejections_from_missing_operands(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'timer.d'
+            source.write_text('tick-10hz { @ticks = count(); }\n')
+            invalid_name = 'Invalid option name'
+            invalid_value = 'Invalid value for specified option'
+            cases = (
+                (('-x', ''), '-x ', invalid_name),
+                (('-x', '=tail'), '-x ', invalid_name),
+                (('-x', '--'), '-x --', invalid_name),
+                (('-x', '-q'), '-x -q', invalid_name),
+                (('-x', 'unknown-safe-option=first=second'), '-x unknown-safe-option', invalid_name),
+                (('-x', 'cleanrate=bad'), '-x cleanrate', invalid_value),
+                (('-xcleanrate=bad',), '-x cleanrate', invalid_value),
+                (('-q', '-x', 'cleanrate=bad'), '-x cleanrate', invalid_value),
+                (('-x', 'cleanrate=100ms', '-x', 'cleanrate=bad'), '-x cleanrate', invalid_value),
+                (('-x', 'late='), '-x late', invalid_value),
+                (('-x', 'late'), '-x late', invalid_value),
+                (('-b', 'invalid'), '-b invalid', invalid_value),
+                (('-b', '--'), '-b --', invalid_value),
+                (('-Xsilly',), '-X silly', invalid_value),
+                (('-X', '--'), '-X --', invalid_value),
+            )
+            for args, operand, error in cases:
+                with self.subTest(args=args):
+                    rejected = subprocess.run([compiler, '-e', *args, '-s', source.name, 'output.dof'],
+                                              cwd=root, capture_output=True, text=True)
+                    self.assertEqual(rejected.returncode, 1)
+                    self.assertEqual(rejected.stderr, f'dtrace-compile: failed to set {operand}: {error}\n')
+                    self.assertEqual(rejected.stdout, '')
+                    self.assertFalse((root / 'output.dof').exists())
+            for flag in ('b', 'D', 'I', 'L', 'U', 'x', 'X'):
+                with self.subTest(missing=flag):
+                    missing = subprocess.run([compiler, '-e', f'-{flag}'], cwd=root, capture_output=True, text=True)
+                    self.assertEqual(missing.returncode, 2)
+                    self.assertEqual(missing.stderr.splitlines()[0],
+                                     f'dtrace-compile: option requires an argument -- {flag}')
+                    self.assertIn('Usage: dtrace-compile', missing.stderr)
+                    self.assertEqual(missing.stdout, '')
+            source.write_text('#pragma D option bufpolicy=wrong\n' + source.read_text())
+            pragma = subprocess.run([compiler, '-x', 'errtags', '-e', '-s', source.name],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(pragma.returncode, 1)
+            self.assertIn("[D_PRAGMA_OPTSET] failed to set option 'bufpolicy' to 'wrong'", pragma.stderr)
+            self.assertNotIn('Usage: dtrace-compile', pragma.stderr)
+
+    def test_grouped_operand_controls_model_scan_and_long_options(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            clause = 'BEGIN { trace(sizeof(void *)); }'
+            reports = [['-e', '-Z', '-n', clause], ['-eZn', clause], ['-eZn' + clause]]
+            baseline = None
+            for selectors in reports:
+                with self.subTest(selectors=selectors):
+                    output = subprocess.check_output([compiler, *selectors, '-64', '--statements'],
+                                                     cwd=root, text=True)
+                    rows = [json.loads(line) for line in output.splitlines()]
+                    self.assertEqual(rows[0]['probe']['name'], 'BEGIN')
+                    if baseline is None:
+                        baseline = rows
+                    self.assertEqual(rows, baseline)
+            (root / '-64').write_text(clause + '\n')
+            subprocess.run([compiler, '-eZs', '-64', 'operand.dof'], cwd=root, check=True)
+            self.assertEqual((root / 'operand.dof').read_bytes()[4], 1)
+            for tail in ([], ['--', '-64']):
+                with self.subTest(tail=tail):
+                    missing = subprocess.run([compiler, '-eZs', *tail], cwd=root, capture_output=True)
+                    self.assertEqual(missing.returncode, 2)
+
+    def test_grouped_model_switches_take_exact_operands(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'model.d').write_text('BEGIN { trace(sizeof(void *)); trace(sizeof(long)); }\n')
+            options = (
+                (['-eZ32'], 1, 4), (['-eZ64'], 2, 8),
+                (['-eZ3', '2'], 1, 4), (['-eZ6', '4'], 2, 8),
+                (['-eZ64', '-3', '2'], 1, 4), (['-eZ32', '-6', '4'], 2, 8),
+            )
+            for i, (flags, model, size) in enumerate(options):
+                with self.subTest(flags=flags):
+                    artifact = root / f'grouped-model-{i}.dof'
+                    result = subprocess.run([compiler, *flags, '-S', '-smodel.d', artifact.name],
+                                            cwd=root, capture_output=True, text=True, check=True)
+                    self.assertEqual(artifact.read_bytes()[4], model)
+                    self.assertEqual(result.stderr.count(f'! 0x{size}'), 2)
+            for flags in (['-eZ68'], ['-eZ6', '8'], ['-eZ32smodel.d'], ['-eZ3', '--']):
+                with self.subTest(flags=flags):
+                    refused = root / 'invalid.dof'
+                    result = subprocess.run([compiler, *flags, '-smodel.d', refused.name],
+                                            cwd=root, capture_output=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(refused.exists())
 
     def test_statement_report_preserves_each_native_statement_and_its_actions(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -288,7 +773,8 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertEqual(sections[17][2], 2)  # declared probe arguments
             self.assertIn(15, sections)  # provider declaration
             self.assertEqual(sections[1][0], 0)  # unstripped compiler comments
-            retry = subprocess.run(command, cwd=root, capture_output=True)
+            grouped = [compiler, '-eZGxlinktype=dof', f'-s{source.name}', f'-o{output.name}']
+            retry = subprocess.run(grouped, cwd=root, capture_output=True)
             self.assertEqual(retry.returncode, 1)
             self.assertEqual(output.read_bytes(), data)
             self.assertEqual({p.name for p in root.iterdir()}, {source.name, output.name})
@@ -343,8 +829,8 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertIn('predefined minimum', minimum.stderr)
             unsupported = subprocess.run([compiler, '-e', '-x', 'version=1.999', 'basic.d'],
                                          cwd=root, capture_output=True, text=True)
-            self.assertEqual(unsupported.returncode, 2)
-            self.assertIn('version:', unsupported.stderr)
+            self.assertEqual(unsupported.returncode, 1)
+            self.assertIn('failed to set -x version:', unsupported.stderr)
 
     def test_tree_ctf_and_verbose_are_standalone_native_reports(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -363,12 +849,118 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertEqual({path.name for path in root.iterdir()}, {'types.d', 'c.ctf', 'd.ctf'})
             before = (root / 'c.ctf').read_bytes()
             existing = subprocess.run(command, cwd=root, capture_output=True)
-            self.assertEqual(existing.returncode, 2)
+            self.assertEqual(existing.returncode, 1)
             self.assertEqual((root / 'c.ctf').read_bytes(), before)
             verbose = subprocess.run([compiler, '-x', 'verbose', '-s', source.name],
                                      cwd=root, capture_output=True, text=True, check=True)
             self.assertIn('! 0x29', verbose.stderr)
             self.assertEqual({path.name for path in root.iterdir()}, {'types.d', 'c.ctf', 'd.ctf'})
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires the Linux compiler adapter')
+    def test_ctf_report_destinations_apply_to_cli_source_and_preprocessed_source(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        body = 'typedef int report_marker;\nBEGIN { trace((report_marker)41); }\n'
+        for option in ('ctypes', 'dtypes'):
+            expected = None
+            origins = ('cli', 'source', 'cpp') if shutil.which('cpp') else ('cli', 'source')
+            for origin in origins:
+                with self.subTest(option=option, origin=origin), TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    script, include = root / 'report.d', root / 'type-report.inc'
+
+                    def compile_report(destination):
+                        spelling = f'{option}={destination}'
+                        flags = ['-e', '-x', 'errtags']
+                        if origin == 'cli':
+                            flags += ['-x', spelling]
+                            script.write_text(body)
+                        elif origin == 'source':
+                            script.write_text(f'#pragma D option {spelling}\n' + body)
+                        else:
+                            flags += ['-C', '-I', '.']
+                            include.write_text(f'#pragma D option {spelling}\n')
+                            script.write_text('#include "type-report.inc"\n' + body)
+                        return subprocess.run([compiler, *flags, '-s', script.name], cwd=root,
+                                              capture_output=True, text=True)
+
+                    created = compile_report('new.ctf')
+                    self.assertEqual((created.returncode, created.stderr), (0, ''))
+                    report = (root / 'new.ctf').read_bytes()
+                    self.assertIn(report[:2], (b'\xf1\xcf', b'\xf2\xdf'))
+                    if expected is None:
+                        expected = report
+                    self.assertEqual(report, expected)
+
+                    sentinel = root / 'existing.ctf'
+                    sentinel.write_bytes(b'preserve this file\n')
+                    link = root / 'linked.ctf'
+                    link.symlink_to(sentinel.name)
+                    for path in (sentinel.name, link.name, 'missing/out.ctf'):
+                        rejected = compile_report(path)
+                        self.assertEqual(rejected.returncode, 1)
+                        error = 'No such file or directory' if path.startswith('missing/') else 'File exists'
+                        if origin == 'cli':
+                            self.assertEqual(rejected.stderr,
+                                             f'dtrace-compile: failed to set -x {option}: {error}\n')
+                        else:
+                            self.assertIn('[D_PRAGMA_OPTSET]', rejected.stderr)
+                            self.assertIn(f"failed to set option '{option}' to '{path}': {error}", rejected.stderr)
+                            if origin == 'cpp':
+                                self.assertIn('type-report.inc", line 1:', rejected.stderr)
+                        self.assertNotIn('Usage:', rejected.stderr)
+                    self.assertEqual(sentinel.read_bytes(), b'preserve this file\n')
+                    self.assertEqual(link.readlink(), Path(sentinel.name))
+                    self.assertFalse((root / 'missing').exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires the Linux compiler adapter')
+    def test_ctf_duplicate_reports_clean_empty_reservations_and_keep_completed_output(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'input.d'
+            source.write_text('#pragma D option dtypes=second.ctf\nBEGIN { trace(41); }\n')
+            reference = root / 'reference.d'
+            reference.write_text('BEGIN { trace(41); }\n')
+            subprocess.run([compiler, '-e', '-x', 'ctypes=reference-c.ctf', '-x', 'dtypes=reference-d.ctf',
+                            '-s', reference.name], cwd=root, capture_output=True, check=True)
+            expected_c = (root / 'reference-c.ctf').read_bytes()
+            expected_d = (root / 'reference-d.ctf').read_bytes()
+
+            command = [compiler, '-e', '-x', 'errtags', '-x', 'dtypes=first.ctf', '-s', source.name]
+            duplicate = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(duplicate.returncode, 1)
+            self.assertIn("[D_PRAGMA_OPTSET] failed to set option 'dtypes' to 'second.ctf': specify one report file",
+                          duplicate.stderr)
+            self.assertEqual((root / 'first.ctf').read_bytes(), expected_d)
+            self.assertFalse((root / 'second.ctf').exists())
+
+            cli_duplicate = subprocess.run([compiler, '-e', '-x', 'dtypes=empty.ctf', '-x', 'dtypes=second.ctf',
+                                            '-s', source.name], cwd=root, capture_output=True, text=True)
+            self.assertEqual(cli_duplicate.returncode, 1)
+            self.assertEqual(cli_duplicate.stderr, 'dtrace-compile: failed to set -x dtypes: specify one report file\n')
+            self.assertFalse((root / 'empty.ctf').exists())
+            self.assertFalse((root / 'second.ctf').exists())
+
+            first = root / 'first.d'
+            first.write_text('#pragma D option dtypes=finished.ctf\nBEGIN { trace(41); }\n')
+            duplicate = subprocess.run([compiler, '-e', '-x', 'errtags', '-s', first.name, '-s', source.name],
+                                       cwd=root, capture_output=True, text=True)
+            self.assertEqual(duplicate.returncode, 1)
+            self.assertIn("[D_PRAGMA_OPTSET] failed to set option 'dtypes' to 'second.ctf': specify one report file",
+                          duplicate.stderr)
+            completed = root / 'finished.ctf'
+            self.assertEqual(completed.read_bytes(), expected_d)
+            self.assertFalse((root / 'second.ctf').exists())
+
+            previous = b'preserve the existing report\n'
+            (root / 'second.ctf').write_bytes(previous)
+            rejected = subprocess.run([compiler, '-e', '-x', 'errtags', '-x', 'ctypes=pending.ctf',
+                                       '-s', source.name], cwd=root, capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("[D_PRAGMA_OPTSET] failed to set option 'dtypes' to 'second.ctf': File exists",
+                          rejected.stderr)
+            self.assertEqual((root / 'pending.ctf').read_bytes(), expected_c)
+            self.assertEqual((root / 'second.ctf').read_bytes(), previous)
 
     def test_named_library_paths_and_nolibs_control_native_loading(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -392,7 +984,7 @@ class DtraceCompilerTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             (root / 'input.d').write_text('#pragma D option aggsize=64k\nBEGIN { trace(41); }\n')
-            command = [compiler, '-A', '-b', '4k', '-s', 'input.d', '-o', 'anon.conf']
+            command = [compiler, '-eAb4k', '-sinput.d', '-oanon.conf']
             subprocess.run(command, cwd=root, check=True)
             path = root / 'anon.conf'
             properties = path.read_bytes()
@@ -431,6 +1023,10 @@ class DtraceCompilerTests(unittest.TestCase):
                 retry = subprocess.run([compiler, *args], cwd=root, capture_output=True)
                 self.assertNotEqual(retry.returncode, 0)
                 self.assertEqual(path.read_bytes(), properties)
+            for modes in ('-AG', '-Ah', '-AA'):
+                rejected = subprocess.run([compiler, modes, '-sinput.d', '-oambiguous.conf'],
+                                          cwd=root, capture_output=True)
+                self.assertEqual(rejected.returncode, 2)
             self.assertEqual({entry.name for entry in root.iterdir()}, {'input.d', 'anon.conf'})
             error = root / 'error.dof'
             standalone = [compiler, '--error-dof', error.name]
@@ -515,8 +1111,51 @@ class DtraceCompilerTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), header)
             named = root / 'named' / 'fixture.h'
             named.parent.mkdir()
-            subprocess.run([compiler, '-h', '-s', str(source), '-o', str(named)], check=True)
+            subprocess.run([compiler, '-eZhs', str(source), '-o', str(named)], check=True)
             self.assertEqual(named.read_text(), '/*\n * Generated by dtrace(1M).\n */\n\n' + output.read_text())
+
+    def test_vita_header_matches_stock_macros_and_ndtrace_branch(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / 'providers.d', root / 'probes.h'
+            source.write_text('provider fixture { probe phase__start(int, long); probe phase__finish(uint32_t); };\n')
+            command = [compiler, '--vita-header', '-h', '-s', str(source), '-o', str(output)]
+            subprocess.run(command, check=True)
+            self.assertEqual(output.read_text(), (
+                '/*\n * Generated by dtrace(1M).\n */\n\n'
+                '#ifndef\t_PROBES_H\n#define\t_PROBES_H\n\n'
+                '#ifdef\t__cplusplus\nextern "C" {\n#endif\n\n'
+                '#ifndef NDTRACE\n\n'
+                '#define\tFIXTURE_PHASE_FINISH(arg0) \\\n\t__dtrace_fixture___phase__finish(arg0)\n'
+                '#define\tFIXTURE_PHASE_START(arg0, arg1) \\\n\t__dtrace_fixture___phase__start(arg0, arg1)\n'
+                '\n\nextern void __dtrace_fixture___phase__finish(uint32_t);\n'
+                'extern void __dtrace_fixture___phase__start(int, long);\n\n'
+                '#else\n\n#define\tFIXTURE_PHASE_FINISH(arg0)\n#define\tFIXTURE_PHASE_START(arg0, arg1)\n\n'
+                '#endif\n\n\n#ifdef\t__cplusplus\n}\n#endif\n\n#endif\t/* _PROBES_H */\n'
+            ))
+            refused = subprocess.run([compiler, '--vita-header', str(source), str(root / 'invalid.dof')],
+                                     capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn('--vita-header requires -h', refused.stderr)
+            self.assertFalse((root / 'invalid.dof').exists())
+
+    def test_vita_header_preserves_real_enabled_named_probes_and_nested_types(self):
+        compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / 'providers.d', root / 'probes.h'
+            source.write_text('provider first { probe phase(); probe phase__enabled(); };\n'
+                              'provider second { probe callback(int (*handler)(int), int samples[4]); };\n')
+            subprocess.run([compiler, '-h', '--vita-header', str(source), str(output)], check=True)
+            header = output.read_text()
+            self.assertEqual(header.count('#ifndef NDTRACE\n'), 2)
+            self.assertIn('extern void __dtrace_first___phase__enabled(void);', header)
+            self.assertIn('#define\tFIRST_PHASE_ENABLED() \\\n\t__dtrace_first___phase__enabled()\n', header)
+            self.assertIn('#define\tFIRST_PHASE_ENABLED()\n', header)
+            self.assertIn('extern void __dtrace_second___callback(int (*)(), int [4]);', header)
+            self.assertNotIn('__dtraceenabled_', header)
+            self.assertNotIn('_DTRACE_VERSION', header)
 
     def test_preprocessor_and_positional_macros_match_explicit_dif(self):
         compiler = str(Path(os.environ['PSP2_DTRACE_COMPILER']).resolve())
@@ -561,8 +1200,9 @@ BEGIN { trace(HEADER_NUMBER * 10000 + MULTIPLIER * 100 + $1); trace($$2); }
                 self.assertEqual(comparable_dof(root / 'named.dof'), comparable_dof(root / 'expected.dof'))
             invalid_mode = subprocess.run([compiler, '-C', '-Xsilly', 'input.d', 'invalid.dof'],
                                           cwd=root, capture_output=True, text=True)
-            self.assertEqual(invalid_mode.returncode, 2)
-            self.assertIn('stdc:', invalid_mode.stderr)
+            self.assertEqual(invalid_mode.returncode, 1)
+            self.assertEqual(invalid_mode.stderr,
+                             'dtrace-compile: failed to set -X silly: Invalid value for specified option\n')
             self.assertFalse((root / 'invalid.dof').exists())
 
 

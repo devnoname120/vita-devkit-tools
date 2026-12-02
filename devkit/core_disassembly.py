@@ -3,8 +3,10 @@
 from bisect import bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from itertools import chain
 import struct
 
+from arm_step import NOP_ENCODINGS
 from parse_core import Elf
 
 
@@ -81,18 +83,21 @@ def elf_code_ranges(elf, *, mapping_only=False):
 
 
 class CodeMemory:
-    def __init__(self, core, symbols, *, mapping_only=False):
+    def __init__(self, core, symbols, *, mapping_only=False, loaded_symbols=()):
         self.core = core
         self.mapping_only = mapping_only
         self.files = []
         self.ranges = []
         self.imports = {}
-        for path, layout in symbols:
+
+        def parse_elf(path):
             with path.open('rb') as stream:
                 header = stream.read(18)
             if len(header) != 18:
                 raise ValueError(f'{path}: incomplete ELF header')
-            elf = Elf(path, struct.unpack_from('<H', header, 16)[0])
+            return Elf(path, struct.unpack_from('<H', header, 16)[0])
+
+        for elf, layout in chain(((parse_elf(path), layout) for path, layout in symbols), loaded_symbols):
             ranges = list(elf_code_ranges(elf, mapping_only=mapping_only))
             for start, end, bias in layout.ranges:
                 load = next((seg for seg in elf.loads if seg.address == start + bias and seg.flags & 1), None)
@@ -162,7 +167,7 @@ class CodeMemory:
 
 
 class DisassemblyStream:
-    def __init__(self, memory, address, mode=None):
+    def __init__(self, memory, address, mode=None, *, fetch=None):
         if not 0 <= address <= 0xffffffff:
             raise ValueError('Expected a 32-bit instruction address')
         if address & 1:
@@ -171,6 +176,7 @@ class DisassemblyStream:
             mode = 'thumb'
         self.address = address & ~1
         self.memory = memory
+        self.fetch = memory.read if fetch is None else fetch
         self.fallback = None
         region = memory.region(self.address)
         if region is None and mode and not getattr(memory, 'mapping_only', False):
@@ -205,11 +211,11 @@ class DisassemblyStream:
             raise ValueError(f'Unaligned {region.mode} instruction at {address:#010x}')
         if address < region.start or address + size > region.end:
             raise ValueError(f'Incomplete instruction at {address:#010x}')
-        data, source = self.memory.read(address, size)
+        data, source = self.fetch(address, size)
         if size == 2 and data[1] & 0xf8 in (0xe8, 0xf0, 0xf8):
             if address + 4 > region.end:
                 raise ValueError(f'Incomplete Thumb-2 instruction at {address:#010x}')
-            data, source = self.memory.read(address, 4)
+            data, source = self.fetch(address, 4)
         return data, source
 
     def thumb_predecessors(self, region, address, count):
@@ -276,3 +282,58 @@ class DisassemblyStream:
                              bytes=data.hex(), mode=region.mode, source=source))
             self.address += len(data)
         return dict(address=start, next_address=self.address, instructions=rows, stop=stop)
+
+
+def captured_nop_plan(core, symbols, address, count=1):
+    """Plan NOP encodings for bytes present in the dump and its matching ELF."""
+    DisassemblyStream.check_count(count)
+    memory = CodeMemory(core, symbols if count else (), mapping_only=True)
+    return verified_nop_plan(memory, address, count, memory.core.read, source='dump')
+
+
+def verified_nop_plan(memory, address, count, read, *, source):
+    """Determine NOP encodings using matching ELF ranges and observed bytes."""
+    DisassemblyStream.check_count(count)
+    if not 0 <= address <= 0xffffffff:
+        raise ValueError('Expected a 32-bit instruction address')
+    begin = address & ~1
+    if count == 0:
+        return dict(address=begin, end=begin, bytes=0, instructions=[], original_hex='', replacement_hex='')
+    if not memory.mapping_only:
+        raise ValueError('NOP planning requires verified ELF mapping symbols')
+    spans = [entry for entry in memory.files if entry[0] <= begin < entry[1]]
+    if len(spans) != 1:
+        raise ValueError(f'No unique executable ELF segment at {begin:#010x}')
+    span, = spans
+    start, end, linked = span
+
+    def fetch(at, size):
+        if not start <= at < at + size <= end:
+            raise ValueError(f'Instruction leaves the selected executable ELF segment at {at:#010x}')
+        if any(other is not span and other[0] < at + size and at < other[1] for other in memory.files):
+            raise ValueError(f'Overlapping executable ELF segments at {at:#010x}')
+        code = read(at, size)
+        if code is None:
+            parts = [read(at + offset, 1) for offset in range(size)]
+            if any(part is None for part in parts):
+                raise ValueError(f'Incomplete {kind} instruction bytes at {at:#010x}')
+            code = b''.join(parts)
+        if len(code) != size:
+            raise ValueError(f'Incomplete {kind} instruction bytes at {at:#010x}')
+        if code != linked[at - start:at + size - start]:
+            raise ValueError(f'{kind.capitalize()} instruction bytes disagree with the symbol ELF at {at:#010x}')
+        return code, source
+
+    kind = 'saved' if source == 'dump' else 'live'
+    stream = DisassemblyStream(memory, address, fetch=fetch)
+    report = stream.read(count)
+    if report['stop'] is not None:
+        raise ValueError(report['stop'])
+    rows = report['instructions']
+    for row in rows:
+        if row['opcode'] == '<undecoded>':
+            raise ValueError(f"Cannot decode saved instruction at {row['address']:#010x}")
+        row['replacement'] = NOP_ENCODINGS[row['mode'] == 'thumb', row['size']].hex()
+    return dict(address=begin, end=stream.address, bytes=stream.address - begin, instructions=rows,
+                original_hex=''.join(row['bytes'] for row in rows),
+                replacement_hex=''.join(row['replacement'] for row in rows))

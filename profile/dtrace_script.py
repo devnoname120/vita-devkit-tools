@@ -5,7 +5,7 @@ import atexit
 from copy import deepcopy
 from bisect import bisect_right
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from functools import lru_cache
+from functools import cmp_to_key, lru_cache
 from hashlib import sha256
 from itertools import chain, tee
 import json
@@ -22,9 +22,9 @@ from tempfile import TemporaryDirectory
 import time
 
 from dtrace_dof import OPTION_NAMES, OPTION_TOKENS, Program as SavedProgram
-from dtrace_histogram import saved_histogram_rows
+from dtrace_histogram import HISTOGRAMS, QUANTIZE_BUCKETS, quantize_bucket_value, saved_histogram_rows, signed_word
 from vita_elf_match import elf_candidates, match_loaded_velf, module_basename
-from vita_prof import (DEPENDENCIES, DIF_TF_BYREF, DIF_TYPE_STRING, DOF_HEADER, DOF_SECTION,
+from vita_prof import (CTF_K_INTEGER, DEPENDENCIES, DIF_TF_BYREF, DIF_TYPE_CTF, DIF_TYPE_STRING, DOF_HEADER, DOF_SECTION,
                        DOF_SECT_ACTDESC, DOF_SECT_ECBDESC,
                        DOF_SECT_DIFOHDR, DOF_SECT_INTTAB, DOF_SECT_OPTDESC, DOF_SECT_PROBEDESC,
                        DOF_SECT_STRTAB, DOF_SECT_URELHDR, DOF_SECF_LOAD,
@@ -32,12 +32,15 @@ from vita_prof import (DEPENDENCIES, DIF_TF_BYREF, DIF_TYPE_STRING, DOF_HEADER, 
                        DTRACEACT_USTACK,
                        DTRACEOPT_AGGSIZE, DTRACEOPT_BUFPOLICY, DTRACEOPT_BUFPOLICY_FILL,
                        DTRACEOPT_BUFPOLICY_RING, DTRACEOPT_BUFPOLICY_SWITCH, DTRACEOPT_BUFSIZE,
-                       DTRACEOPT_DYNVARSIZE, IOC_CONF, IOC_GO, IOC_STOP, MAX_REGISTER_BUFSIZE,
+                       DTRACEOPT_DYNVARSIZE, IOC_CONF, IOC_GO, IOC_STOP, MAX_PROBE_ARGUMENTS, MAX_REGISTER_BUFSIZE,
                        RECDESC, STABILITIES, Dof, DtraceError, DtraceIoctlError, Dtracep, error_dof)
 
 
 AGG_ACTIONS = {0x701: 'count', 0x702: 'min', 0x703: 'max', 0x704: 'avg', 0x705: 'sum',
                0x706: 'stddev', 0x707: 'quantize', 0x708: 'lquantize', 0x709: 'llquantize'}
+FIXED_AGGREGATION_WORDS = {'count': 1, 'min': 1, 'max': 1, 'avg': 2, 'sum': 1, 'stddev': 4}
+NATIVE_AGGREGATION_KINDS = FIXED_AGGREGATION_WORDS.keys() | {'quantize', 'lquantize'}
+SCALAR_KEY_WIDTHS = (1, 2, 4, 8)
 DOF_OPTION = struct.Struct('<IIQ')
 DOF_PROBE = struct.Struct('<6I')
 DOF_RELOCATION_HEADER = struct.Struct('<III')
@@ -48,6 +51,7 @@ PROBE_SPEC_LAST = {'P': 0, 'm': 1, 'f': 2, 'n': 3}
 CLAUSE_DELIMITER = re.compile(r'\[[^]]*]|\\.|([,/{])', re.S)
 CLAUSE_TOKEN = re.compile(r'(?://[^\n]*|/\*.*?\*/)|("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\S)', re.S)
 PROBE_NAME_FIELDS = ('provider', 'module', 'function', 'name')
+PROBE_TABLE_HEADING = ('ID', 'PROVIDER', 'MODULE', 'FUNCTION', 'NAME')
 OPTIONS = {name: number for number, name in enumerate(OPTION_NAMES)}
 BUFFER_OPTIONS = {'bufsize', 'aggsize', 'dynvarsize', 'specsize', 'strsize'}
 RATE_OPTIONS = {'cleanrate', 'aggrate', 'switchrate', 'statusrate'}
@@ -62,7 +66,7 @@ RESIZE_POLICIES = {token: value for value, token in OPTION_TOKENS['bufresize'].i
 HOST_OPTIONS = {'aggrate', 'switchrate', 'statusrate', 'quiet', 'flowindent', 'rawbytes',
                 'stackindent', 'aggsortkey', 'aggsortrev', 'aggsortpos', 'aggsortkeypos'}
 AGGSORT_OPTIONS = {'aggsortkey', 'aggsortrev', 'aggsortpos', 'aggsortkeypos'}
-FORMAT_OPTIONS = AGGSORT_OPTIONS | {'quiet', 'rawbytes', 'stackindent'}
+FORMAT_OPTIONS = AGGSORT_OPTIONS | {'quiet', 'rawbytes', 'stackindent', 'strsize'}
 DYNAMIC_OPTIONS = HOST_OPTIONS - {'statusrate'}
 SUPPORTED_OPTIONS = BUFFER_OPTIONS | RATE_OPTIONS | BOOLEAN_OPTIONS | NUMERIC_OPTIONS | AGGSORT_OPTIONS | {
     'bufpolicy', 'bufresize',
@@ -71,9 +75,39 @@ POLICIES = {'switch': DTRACEOPT_BUFPOLICY_SWITCH, 'fill': DTRACEOPT_BUFPOLICY_FI
             'ring': DTRACEOPT_BUFPOLICY_RING, 'fill_hw': 3}
 DEFAULT_OPTIONS = {DTRACEOPT_BUFSIZE: 128 * 1024, DTRACEOPT_AGGSIZE: 128 * 1024,
                    DTRACEOPT_DYNVARSIZE: 128 * 1024, DTRACEOPT_BUFPOLICY: DTRACEOPT_BUFPOLICY_SWITCH}
-COMPILER_SOURCE_FLAGS = ('errtags', 'defaultargs', 'argref')
-COMPILER_SOURCE_VALUES = {'amin': 'an attribute value', 'version': 'a language version',
-                          'libdir': 'a library directory', 'syslibdir': 'a system library directory'}
+# The SDK resolves compile options before dynamic and setup-only settings.
+# Only capture compiler options are forwarded by the combined source runner.
+COMPILER_SOURCE_FLAGS = frozenset({
+    'argref', 'cpp', 'cpphdrs', 'defaultargs', 'empty', 'errtags', 'kdefs', 'knodefs',
+    'nolibs', 'pspec', 'strip', 'udefs', 'unodefs', 'verbose', 'zdefs',
+})
+COMPILER_SOURCE_VALUES = {
+    'amin': 'an attribute value', 'define': 'a macro definition', 'incdir': 'an include directory',
+    'iregs': 'an integer register count', 'late': 'a translator mode', 'libdir': 'a library directory',
+    'linkmode': 'a link mode', 'stdc': 'a C language mode', 'syslibdir': 'a system library directory',
+    'tregs': 'a tuple register count', 'undef': 'a macro name', 'version': 'a language version',
+}
+COMPILER_HOST_OPTIONS = frozenset({'aggpercpu', 'core', 'droptags'})
+DETACHED_COMPILER_OPTIONS = frozenset({
+    'cpppath', 'ctypes', 'debug', 'dtypes', 'evaltime', 'lazyload', 'ldpath', 'linktype',
+    'pgmax', 'preallocate', 'tree',
+})
+SETUP_OPTIONS = OPTIONS.keys() - DYNAMIC_OPTIONS
+COMPILE_OPTIONS = COMPILER_SOURCE_FLAGS | COMPILER_SOURCE_VALUES.keys() | COMPILER_HOST_OPTIONS | DETACHED_COMPILER_OPTIONS
+ACTIVE_COMPILER_MODES = {
+    'evaltime': {'exec', 'preinit', 'postinit', 'main'},
+    'late': {'dynamic', 'static'},
+    'linkmode': {'kernel', 'primary', 'dynamic', 'static'},
+    'linktype': {'elf', 'dof'},
+    'stdc': {'a', 'c', 's', 't'},
+}
+ACTIVE_COMPILER_TEXT = {'cpppath', 'define', 'incdir', 'lazyload', 'ldpath', 'libdir', 'syslibdir', 'undef'}
+STABILITY_OPTION_LEVELS = frozenset(map(str.lower, STABILITIES))
+STABILITY_OPTION_CLASSES = frozenset(map(str.lower, DEPENDENCIES))
+SDK_LANGUAGE_VERSIONS = frozenset({
+    (1, 0, 0), (1, 1, 0), (1, 2, 0), (1, 2, 1), (1, 2, 2), (1, 3, 0),
+    (1, 4, 0), (1, 4, 1), (1, 5, 0), (1, 6, 0), (1, 6, 1), (1, 6, 2),
+})
 COMPILER_PRESENTATION_DEFAULTS = {
     OPTIONS[name]: 0 if name in HOST_BOOLEAN_OPTIONS else OPTION_UNSET
     for name in AGGSORT_OPTIONS | HOST_BOOLEAN_OPTIONS | {'stackindent'}
@@ -84,12 +118,14 @@ COMPILER_NUMERIC_OPTIONS = (DTRACEOPT_BUFSIZE, DTRACEOPT_DYNVARSIZE, DTRACEOPT_A
                             OPTIONS['aggrate'], OPTIONS['switchrate'], OPTIONS['statusrate'],
                             *sorted(COMPILER_NATIVE_UNSET_OPTIONS | COMPILER_PRESENTATION_DEFAULTS.keys()))
 COMPILER_BUFFER_POLICIES = {POLICIES[name]: name for name in ('ring', 'fill', 'switch')}
+SIZE_SCALE = {'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30, 't': 1 << 40}
 RATE_SCALE = {'': 1, 'ns': 1, 'nsec': 1, 'us': 1000, 'usec': 1000, 'ms': 10**6, 'msec': 10**6,
               's': 10**9, 'sec': 10**9, 'm': 60 * 10**9, 'min': 60 * 10**9, 'h': 3600 * 10**9,
               'hour': 3600 * 10**9, 'd': 86400 * 10**9, 'day': 86400 * 10**9}
 DEFAULT_HOST_RATE = 10**8
 MAX_STATUS_RATE = 10 * 10**9
 DTRACEACT_PRINTF, DTRACEACT_PRINTA, DTRACEACT_LIBACT = 3, 4, 5
+DTRACEACT_SYSTEM = 0x203
 AGG_SNAPSHOT, AGG_RESULTS = 0xffffffff, 0xfffffffe
 TARGET_SYMBOLS = 0xfffffffd
 PROCESS_SYMBOLS = 0xfffffffc
@@ -98,6 +134,7 @@ FORMAT_TYPE = 0xfffffffa
 FORMAT_BUFFERED = 0xfffffff9
 AGG_PRINT = 0xfffffff8
 AGG_SORTED_RESULTS = 0xfffffff7
+FORMAT_SYSTEM = 0xfffffff6
 BUFFER_FRAME_TAG = 0xffffffff
 BUFFER_FRAME = struct.Struct('<7IqI16s')
 SETOPT_ACTIONS = (74, 75)  # Oracle and Sony DT_ACT_BASE + 28.
@@ -109,13 +146,18 @@ KERNEL_ADDRESS_ACTIONS = (DTRACEACT_SYM, DTRACEACT_MOD)
 ADDRESS_ACTIONS = USER_ADDRESS_ACTIONS + KERNEL_ADDRESS_ACTIONS
 USER_STACK_ACTIONS = (DTRACEACT_USTACK, DTRACEACT_JSTACK)
 STACK_ACTIONS = (*USER_STACK_ACTIONS, DTRACEACT_STACK)
+AGGREGATION_STACK_KEYS = (DTRACEACT_STACK, DTRACEACT_USTACK)
 FORMAT_AGG_LIMIT = 256 * 1024
 VITA_CPUS = 4
 NO_ANONYMOUS_TRACE = 'No anonymous tracing state on Vita 3.65 (the firmware property lookup is disabled)'
 # Oracle and Sony have different DIF_SUBR_MAX values. The number of
 # records in the statement distinguishes their overlapping action IDs.
+AGG_CLEAR = 15
+AGG_NORMALIZE = 16
+AGG_DENORMALIZE = 17
+AGG_TRUNCATE = 18
 AGG_LIBACT = {(base + op, count): op for base in (46, 47)
-              for op, count in ((15, 1), (16, 2), (17, 1), (18, 2))}
+              for op, count in ((AGG_CLEAR, 1), (AGG_NORMALIZE, 2), (AGG_DENORMALIZE, 1), (AGG_TRUNCATE, 2))}
 
 
 def check_option(option, value):
@@ -134,20 +176,21 @@ def check_option(option, value):
         minimum = 0 if name in ('aggsize', 'specsize') else 1
         if not minimum <= value <= MAX_REGISTER_BUFSIZE:
             raise ValueError(f'{name} must be between {minimum} bytes and {MAX_REGISTER_BUFSIZE // 1024} KiB')
-    elif name in BOOLEAN_OPTIONS:
+    elif name in HOST_BOOLEAN_OPTIONS:
         if value not in (0, 1):
             raise ValueError(f'Invalid DTrace {name} setting')
+    elif name == 'destructive':
+        if not 0 <= value < (1 << 63):
+            raise ValueError('Invalid DTrace destructive setting')
     elif name == 'cpu':
         if not 0 <= value < 4:
             raise ValueError('cpu must be 0, 1, 2 or 3')
     elif name in RATE_OPTIONS:
         if not 0 <= value < (1 << 63):
             raise ValueError(f'{name} exceeds the DTrace interval range')
-    elif name in AGGSORT_OPTIONS:
+    elif name in AGGSORT_OPTIONS or name == 'stackindent':
         if value != OPTION_UNSET and not 0 <= value < (1 << 63):
             raise ValueError(f'{name} exceeds the DTrace integer range')
-    elif name == 'stackindent' and value == OPTION_UNSET:
-        return
     elif not 0 <= value <= 0xffffffff:
         raise ValueError(f'{name} exceeds the DTrace integer range')
 
@@ -157,13 +200,42 @@ def option_number(value):
     return int(value, 8 if re.fullmatch(r'0[0-7]+', value) else 0)
 
 
+def native_unsigned_option(text):
+    # The SDK requires strtoull(base=0) to consume the argument without
+    # overflow. Python's int parser alone also accepts underscores and 0b.
+    number = re.fullmatch(r'([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)',
+                          text.lstrip(' \t\r\n\f\v'))
+    if number is None:
+        return None
+    sign, digits = number.groups()
+    try:
+        value = option_number(digits)
+    except ValueError:
+        return None
+    if value >= 1 << 64:
+        return None
+    return -value & ((1 << 64) - 1) if sign == '-' else value
+
+
 def option_rate(value):
-    match = re.fullmatch(r'(0[xX][0-9a-fA-F]+|[0-9]+)([a-zA-Z]*)', value)
+    match = re.fullmatch(r'([ \t\r\n\f\v]*[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+))([a-zA-Z]*)', value)
     if match is None:
+        # A recognized unit with no number, or an empty value, means zero in the SDK.
+        unit = value.lower()
+        if value.isascii() and (unit in RATE_SCALE or unit == 'hz'):
+            return 0
         raise ValueError(f'Invalid DTrace interval {value!r}')
     number, unit = match.groups()
-    count = option_number(number)
-    return (10**9 // count if count else 0) if unit.lower() == 'hz' else count * RATE_SCALE[unit.lower()]
+    count = native_integer_option(number)
+    if count is None:
+        raise ValueError(f'Invalid DTrace interval {value!r}')
+    unit = unit.lower()
+    if unit == 'hz':
+        return 10**9 // count if count else 0
+    if unit not in RATE_SCALE:
+        raise ValueError(f'Invalid DTrace interval {value!r}')
+    # The SDK stores the low 64 bits of the product.
+    return (count * RATE_SCALE[unit]) & ((1 << 64) - 1)
 
 
 def abort_for_host_core():
@@ -177,10 +249,30 @@ def abort_for_host_core():
         os.abort()
 
 
-def verify_host_options(path):
+def read_host_options(path, *, include_version=False):
     with path.open('rb') as stream:
-        if stream.read(6) != b'core\n':
-            raise ValueError(f'Invalid DTrace host options at {path}')
+        data = stream.read(65)
+    rows = data[:-1].split(b'\n')
+    allowed = {name.encode('ascii') for name in COMPILER_HOST_OPTIONS}
+    version_rows = [row.removeprefix(b'version=') for row in rows if row.startswith(b'version=')]
+    flags = [row for row in rows if not row.startswith(b'version=')]
+    invalid = f'Invalid DTrace host options at {path}'
+    if len(data) > 64 or not data.endswith(b'\n') or len(flags) != len(set(flags)) or not set(flags) <= allowed:
+        raise ValueError(invalid)
+    version = None
+    if version_rows:
+        if len(version_rows) != 1 or re.fullmatch(rb'[0-9]+\.[0-9]+\.[0-9]+', version_rows[0]) is None:
+            raise ValueError(invalid)
+        try:
+            version = language_version_components(version_rows[0].decode('ascii'))
+        except ValueError as error:
+            raise ValueError(invalid) from error
+        # A newer native compiler can accept levels beyond stock Vita.
+        # Such a level by itself does not identify an SDK capture's state.
+        if version not in SDK_LANGUAGE_VERSIONS:
+            version = None
+    options = {row.decode('ascii') for row in flags}
+    return (options, version) if include_version else options
 
 
 def trace_option(spec):
@@ -198,6 +290,8 @@ def trace_option(spec):
         if not divider:
             raise argparse.ArgumentTypeError(f'{name} requires {COMPILER_SOURCE_VALUES[name]}')
         return name, value
+    if name in DETACHED_COMPILER_OPTIONS:
+        raise argparse.ArgumentTypeError(f'{name} is a detached compiler option')
     if name == 'grabanon':
         spelling = value.lower()
         if not divider or spelling in TRUE_OPTION_VALUES:
@@ -215,44 +309,27 @@ def trace_option(spec):
         return name, True
     try:
         option = OPTIONS[name]
-        if (option in COMPILER_NATIVE_UNSET_OPTIONS and divider
-                and (not value or value.lower() in UNSET_OPTION_VALUES)):
-            return option, OPTION_UNSET
-        if name == 'bufpolicy':
-            number = POLICIES[value.lower()]
-        elif name == 'bufresize':
-            number = RESIZE_POLICIES[value.lower()]
+        if name in ('bufpolicy', 'bufresize'):
+            modes = POLICIES if name == 'bufpolicy' else RESIZE_POLICIES
+            number = modes.get(value)
         elif name in BUFFER_OPTIONS:
-            scale = {'k': 1024, 'm': 1024**2, 'g': 1024**3, 't': 1024**4}.get(value[-1:].lower())
-            number = option_number(value[:-1]) * scale if scale else option_number(value)
+            scale = SIZE_SCALE.get(value[-1:].lower(), 1) if value[-1:].isascii() else 1
+            digits = value[:-1] if scale != 1 else value
+            number = 0 if not divider else native_unsigned_option(digits)
+            if number is not None:
+                number *= scale
         elif name in RATE_OPTIONS:
             number = option_rate(value) if divider else 0
-        elif name in BOOLEAN_OPTIONS:
-            if not divider or value.lower() in TRUE_OPTION_VALUES:
-                number = int(name != 'destructive')
-            elif value.lower() in UNSET_OPTION_VALUES:
-                if name == 'destructive':
-                    raise ValueError('Omit destructive rather than setting it to off')
-                number = 0
-            elif name in HOST_BOOLEAN_OPTIONS and not value:
-                number = 0
-            else:
-                number = option_number(value)
-                if name in HOST_BOOLEAN_OPTIONS and 0 <= number < 1 << 63:
-                    number = 1
-        elif name in AGGSORT_OPTIONS | {'stackindent'}:
-            if not divider:
-                number = 0
-            elif not value or value.lower() in UNSET_OPTION_VALUES:
-                number = OPTION_UNSET
-            elif value.lower() in TRUE_OPTION_VALUES:
-                number = 1
-            else:
-                number = option_number(value)
-                if number < 0:
-                    raise ValueError(f'{name} must be a nonnegative integer or unset')
         else:
-            number = option_number(value)
+            number = native_integer_option(value) if divider else 0
+            if number == OPTION_UNSET and option in COMPILER_NATIVE_UNSET_OPTIONS:
+                return option, OPTION_UNSET
+            if name in HOST_BOOLEAN_OPTIONS and number is not None:
+                number = int(number != OPTION_UNSET)
+            if name == 'destructive' and number == OPTION_UNSET:
+                raise ValueError('Omit destructive rather than setting it to off')
+        if number is None:
+            raise ValueError('Invalid value for specified option')
         check_option(option, number)
     except KeyError:
         raise argparse.ArgumentTypeError(f'Invalid DTrace option {spec!r}') from None
@@ -279,7 +356,7 @@ class TraceOptionAction(argparse.Action):
         if option[0] in DISPLAY_OPTION_IDS:
             _, divider, text = spec.partition('=')
             values = vars(namespace).setdefault('native_display_values', {})
-            values[option[0]] = native_display_value(text) if divider else 0
+            values[option[0]] = native_integer_option(text) if divider else 0
 
 
 def verify_program(data, *, options_only=False, readback=False, display_values=None):
@@ -322,7 +399,8 @@ def verify_program(data, *, options_only=False, readback=False, display_values=N
                             if display_values is not None:
                                 display_values[option] = OPTION_UNSET
                             value = 0
-                    elif option_name in AGGSORT_OPTIONS and value == (1 << 64) + OPTION_UNSET:
+                    elif ((option_name in AGGSORT_OPTIONS or option_name == 'stackindent')
+                          and value == (1 << 64) + OPTION_UNSET):
                         value = OPTION_UNSET
                 check_option(option, value)
                 options[option] = value
@@ -477,14 +555,42 @@ def runtime_interval(settings, name):
 class PollSchedule:
     def __init__(self):
         self.last = None
+        self.last_poll = None
+        self.pace_zero = False
+
+    def reanchor(self, now):
+        self.last = self.last_poll = now
+        self.pace_zero = False
+
+    def next_poll(self, now, interval):
+        if self.last is None:
+            return now
+        # The SDK tests the signed 64-bit difference before advancing its
+        # anchor. Computing a wait from that difference also avoids spinning
+        # when its signed absolute deadline wraps into the past.
+        elapsed = signed_word(now - self.last, 64)
+        due = now + max(0, interval - elapsed)
+        if interval < 0 or (interval == 0 and self.pace_zero):
+            # Negative phases move backwards and a subsequent zero phase
+            # cannot advance. Keep transport polls paced in both cases.
+            due = max(due, self.last_poll + DEFAULT_HOST_RATE)
+        return due
 
     def ready(self, now, interval):
-        # Stock libdtrace advances one scheduled interval even after a late
-        # visit. A changed rate uses the same anchor.
-        due = now if self.last is None else self.last + interval
-        if now < due:
+        if now < self.next_poll(now, interval):
             return False
-        self.last = due
+        if self.last is None:
+            self.last = now
+        else:
+            # One phase per outer work pass preserves the original order.
+            # Further overdue phases stay pending across stop checks.
+            self.last = signed_word(self.last + interval, 64)
+        self.last_poll = now
+        if interval < 0:
+            self.pace_zero = True
+        elif interval > 0 and self.pace_zero:
+            # A zero setter during catch-up still needs the transport pace.
+            self.pace_zero = signed_word(now - self.last, 64) >= interval
         return True
 
 
@@ -515,10 +621,15 @@ def profile_selectors(data):
         table_kind, _, _, _, base, extent = sections[strings]
         if table_kind != DOF_SECT_STRTAB or any(i >= extent for i in (provider, module, function, name)):
             continue
-        names = [data[base + i:base + extent].partition(b'\0')[0] for i in (provider, module, function, name)]
-        if (names[:3] == [b'profile', b'', b'']
-                and re.fullmatch(rb'(?:tick|profile)-[0-9]+[A-Za-z]*', names[-1])):
-            selectors.add(b':'.join(names).decode('ascii'))
+        provider_name, module_name, function_name, timer_name = (
+            data[base + i:base + extent].partition(b'\0')[0] for i in (provider, module, function, name))
+        provider_pattern = any(marker in provider_name for marker in b'[?*\\')
+        if ((provider_name in (b'', b'profile') or provider_pattern)
+                and not module_name.strip(b'*') and not function_name.strip(b'*')
+                and re.fullmatch(rb'(?:tick|profile)-[0-9]+[A-Za-z]*', timer_name)):
+            # Native lookup offers the exact name to providers before matching
+            # the qualifiers. Prime it once and let ENABLE match the original glob.
+            selectors.add(f'profile:::{timer_name.decode("ascii")}')
     return sorted(selectors)
 
 
@@ -625,7 +736,8 @@ def capture_source(socket, clauses, verbose=False):
             dt.sock.close()
 
 
-def records(data, layout):
+def records(data, layout, *, include_record=False):
+    wire = memoryview(data) if include_record else None
     offset = 0
     while offset + 4 <= len(data):
         key, = struct.unpack_from('<I', data, offset)
@@ -641,7 +753,10 @@ def records(data, layout):
             if where < 4 or where + extent > size:
                 raise DtraceError(f'Invalid DTrace layout for record {key}')
             items.append((action, data[offset + where:offset + where + extent]))
-        yield key, items
+        if wire is None:
+            yield key, items
+        else:
+            yield key, items, wire[offset:offset + size]
         offset += size
     if any(data[offset:]):
         raise DtraceError('Nonzero partial record at the end of a DTrace snapshot')
@@ -669,8 +784,11 @@ def stack_values(action, data, arg):
 
 
 class StackSymbols:
-    def __init__(self, kernel=(), processes=()):
+    def __init__(self, kernel=(), processes=(), *, module_ranges=()):
         groups = {0: list(kernel)}
+        self.module_ranges = {}
+        for pid, start, end, module in module_ranges:
+            self.module_ranges.setdefault(pid, []).append((start, end, module))
         self.user_label_width = 0
         for pid, start, end, module, label in processes:
             groups.setdefault(pid, []).append((start, end, module, label))
@@ -701,6 +819,12 @@ class StackSymbols:
             index -= 1
         return None
 
+    def module(self, pid, address):
+        if pid == 0:
+            return None
+        names = {module for start, end, module in self.module_ranges.get(pid, ()) if start <= address < end}
+        return next(iter(names)) if len(names) == 1 else None
+
     def label(self, pid, pc):
         address = pc & ~1  # The low bit marks Thumb state in a Vita PC.
         if match := self.resolve(pid, address):
@@ -709,6 +833,23 @@ class StackSymbols:
             suffix = f'+{offset:#x}' if offset else ''
             return f'{module}`{label}{suffix}'
         return None
+
+
+def address_label(action, pid, address, symbols):
+    module_only = action in (DTRACEACT_MOD, DTRACEACT_UMOD)
+    if match := symbols.resolve(pid, address):
+        start, module, name = match
+        if module_only:
+            return module
+        offset = f'+{address - start:#x}' if action == DTRACEACT_UADDR and address != start else ''
+        return f'{module}`{name}{offset}'
+    if module := symbols.module(pid, address):
+        return module if module_only else f'{module}`{address:#x}'
+    return None
+
+
+def pad_address_label(label):
+    return '  ' + label + ' ' * max(0, 50 - len(label.encode()))
 
 
 def address_text(action, data, symbols):
@@ -720,18 +861,7 @@ def address_text(action, data, symbols):
     else:
         pid = None
         address, = struct.unpack('<Q', data)
-    if match := symbols.resolve(pid, address):
-        start, module, label = match
-        if action in (DTRACEACT_MOD, DTRACEACT_UMOD):
-            text = module
-        else:
-            text = f'{module}`{label}'
-            offset = address - start
-            if action == DTRACEACT_UADDR and offset:
-                text += f'+{offset:#x}'
-    else:
-        text = f'{address:#x}'
-    return '  ' + text + ' ' * max(0, 50 - len(text.encode()))
+    return pad_address_label(address_label(action, pid, address, symbols) or f'{address:#x}')
 
 
 def record_field(action, data, descriptor=None, symbols=None):
@@ -772,7 +902,7 @@ def mapped_elf_symbols(elf, delta, executable, relative):
                 break
 
 
-def target_symbols(specifications, *, modules=None):
+def target_symbols(specifications, *, modules=None, module_ranges=None):
     # Reuse the same Vita ELF relocation and symbol rules as PFT.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'razor'))
     try:
@@ -786,25 +916,31 @@ def target_symbols(specifications, *, modules=None):
         image = [(segment.address + delta, segment.address + delta + segment.filesz)
                  for segment in executable]
         regions.extend(image)
+        mapped = image
         if modules is not None:
+            matches = []
             for _, segments in modules:
                 text = [(base, base + size) for flags, base, size in segments if flags & 1 and size]
                 if text and min(image)[0] == min(text)[0] and all(
                         any(lo <= start < stop <= hi for lo, hi in text) for start, stop in image):
-                    break
-            else:
+                    matches.append(segments)
+            if not matches:
                 raise ValueError(f'{elf.path} does not match a loaded executable region in that process')
+            if len(matches) == 1:
+                mapped = [(base, base + size) for _, base, size in matches[0] if size]
+        if module_ranges is not None:
+            module_ranges.extend((start, end, elf.path.name) for start, end in mapped)
         for address, symbol in mapped_elf_symbols(elf, delta, executable, relative):
             symbols.setdefault(address, symbol)
     regions.sort()
     if any(stop > start for (_, stop), (start, _) in zip(regions, regions[1:])):
         raise ValueError('Overlapping executable regions in the DTrace symbol map')
-    if not symbols:
+    if not symbols and not module_ranges:
         raise ValueError('DTrace symbol map has no named functions')
     return [(address, *entry) for address, entry in sorted(symbols.items())]
 
 
-def process_symbols(socket, specifications):
+def process_symbols(socket, specifications, *, module_ranges=None):
     by_pid = {}
     for spec in specifications:
         identity, sep, image = spec.partition(':')
@@ -827,7 +963,10 @@ def process_symbols(socket, specifications):
     with Pipe(socket, DBGP) as pipe:
         for pid, images in sorted(by_pid.items()):
             modules = list(DebugPort(pipe, pid).modules())
-            rows.extend((pid, *entry) for entry in target_symbols(images, modules=modules))
+            ranges = [] if module_ranges is not None else None
+            rows.extend((pid, *entry) for entry in target_symbols(images, modules=modules, module_ranges=ranges))
+            if module_ranges is not None:
+                module_ranges.extend((pid, *entry) for entry in ranges)
     return rows
 
 
@@ -889,7 +1028,7 @@ def find_user_elf(module, paths):
     return path, digest.hex(), [(address, *symbol) for address, symbol in sorted(symbols.items())]
 
 
-def find_process_symbols(dt, selections, paths, explicit=()):
+def find_process_symbols(dt, selections, paths, explicit=(), *, module_ranges=None):
     if not paths:
         raise DtraceError('Provide --elf-path or set SCE_PSP2_DTRACE_SELF_DIR or SCE_PSP2_DTRACE_UPRX_DIR')
     modules = lru_cache(maxsize=None)(dt.module_info)
@@ -913,6 +1052,9 @@ def find_process_symbols(dt, selections, paths, explicit=()):
         path, digest, rows = find_user_elf(module, paths)
         previous.extend(executable)
         symbols.extend((pid, *row) for row in rows)
+        if module_ranges is not None:
+            module_ranges.extend((pid, segment['address'], segment['address'] + segment['size'], path.name)
+                                 for segment in module['segments'] if segment['size'])
         found.append(dict(pid=pid, module_id=module['id'], module=module['name'], elf=str(path.resolve()),
                           sha256=digest, fingerprint=module['fingerprint'], text_base=min(start for start, _ in executable)))
     return symbols, found
@@ -1108,11 +1250,7 @@ class Formatter:
         if value == OPTION_UNSET:
             self.send(FORMAT_OPTION, option, 0)
         else:
-            if OPTION_NAMES[option] in AGGSORT_OPTIONS:
-                # Every numeric flag value enables it. Positions this large
-                # are beyond the formatter's maximum record count.
-                value = min(value, 0xffffffff)
-            self.send(FORMAT_OPTION, option, 4, struct.pack('<I', value))
+            self.send(FORMAT_OPTION, option, 8, struct.pack('<Q', value))
         if self.read(8) != bytes(8):
             raise DtraceError(f'The native DTrace formatter rejected {OPTION_NAMES[option]}')
 
@@ -1133,17 +1271,22 @@ class Formatter:
         return b''.join(RECDESC.pack(row.action, 0, row.size, row.offset, row.alignment,
                                     row.format_id, row.arg, row.uarg) for row in descriptors)
 
-    def symbols(self, rows, *, scoped=()):
-        self.stack_symbols = StackSymbols(rows, scoped)
+    def symbols(self, rows, *, scoped=(), module_ranges=()):
+        rows = tuple(rows)
+        scoped = tuple(tuple(row) for row in scoped)
+        module_ranges = tuple(module_ranges)
+        self.stack_symbols = StackSymbols(rows, scoped, module_ranges=module_ranges)
         data = bytearray()
-        all_rows = [(0, *row) for row in rows] + list(scoped)
+        all_rows = sorted([(0, *row) for row in rows] + list(scoped) +
+                          [(pid or 0, start, end, module, '') for pid, start, end, module in module_ranges])
+        has_process = any(row[0] for row in all_rows)
         for pid, begin, end, module, label in all_rows:
             module = module.encode('utf-8') + b'\0'
             label = label.encode('utf-8') + b'\0'
-            if scoped:
+            if has_process:
                 data += struct.pack('<I', pid)
             data += struct.pack('<QQII', begin, end, len(module), len(label)) + module + label
-        self.send(PROCESS_SYMBOLS if scoped else TARGET_SYMBOLS, len(all_rows), 0, data)
+        self.send(PROCESS_SYMBOLS if has_process else TARGET_SYMBOLS, len(all_rows), 0, data)
         if self.read(8) != bytes(8):
             raise DtraceError('The native DTrace formatter rejected the symbol map')
 
@@ -1251,6 +1394,16 @@ class Formatter:
             self.emit_buffered(text.encode(), 0, presence, self.buffered_probe, (*descriptor[:3], bytes(8)), None)
         return text
 
+    def render_system(self, pattern, descriptors, data):
+        encoded = pattern + b'\0'
+        self.send(FORMAT_SYSTEM, len(descriptors), len(data),
+                  struct.pack('<I', len(encoded)), encoded, self.pack_layout(descriptors), data)
+        count, size = struct.unpack('<II', self.read(8))
+        if not 1 <= count <= len(descriptors) or size > 1024 * 1024:
+            raise DtraceError('Invalid native DTrace system() formatter response')
+        text = self.read(size)
+        return count, text.decode('utf-8', 'replace')
+
     def render(self, pattern, descriptors, data, *, event=None, buffered_record=None):
         identifier = descriptors[0].format_id
         encoded = b''
@@ -1275,42 +1428,253 @@ class Formatter:
         return count, text.decode('utf-8', 'replace')
 
 
-def native_display_value(text):
+def native_integer_option(text):
     token = text.lower()
     if not text or token in UNSET_OPTION_VALUES:
         return OPTION_UNSET
     if token in TRUE_OPTION_VALUES:
         return 1
-    number = text.lstrip(' \t\r\n\f\v')
-    if re.fullmatch(r'[+-]?(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)', number):
-        value = option_number(number.lstrip('+-'))
-        value = -value if number.startswith('-') else value
-        if 0 <= value < 1 << 63:
-            return value
+    value = native_unsigned_option(text)
+    return value if value is not None and value < 1 << 63 else None
+
+
+def active_compiler_value(name, text):
+    if name in ACTIVE_COMPILER_MODES:
+        token = text.lower() if name == 'linktype' and text.isascii() else text
+        return token in ACTIVE_COMPILER_MODES[name]
+    if name == 'amin':
+        if not text:
+            return True
+        parts = text.lower().removesuffix('/').split('/')
+        fields = STABILITY_OPTION_LEVELS, STABILITY_OPTION_LEVELS, STABILITY_OPTION_CLASSES
+        return text.isascii() and len(parts) <= len(fields) and all(part in field for part, field in zip(parts, fields))
+    if name in ('iregs', 'pgmax', 'tregs', 'tree'):
+        # The stock setter uses atoi. Only its signed 32-bit input range
+        # is defined, but it accepts whitespace and trailing bytes.
+        match = re.match(r'\s*([+-]?)([0-9]+)', text, re.ASCII)
+        if match is None:
+            return name == 'pgmax'
+        sign, digits = match.groups()
+        digits = digits.lstrip('0') or '0'
+        maximum = '2147483648' if sign == '-' else '2147483647'
+        if len(digits) > len(maximum) or (len(digits) == len(maximum) and digits > maximum):
+            raise CaptureOptionUnresolved(
+                f'Native {name} operand exceeds signed 32-bit atoi range and depends on CRT conversion')
+        if digits == '0':
+            return name == 'pgmax'
+        return sign != '-'
+    if name in ACTIVE_COMPILER_TEXT:
+        return True
     return None
 
 
-def runtime_setting(name, text, formatter):
+class CaptureOptionUnresolved(DtraceError):
+    """A captured setter outcome cannot be reproduced from the available data."""
+
+
+def language_version_components(text, *, from_capture=False):
+    fields = text.split('.', 3)
+    malformed = 'Version is not properly formatted or is too large'
+    if len(fields) > 3:
+        raise ValueError(malformed)
+    version = []
+    for field, maximum in zip(fields + [''] * (3 - len(fields)), (255, 4095, 4095)):
+        if field and not (field.isascii() and field.isdecimal()):
+            raise ValueError(malformed)
+        if from_capture:
+            # Native libdtrace accumulates each field in a 32-bit word.
+            # Its range test is signed, followed by the packed field mask.
+            number = 0
+            for digit in field:
+                number = (number * 10 + ord(digit) - ord('0')) & 0xffffffff
+            if signed_word(number, 32) > maximum:
+                raise ValueError(malformed)
+        else:
+            digits = field.lstrip('0')
+            if len(digits) > 4 or (number := int(digits or '0')) > maximum:
+                raise ValueError(malformed)
+        version.append(number & maximum)
+    return tuple(version)
+
+
+def sdk_language_version(text, *, from_capture=False):
+    version = language_version_components(text, from_capture=from_capture)
+    if version not in SDK_LANGUAGE_VERSIONS:
+        raise ValueError('Requested version is not supported by compiler')
+    return version
+
+
+class ActiveCompilerVersion:
+    def __init__(self, initial=None):
+        self.lowest = min(SDK_LANGUAGE_VERSIONS) if initial is None else initial
+        self.highest = max(SDK_LANGUAGE_VERSIONS) if initial is None else initial
+
+    def apply(self, text):
+        version = sdk_language_version(text, from_capture=True)
+        if version > self.highest:
+            raise ValueError('Requested version conflicts with earlier setting')
+        # Unknown legacy state can only decrease. When this request might
+        # succeed or fail, its new upper bound is known even if its result isn't.
+        self.highest = version
+        if version > self.lowest:
+            raise CaptureOptionUnresolved('Initial D language version is unknown for this capture')
+        self.lowest = version
+
+    def operand_unavailable(self, text, *, terminated):
+        # An unreadable operand may have lowered the active version, but
+        # a native version setter can never raise the existing ceiling.
+        possible = SDK_LANGUAGE_VERSIONS
+        if terminated:
+            try:
+                possible = (sdk_language_version(text, from_capture=True),)
+            except ValueError:
+                return
+        elif text.isascii():
+            if not re.fullmatch(r'[0-9]*(?:\.[0-9]*){0,2}', text):
+                return
+            complete, separator, _ = text.rpartition('.')
+            if separator:
+                # Periods already present fix the preceding fields; the
+                # missing suffix can only change the remaining fields.
+                try:
+                    prefix = language_version_components(complete, from_capture=True)[:text.count('.')]
+                except ValueError:
+                    return
+                possible = (version for version in possible if version[:len(prefix)] == prefix)
+        self.lowest = min(self.lowest, min(possible, default=self.lowest))
+
+
+class ActiveCtfFiles:
+    """Manage live host ctypes/dtypes descriptors matching stock dt_opt_ctypes/dt_opt_dtypes."""
+
+    def __init__(self):
+        self.fds = {'ctypes': None, 'dtypes': None}
+
+    def open(self, name, path):
+        flags = os.O_CREAT | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+        try:
+            fd = os.open(path, flags, 0o666)
+        except (OSError, ValueError) as error:
+            reason = os.strerror(error.errno) if isinstance(error, OSError) and error.errno is not None else str(error)
+            raise ValueError(reason) from error
+        previous = self.fds[name]
+        self.fds[name] = fd
+        if previous is not None:
+            with suppress(OSError):
+                os.close(previous)
+
+    def close(self):
+        for name, fd in self.fds.items():
+            if fd is not None:
+                self.fds[name] = None
+                with suppress(OSError):
+                    os.close(fd)
+
+
+def preallocate_capture_memory(text, *, preceding_byte=None):
+    if not text:
+        if preceding_byte is None:
+            raise CaptureOptionUnresolved('Native empty preallocation operand depends on unrecorded adjacent bytes and CRT conversion')
+        if preceding_byte in b'kKmMgGtT':
+            # Stock examines the previous byte for an empty operand. A
+            # unit would require the conversion to end before its start.
+            raise ValueError('Invalid value for specified option')
+        raise CaptureOptionUnresolved('Native empty preallocation result depends on CRT conversion')
+    scale = SIZE_SCALE.get(text[-1].lower(), 1) if text[-1].isascii() else 1
+    operand = text[:-1] if scale != 1 else text
+    if not operand:
+        raise CaptureOptionUnresolved('Native preallocation result without digits depends on CRT conversion')
+    size = native_unsigned_option(operand)
+    if size is None or (size := (size * scale) & ((1 << 64) - 1)) >= 1 << 63:
+        raise ValueError('Invalid value for specified option')
+    # Stock limits its first request to x86 size_t. Replay follows the
+    # same halving sequence, starting at its first safe local allocation.
+    size = min(size, (1 << 32) - 1)
+    while size > MAX_REGISTER_BUFSIZE:
+        size //= 2
+    while True:
+        try:
+            bytearray(size)
+            return
+        except MemoryError as error:
+            if not size:
+                raise CaptureOptionUnresolved('Local preallocation failed through the zero-size allocation') from error
+            size //= 2
+
+
+def runtime_setting(name, text, *, compiler_version=None, preceding_byte=None, ctf_files=None):
+    failure = f'couldn\'t set option "{name}" to "{text}": '
+    if name == 'droptags':
+        # dtrace_getopt only reads runtime slots. The SDK zeroes the
+        # callback's old and new fields for this compile-table option.
+        return None, 0, None
+    if name in ('version', 'preallocate'):
+        try:
+            if name == 'version':
+                (compiler_version or ActiveCompilerVersion()).apply(text)
+            else:
+                preallocate_capture_memory(text, preceding_byte=preceding_byte)
+        except ValueError as error:
+            raise DtraceError(failure + str(error)) from error
+        return None, 0, None
+    if name in ('ctypes', 'dtypes'):
+        if ctf_files is None:
+            raise CaptureOptionUnresolved('Original host CTF file open result is unavailable in this capture')
+        try:
+            ctf_files.open(name, text)
+        except ValueError as error:
+            raise DtraceError(failure + str(error)) from error
+        return None, 0, None
     if name not in DYNAMIC_OPTIONS:
+        if name in SETUP_OPTIONS:
+            raise DtraceError(failure + 'Operation illegal when tracing is active')
+        if name in COMPILER_SOURCE_FLAGS or name in ('aggpercpu', 'core', 'debug'):
+            # A SETOPT action always supplies a value, using "1" when it
+            # carries no string operand. These stock setters require NULL.
+            raise DtraceError(failure + 'Invalid value for specified option')
+        if name not in COMPILE_OPTIONS:
+            raise DtraceError(failure + 'Invalid option name')
+        accepted = active_compiler_value(name, text)
+        if accepted is not None:
+            if not accepted:
+                raise DtraceError(failure + 'Invalid value for specified option')
+            # These setters configure a future compile or process setup.
+            # During consumption only the callback's zero-valued fields
+            # are visible. The runner has no pending compilation to alter.
+            return None, 0, None
         raise DtraceError(f'DTrace setopt() cannot change {name!r} during capture')
-    if formatter is None and name in AGGSORT_OPTIONS | {'stackindent'}:
-        raise DtraceError(f'DTrace setopt({name!r}) requires --formatter')
+    option = OPTIONS[name]
+    if name in RATE_OPTIONS:
+        try:
+            return option, signed_word(option_rate(text), 64), None
+        except (ValueError, KeyError) as error:
+            raise DtraceError(failure + 'Invalid value for specified option') from error
+    native_value = native_integer_option(text)
+    if native_value is None:
+        raise DtraceError(failure + 'Invalid value for specified option')
+    value = int(native_value != OPTION_UNSET) if name in HOST_BOOLEAN_OPTIONS else native_value
     try:
-        option, value = trace_option(f'{name}={text}')
-    except argparse.ArgumentTypeError as error:
+        check_option(option, value)
+    except ValueError as error:
         raise DtraceError(f'DTrace setopt(): {error}') from error
-    if formatter is None and name == 'rawbytes' and value:
-        raise DtraceError("DTrace setopt('rawbytes') requires --formatter")
-    return option, value
+    return option, value, native_value
 
 
 def event_fields(epid, size, descriptors, fields, format_string, formatter, symbols=None, *,
                  runtime_options=None, on_library_fault=None, render_trace=False, buffered=False, on_option=None,
-                 display_values=None):
+                 on_system=None, on_text=None, display_values=None, aggregations=None, compiler_version=None,
+                 ctf_files=None):
     rows = [record_field(action, raw, descriptor, symbols)
             for descriptor, (action, raw) in zip(descriptors, fields)]
     data = None
+    system_positions = None
     consumed = 0
+
+    def emit_text(target, text):
+        target['text'] = text
+        if on_text is not None:
+            on_text(text)
+
     for index, desc in enumerate(descriptors):
         pattern = format_string(desc.format_id) if desc.format_id else None
         row = rows[index]
@@ -1318,30 +1682,93 @@ def event_fields(epid, size, descriptors, fields, format_string, formatter, symb
             row.update(format_id=desc.format_id, format=pattern.decode('utf-8', 'replace'))
         if index < consumed:
             continue
+        if desc.action == DTRACEACT_SYSTEM:
+            if not pattern or b'\0' in pattern:
+                raise DtraceError('Invalid DTrace system() format')
+            end = index + 1
+            while end < len(descriptors):
+                following = descriptors[end]
+                if (following.action, following.uarg) != (DTRACEACT_SYSTEM, desc.uarg):
+                    break
+                # The target can assign different format IDs to records
+                # belonging to the same printf-like action.
+                if not following.format_id or format_string(following.format_id) != pattern:
+                    raise DtraceError('Inconsistent DTrace system() record format')
+                end += 1
+            if end > len(fields):
+                raise DtraceError('Truncated DTrace system() record group')
+            records = []
+            for position in range(index, end):
+                action, raw = fields[position]
+                layout = descriptors[position]
+                if (action != DTRACEACT_SYSTEM or len(raw) != layout.size
+                        or layout.offset < 4 or layout.offset + layout.size > size):
+                    raise DtraceError('Invalid DTrace system() record extent')
+                records.append(dict(value=rows[position]['value'], raw_hex=raw.hex()))
+            system_info = dict(format_hex=pattern.hex(), records=records)
+            if formatter is not None:
+                system_data = bytearray(size)
+                struct.pack_into('<I', system_data, 0, epid)
+                for position in range(index, end):
+                    layout = descriptors[position]
+                    system_data[layout.offset:layout.offset + layout.size] = fields[position][1]
+                _, command = formatter.render_system(pattern, descriptors[index:end], system_data)
+                system_info['command'] = command
+            row['system'] = system_info
+            if on_system is not None:
+                on_system(system_info)
+            consumed = end
+            continue
         if (runtime_options is not None and desc.action == DTRACEACT_LIBACT
                 and desc.arg in SETOPT_ACTIONS):
             if index + 1 >= len(fields):
                 raise DtraceError('DTrace setopt() is missing its value record')
             following = descriptors[index + 1]
-            if (following.action, following.arg, following.uarg) != (desc.action, desc.arg, desc.uarg):
+            # Stock pairs these operands by native action and full action
+            # argument. The opaque record cookie has no role in the gate.
+            if (following.action, following.arg) != (desc.action, desc.arg):
                 raise DtraceError('Invalid DTrace setopt() value record')
-            name = fields[index][1].partition(b'\0')[0].decode('utf-8', 'replace')
+            name_raw = fields[index][1]
+            name_bytes, name_end, _ = name_raw.partition(b'\0')
+            name = name_bytes.decode('utf-8', 'replace')
             raw = fields[index + 1][1]
-            text = raw.partition(b'\0')[0].decode('utf-8', 'replace') if len(raw) > 8 else '1'
+            value_bytes, value_end, _ = raw.partition(b'\0')
+            text = value_bytes.decode('utf-8', 'replace') if len(raw) > 8 else '1'
             consumed = index + 2
             try:
-                option, new_value = runtime_setting(name, text, formatter)
+                if not name_end or (len(raw) > 8 and not value_end):
+                    if ((name == 'version' or (not name_end and 'version'.startswith(name)))
+                            and compiler_version is not None):
+                        compiler_version.operand_unavailable(text, terminated=len(raw) <= 8 or bool(value_end))
+                    raise CaptureOptionUnresolved(f'Captured {name} SETOPT string has no recorded NUL terminator')
+                preceding_byte = None
+                if (name == 'preallocate' and not text and len(name_raw) == desc.size
+                        and len(raw) == following.size and desc.offset + desc.size == following.offset):
+                    preceding_byte = name_raw[-1]
+                option, new_value, native_value = runtime_setting(name, text,
+                                                                  compiler_version=compiler_version,
+                                                                  preceding_byte=preceding_byte,
+                                                                  ctf_files=ctf_files)
+            except CaptureOptionUnresolved as error:
+                row['setopt_compatibility'] = dict(name=name, operand=text, message=str(error))
+                continue
             except DtraceError as error:
                 if on_library_fault is None:
                     raise
                 on_library_fault(str(error))
                 continue
-            previous = runtime_options.get(option, DEFAULT_HOST_RATE if name in ('aggrate', 'switchrate') else None)
+            if option is None:
+                row['setopt'] = dict(name=name, previous=0, value=new_value)
+                if on_option is not None:
+                    on_option(row['setopt'])
+                continue
+            fallback = OPTION_UNSET if (name in AGGSORT_OPTIONS or name == 'stackindent') else None
+            if name in ('aggrate', 'switchrate'):
+                fallback = DEFAULT_HOST_RATE
+            previous = runtime_options.get(option, fallback)
             row['setopt'] = dict(name=name, previous=previous, value=new_value)
             if name in HOST_BOOLEAN_OPTIONS:
-                native_value = native_display_value(text)
-                if native_value is not None:
-                    row['setopt']['native_value'] = native_value
+                row['setopt']['native_value'] = native_value
                 native_previous = 1 if previous else OPTION_UNSET
                 if display_values is not None:
                     native_previous = display_values.get(option, native_previous)
@@ -1354,7 +1781,10 @@ def event_fields(epid, size, descriptors, fields, format_string, formatter, symb
             if on_option is not None:
                 on_option(row['setopt'])
             continue
-        if formatter is None:
+        if formatter is None and symbols is not None and desc.action in ADDRESS_ACTIONS and 'address' in row:
+            if label := address_label(desc.action, row.get('pid'), row['address'], symbols):
+                emit_text(row, pad_address_label(label))
+        if formatter is None and (desc.action not in (DTRACEACT_LIBACT, DTRACEACT_PRINTA) or aggregations is None):
             continue
         render_scalar = (render_trace or runtime_options is not None
                          and any(runtime_options.get(OPTIONS[name]) for name in ('quiet', 'rawbytes')))
@@ -1363,17 +1793,22 @@ def event_fields(epid, size, descriptors, fields, format_string, formatter, symb
             field = desc._replace(offset=8, format_id=0)
             _, text = formatter.render(None, [field], bytes(8) + fields[index][1], event=(epid, index), **record)
             if render_scalar:
-                row['text'] = text
+                emit_text(row, text)
             continue
         if desc.action in STACK_ACTIONS:
-            row['text'] = formatter.render_stack(desc, fields[index][1], (epid, index))
+            emit_text(row, formatter.render_stack(desc, fields[index][1], (epid, index)))
             continue
         if desc.action in ADDRESS_ACTIONS:
-            row['text'] = formatter.render_address(desc, fields[index][1])
+            emit_text(row, formatter.render_address(desc, fields[index][1]))
             continue
         if desc.action not in (DTRACEACT_PRINTF, DTRACEACT_PRINTA, DTRACEACT_LIBACT):
             continue
-        group = descriptors[index:]
+        if desc.action == DTRACEACT_PRINTF:
+            if system_positions is None:
+                system_positions = [i for i, item in enumerate(descriptors) if item.action == DTRACEACT_SYSTEM]
+                system_positions.append(len(descriptors))
+            end = system_positions[bisect_right(system_positions, index)]
+            group = descriptors[index:end]
         event = (epid, index) if buffered else None
         if desc.action == DTRACEACT_PRINTF and pattern is None:
             continue
@@ -1388,6 +1823,25 @@ def event_fields(epid, size, descriptors, fields, format_string, formatter, symb
                 end += 1
             group = descriptors[index:end]
             event = (epid, index)
+            if formatter is None:
+                consumed = end
+                if desc.action == DTRACEACT_LIBACT:
+                    operation = AGG_LIBACT.get((desc.arg, len(group)))
+                    aggregations.consume_action(operation, fields[index:end])
+                else:
+                    if any(len(raw) != 8 for _, raw in fields[index:end]):
+                        raise DtraceError('Invalid DTrace printa() variable ID')
+                    variables = [value(raw) for _, raw in fields[index:end]]
+                    order = AggregationOrder(runtime_options)
+                    if len(variables) == 1:
+                        snapshot = aggregations.printa_rows(variables[0], formatted=pattern is not None, order=order)
+                        field = 'aggregations'
+                    else:
+                        snapshot = aggregations.joined_printa_rows(variables, order=order)
+                        field = 'joined_aggregations'
+                    if snapshot is not None:
+                        row[field] = snapshot
+                continue
             if desc.action == DTRACEACT_LIBACT:
                 operation = AGG_LIBACT.get((desc.arg, len(group)))
                 if operation is None:
@@ -1397,13 +1851,15 @@ def event_fields(epid, size, descriptors, fields, format_string, formatter, symb
             data = bytearray(size)
             struct.pack_into('<I', data, 0, epid)
             for layout, (_, raw) in zip(descriptors, fields):
-                data[layout.offset:layout.offset + layout.size] = raw
+                if layout.action != DTRACEACT_SYSTEM:
+                    data[layout.offset:layout.offset + layout.size] = raw
         if event is None:
-            count, row['text'] = formatter.render(pattern, group, data)
+            count, rendered = formatter.render(pattern, group, data)
+            emit_text(row, rendered)
         else:
             count, rendered = formatter.render(pattern, group, data, event=event, **record)
             if desc.action in (DTRACEACT_PRINTF, DTRACEACT_PRINTA):
-                row['text'] = rendered
+                emit_text(row, rendered)
         consumed = index + count
     return rows
 
@@ -1413,13 +1869,12 @@ def merge_aggregate(kind, previous, words):
         return min(previous[0], words[0]),
     if kind == 'max':
         return max(previous[0], words[0]),
-    if kind == 'stddev':
-        # Sum of squares is an unsigned 128-bit value in the last two words.
-        mask = (1 << 64) - 1
-        squares = ((previous[3] & mask) << 64 | previous[2] & mask) + (
-            (words[3] & mask) << 64 | words[2] & mask)
-        return previous[0] + words[0], previous[1] + words[1], squares & mask, squares >> 64
-    merged = tuple(a + b for a, b in zip(previous, words))
+    if kind in ('count', 'sum', 'avg', 'stddev') or kind in HISTOGRAMS:
+        # libdtrace adds each native 64-bit word independently, including
+        # both halves of stddev's sum of squares.
+        merged = tuple(signed_word(a + b, 64) for a, b in zip(previous, words))
+    else:
+        merged = tuple(a + b for a, b in zip(previous, words))
     if kind in ('lquantize', 'llquantize'):
         return (previous[0] or words[0], *merged[1:])
     return merged
@@ -1437,15 +1892,593 @@ def aggregate_values(kind, words):
     return dict(buckets=words)
 
 
+def stddev_order(words):
+    moments = aggregate_values('stddev', words)
+    count = signed_word(moments['count'], 64)
+    if count <= 0:
+        raise DtraceError('DTrace stddev trunc() requires positive sample counts for ranking')
+    mean = abs(signed_word(moments['sum'], 64)) // count
+    variance = moments['sum_squares'] // count - mean * mean
+    if variance < 0:
+        raise DtraceError('Invalid DTrace stddev aggregation moments')
+    return math.isqrt(variance)
+
+
+def fits_binary64_precision(number):
+    dropped = max(number.bit_length() - 53, 0)
+    return number % (1 << dropped) == 0
+
+
+def weighted_histogram_order(operation, weights, counts):
+    total = 0
+    for weight, count in zip(weights, counts):
+        product = weight * count
+        total += product
+        # Stock uses the caller's x87 precision. Exact products and sums
+        # agree under both 53- and 64-bit precision, even at large magnitudes.
+        if not fits_binary64_precision(product) or not fits_binary64_precision(total):
+            raise DtraceError(f'This DTrace {operation} trunc() comparison requires --formatter')
+    zero_count = next((count for weight, count in zip(weights, counts) if weight == 0), 0)
+    return total, zero_count
+
+
+def lquantize_order(words):
+    encoded, *counts = words
+    base = signed_word(encoded, 32)
+    levels, step = (encoded >> 32) & 0xffff, (encoded >> 48) & 0xffff
+    if len(words) != lquantize_word_count(encoded):
+        raise DtraceError('Invalid DTrace lquantize aggregation layout')
+    positions = [signed_word(base + level * step, 32) for level in range(levels)]
+    weights = [signed_word(base - 1, 32), *positions, signed_word(base + levels * step + 1, 32)]
+    return weighted_histogram_order('lquantize', weights, counts)
+
+
+def lquantize_word_count(parameter):
+    levels, step = (parameter >> 32) & 0xffff, (parameter >> 48) & 0xffff
+    return levels + 3 if levels and step else 0
+
+
+def aggregation_word_count(kind, parameter):
+    if kind == 'lquantize':
+        return lquantize_word_count(parameter)
+    return QUANTIZE_BUCKETS if kind == 'quantize' else FIXED_AGGREGATION_WORDS.get(kind)
+
+
+def empty_join_words(kind, width, parameter):
+    if kind == 'stddev':
+        # The native comparator requires a nonzero sample count.
+        return None
+    if not width or width != aggregation_word_count(kind, parameter):
+        return None
+    if kind == 'lquantize':
+        return (signed_word(parameter, 64),) + (0,) * (width - 1)
+    return (0,) * width
+
+
+def aggregation_sort_key(action, raw):
+    if len(raw) in SCALAR_KEY_WIDTHS:
+        return int.from_bytes(raw, 'little')
+    if action in USER_ADDRESS_ACTIONS:
+        if len(raw) != 16:
+            raise DtraceError('Invalid DTrace aggregation address key')
+        return struct.unpack('<QQ', raw)
+    return raw
+
+
+def aggregation_key_order(keys):
+    return tuple((len(raw), aggregation_sort_key(action, raw)) for action, raw in keys)
+
+
+class AggregationOrder:
+    def __init__(self, settings=None):
+        settings = settings or {}
+        self.key_first = settings.get(OPTIONS['aggsortkey'], OPTION_UNSET) != OPTION_UNSET
+        self.reverse = settings.get(OPTIONS['aggsortrev'], OPTION_UNSET) != OPTION_UNSET
+        self.value_position = settings.get(OPTIONS['aggsortpos'], OPTION_UNSET)
+        self.key_position = settings.get(OPTIONS['aggsortkeypos'], OPTION_UNSET)
+
+    @staticmethod
+    def rotate(fields, position):
+        if 0 < position < len(fields):
+            return fields[position:] + fields[:position]
+        return fields
+
+    def row_key(self, keys, ranks):
+        key_order = aggregation_key_order(keys)
+        key_order = self.rotate(key_order, self.key_position)
+        values = self.rotate(ranks, self.value_position)
+        return (key_order, values) if self.key_first else (values, key_order)
+
+    def join_placeholders_match(self, variables, columns, key_count):
+        position = self.value_position
+        if not 0 < position < len(variables):
+            return True
+        rotated = self.rotate(variables, position)
+        # The SDK maps retained rows through the forward rotation, but
+        # writes zero-cell IDs through the inverse rotation. Duplicate
+        # columns reference the first matching slot in the rotated list.
+        return all(
+            len(column) == key_count or variables[(rotated.index(variable) - position) % len(variables)] == variable
+            for variable, column in columns.items()
+        )
+
+
+def compiled_aggregation_id(program, members, token):
+    first = members[0]['difo']
+    if first is None or members[0]['action'] != DTRACEACT_DIFEXPR or any(row['user_arg'] != token for row in members):
+        return None
+    difo = program.difo(first, program.sections[first])
+    result, instructions = difo['return_type'], difo['instructions']
+    if result['size'] != 8 or result['flags'] or len(instructions) != 2:
+        return None
+    load, ret = instructions
+    if (load['mnemonic'] != 'setx' or ret['mnemonic'] != 'ret'
+            or load['operands'][1:] != ret['operands'] or not ret['operands'][0]['register']):
+        return None
+    variable = load['operands'][0].get('value', 0)
+    return variable if 0 < variable < (1 << 32) else None
+
+
+def aggregation_stack_key_width(action, argument):
+    if action == DTRACEACT_STACK:
+        return 4 * argument
+    depth, strings = argument & 0xffffffff, argument >> 32
+    return (depth + 1) * 8 + ((strings + 3) & ~3) if depth else 0
+
+
+def compiled_aggregation_keys(program, members, kind):
+    keys = []
+    for position, member in enumerate(members[1:], 1):
+        action, argument = member['action'], member['argument']
+        if action in AGGREGATION_STACK_KEYS:
+            keys.append((action, aggregation_stack_key_width(action, argument), argument))
+            continue
+        index = member['difo']
+        if index is None or action not in (*ADDRESS_ACTIONS, DTRACEACT_DIFEXPR):
+            return None
+        result = program.difo(index, program.sections[index])['return_type']
+        width = result['size']
+        if action in ADDRESS_ACTIONS:
+            if width != 8 or result['flags'] & DIF_TF_BYREF:
+                return None
+            width = 16 if action in USER_ADDRESS_ACTIONS else 8
+        elif not width and not (result['kind'] == DIF_TYPE_STRING and result['flags'] & DIF_TF_BYREF):
+            # The trailing size-zero integer is a histogram increment and
+            # has no exported record. A size-zero string still takes strsize.
+            if (AGG_ACTIONS[kind] in HISTOGRAMS and position == len(members) - 1
+                    and result['kind'] == DIF_TYPE_CTF and result['ctf_kind'] == CTF_K_INTEGER
+                    and not result['flags']):
+                continue
+            return None
+        keys.append((action, width, argument))
+    return tuple(keys)
+
+
+def matches_aggregation_key(field, compiled):
+    action, width, argument = compiled
+    if field.action != action or field.size <= 0 or (width and field.size != width):
+        return False
+    if action in AGGREGATION_STACK_KEYS and not width:
+        # ENABLE supplies the target's default depth for stack() or ustack().
+        return (field.size == aggregation_stack_key_width(action, field.arg)
+                and (action != DTRACEACT_USTACK or field.arg >> 32 == argument >> 32))
+    return field.arg == argument
+
+
+def compiled_aggregation_tokens(programs, *, include_key_layout=False):
+    """Map compiler statement tokens to the variable ID, action and exported tuple."""
+    tokens = {}
+    try:
+        for image in programs:
+            program = SavedProgram(image)
+            for index, section in enumerate(program.sections):
+                if section.kind != DOF_SECT_ECBDESC:
+                    continue
+                actions = program.clause(index, section)['actions']
+                for offset, action in enumerate(actions):
+                    token, kind, tuples = action['user_arg'], action['action'], action['tuples']
+                    if not token or kind not in AGG_ACTIONS:
+                        continue
+                    members = actions[offset - tuples:offset] if 0 < tuples <= offset else ()
+                    variable = compiled_aggregation_id(program, members, token) if members else None
+                    keys = compiled_aggregation_keys(program, members, kind) if variable is not None else None
+                    identity = (variable, kind, keys) if keys is not None else None
+                    if tokens.setdefault(token, identity) != identity:
+                        tokens[token] = None
+    except ValueError:
+        # Older images can lack the metadata needed for this optional snapshot.
+        return {}
+    if include_key_layout:
+        return {token: identity for token, identity in tokens.items() if identity is not None}
+    return {token: (identity[0], identity[1], len(identity[2]) + 1)
+            for token, identity in tokens.items() if identity is not None}
+
+
+def numeric_aggregation_key_storage(kind, descriptors, wire_record):
+    if kind not in NATIVE_AGGREGATION_KINDS or wire_record is None or not descriptors or len(descriptors) < 3:
+        return None
+    variable, *keys, value = descriptors
+    if variable[:3] != (DTRACEACT_DIFEXPR, 8, 8) or AGG_ACTIONS.get(value.action) != kind:
+        return None
+    position = 16
+    fields = []
+    for key in keys:
+        if key.action != DTRACEACT_DIFEXPR or key.size not in SCALAR_KEY_WIDTHS:
+            return None
+        position = (position + key.size - 1) & -key.size
+        if key.offset != position:
+            return None
+        fields.append((position - 16, key.size))
+        position += key.size
+    value_offset = (position + 7) & ~7
+    parameter = value.arg if kind == 'lquantize' else None
+    words = aggregation_word_count(kind, parameter)
+    if not words or (value.size, value.offset) != (8 * words, value_offset):
+        return None
+    if len(wire_record) != value_offset + value.size:
+        return None
+    if kind == 'lquantize' and int.from_bytes(wire_record[value_offset:value_offset + 8], 'little') != parameter:
+        return None
+    return tuple(fields), bytes(wire_record[16:value_offset]), (len(wire_record), parameter)
+
+
+def signed_byte_sum(data):
+    return sum(byte if byte < 128 else byte - 256 for byte in data)
+
+
 class Aggregations:
-    def __init__(self, symbols=None):
+    def __init__(self, symbols=None, *, describe_variable=None):
         self.rows = {}
         self.normalizations = {}
         self.per_cpu = {}
         self.key_fields = {}
+        self.record_layouts = {}
+        self.scalar_aliases = {}
+        self.scalar_projections = {}
+        self.compound_aliases = {}
+        self.compound_entries = {}
         self.symbols = symbols
+        self.describe_variable = describe_variable
 
-    def update(self, aggid, fields, *, normal=1, descriptors=None, per_cpu=(), combine=True):
+    def consume_action(self, operation, fields):
+        if operation not in (AGG_CLEAR, AGG_NORMALIZE, AGG_DENORMALIZE, AGG_TRUNCATE):
+            return
+        raw = fields[0][1]
+        if len(raw) != 8:
+            raise DtraceError('Invalid DTrace aggregation variable ID')
+        variable, = struct.unpack('<Q', raw)
+        if operation == AGG_CLEAR:
+            self.clear(variable)
+            return
+        if operation == AGG_DENORMALIZE:
+            self.normalize(variable, 1)
+            return
+        raw_value = fields[1][1]
+        if len(raw_value) not in (1, 2, 4, 8):
+            raise DtraceError('Invalid DTrace aggregation control value size')
+        if operation == AGG_TRUNCATE:
+            self.truncate(variable, int.from_bytes(raw_value, 'little', signed=True))
+        else:
+            self.normalize(variable, int.from_bytes(raw_value, 'little'))
+
+    def clear(self, variable):
+        for index, words in self.rows.items():
+            if index[0] == variable:
+                # Linear histogram layouts store their parameters in word 0.
+                prefix = int(index[1] in ('lquantize', 'llquantize'))
+                self.rows[index] = words[:prefix] + (0,) * (len(words) - prefix)
+
+    def normalize(self, variable, factor):
+        # The SDK visits newest keys first. A zero divisor restores 1 on
+        # the first matching row and stops the native walk.
+        for index in reversed(self.rows):
+            if index[0] != variable:
+                continue
+            if factor > 1:
+                self.normalizations[index] = factor
+            else:
+                self.normalizations.pop(index, None)
+            if factor == 0:
+                break
+
+    def truncate(self, variable, limit):
+        matching = [index for index in self.rows if index[0] == variable]
+        keep = abs(limit)
+        if keep >= len(matching):
+            return
+        if keep:
+            self.sort_by_value(matching, reverse=limit > 0)
+        for index in matching[keep:]:
+            del self.rows[index]
+            del self.key_fields[index]
+            del self.record_layouts[index]
+            for projection in self.scalar_projections.pop(index, ()):
+                candidates = self.scalar_aliases[projection]
+                del candidates[index]
+                if not candidates:
+                    del self.scalar_aliases[projection]
+            compound = self.compound_entries.pop(index, None)
+            if compound is not None:
+                scope, hashed = compound
+                _, buckets = self.compound_aliases[scope]
+                del buckets[hashed][index]
+                if not buckets[hashed]:
+                    del buckets[hashed]
+                if not buckets:
+                    del self.compound_aliases[scope]
+            self.normalizations.pop(index, None)
+            self.per_cpu.pop(index, None)
+
+    def sort_by_value(self, matching, *, reverse=False, order=None):
+        layouts = {(kind, len(self.rows[variable, kind, keys]), tuple(action for action, _ in keys))
+                   for variable, kind, keys in matching}
+        if len(layouts) != 1 or not self.can_order_key_layouts(matching):
+            raise DtraceError('DTrace trunc() on mixed aggregation layouts requires --formatter')
+        display = order if order is not None else AggregationOrder()
+        if order is not None:
+            reverse = order.reverse
+
+        def key_order(index):
+            return display.rotate(aggregation_key_order(index[2]), display.key_position)
+
+        if display.key_first:
+            matching.sort(key=key_order, reverse=reverse)
+            return
+
+        use_offsets = all(self.record_layouts[index] is not None for index in matching)
+        value_rank = lru_cache(maxsize=None)(self.value_order)
+        groups = {}
+        for index in matching:
+            self.validate_value_for_order(index[1], self.rows[index], value_rank)
+            offsets = self.record_layouts[index][0] if use_offsets else ()
+            groups.setdefault(offsets, []).append(index)
+
+        def value_key(index):
+            return value_rank(index[1], self.rows[index]), key_order(index)
+
+        # The native comparer decides unequal physical offsets before ever
+        # comparing values. Equal raw words in a layout also tie in every
+        # precision mode, so only the other groups need numeric ranks.
+        sorted_rows = []
+        for offsets in sorted(groups, reverse=reverse):
+            group = groups[offsets]
+            first = self.rows[group[0]]
+            needs_rank = any(self.rows[index] != first for index in group[1:])
+            group.sort(key=value_key if needs_rank else key_order, reverse=reverse)
+            sorted_rows.extend(group)
+        matching[:] = sorted_rows
+
+    def can_order_key_layouts(self, indices):
+        widths = {index: tuple(len(raw) for _, raw in index[2]) for index in indices}
+        if len(set(widths.values())) <= 1:
+            return True
+        # Equal extents permit aliases. Only rank those mixed layouts
+        # when the original wire records supported native-style coalescing.
+        if any(self.record_layouts[index] is None for index in indices):
+            return False
+        unverified = set()
+        scopes = {}
+        for index in indices:
+            extent = self.record_layouts[index][1]
+            projections = self.scalar_projections.get(index)
+            scope = projections[0][0] if projections else self.compound_entries.get(index, (None,))[0]
+            if scope is None or scopes.setdefault(extent, scope) != scope:
+                unverified.add(extent)
+        seen = {}
+        for index, layout in widths.items():
+            extent = self.record_layouts[index][1]
+            if seen.setdefault(extent, layout) != layout and extent in unverified:
+                return False
+        return True
+
+    def printa_rows(self, variable, *, formatted=False, order=None):
+        # The formatted SDK callback compares the low word of the ID. The
+        # native walk still sorts by full signed variable ID before values.
+        mask = 0xffffffff if formatted else (1 << 64) - 1
+        expected = variable & mask
+        return self.ordered_rows((index for index in self.rows if (index[0] & mask) == expected), order)
+
+    def ordered_rows(self, indices, order=None):
+        order = order if order is not None else AggregationOrder()
+        groups = {}
+        for index in indices:
+            groups.setdefault(index[0], []).append(index)
+        snapshot = []
+        for variable_id in sorted(groups, key=lambda identifier: signed_word(identifier, 64), reverse=order.reverse):
+            matching = groups[variable_id]
+            if len(matching) > 1:
+                try:
+                    self.sort_by_value(matching, order=order)
+                except DtraceError:
+                    return None  # This ordering requires the native formatter.
+            snapshot.extend(self.result_row(index) for index in matching)
+        return snapshot
+
+    def joined_printa_rows(self, variables, *, order=None):
+        order = order if order is not None else AggregationOrder()
+        # Stock validates positive IDs and indexes its column map by the low word.
+        if any(not 0 < variable < (1 << 32) for variable in variables):
+            return None
+        columns = {variable: {} for variable in variables}
+        templates = {}
+        key_actions = set()
+        for index in self.rows:
+            variable, kind, keys = index
+            if variable not in columns:
+                continue
+            template = templates.get(variable)
+            if kind not in NATIVE_AGGREGATION_KINDS:
+                return None
+            if template is not None and (template[1] != kind or len(self.rows[template]) != len(self.rows[index])):
+                return None
+            columns[variable][keys] = index
+            templates[variable] = index
+            key_actions.add(tuple(action for action, _ in keys))
+
+        if not templates:
+            return []
+        if len(key_actions) != 1:
+            return None
+        actions, = key_actions
+        all_keys = set().union(*columns.values())
+        if not order.join_placeholders_match(variables, columns, len(all_keys)):
+            return None
+        empty_columns = {}
+        with_offsets = set()
+        for variable, column in columns.items():
+            if column:
+                indices = column.values()
+                if not self.can_order_key_layouts(indices):
+                    return None
+                if all(self.record_layouts[index] is not None for index in indices):
+                    with_offsets.add(variable)
+                continue
+            description = self.describe_variable(variable) if self.describe_variable is not None else None
+            if description is None or tuple(action for action, _ in description[1]) != actions:
+                return None
+            kind, _, words = description
+            empty_columns[variable] = kind, words
+
+        joined = []
+        value_rank = lru_cache(maxsize=None)(self.value_order)
+        for keys in all_keys:
+            cells = []
+            values = []
+            shared_keys = None
+            for variable in variables:
+                index = columns[variable].get(keys)
+                template = templates.get(variable)
+                if index is None:
+                    if template is None:
+                        kind, words = empty_columns[variable]
+                    else:
+                        kind = template[1]
+                        stored = self.rows[template]
+                        words = empty_join_words(kind, len(stored), stored[0])
+                        if words is None:
+                            return None
+                    cell = dict(kind='aggregation', variable=variable, operation=kind,
+                                missing=True, **aggregate_values(kind, words))
+                    # The descriptor-only template uses divisor one. Otherwise
+                    # the SDK uses the newest row's divisor for the column.
+                    if normal := self.normalizations.get(template):
+                        cell['normalization'] = normal
+                else:
+                    kind = index[1]
+                    words = self.rows[index]
+                    cell = self.result_row(index)
+                    decoded_keys = cell.pop('keys')
+                    if shared_keys is not None and shared_keys != decoded_keys:
+                        return None
+                    shared_keys = decoded_keys
+                cells.append(cell)
+                try:
+                    self.validate_value_for_order(kind, words, value_rank)
+                except DtraceError:
+                    return None
+                layout_index = index if index is not None else template
+                offsets = self.record_layouts[layout_index][0] if variable in with_offsets else ()
+                values.append((offsets, kind, words))
+            key_order = order.rotate(aggregation_key_order(keys), order.key_position)
+            value_order = order.rotate(values, order.value_position)
+            joined.append((key_order, value_order, dict(keys=shared_keys, columns=cells)))
+        try:
+            self.sort_joined_rows(joined, order, value_rank)
+        except DtraceError:
+            return None
+        return [row for _, _, row in joined]
+
+    @staticmethod
+    def sort_joined_rows(joined, order, value_rank):
+        # Grouping emitted a single bundle per key, so key-first order
+        # never reaches the stock comparison of equal keys by value.
+        if order.key_first:
+            joined.sort(key=lambda entry: entry[0], reverse=order.reverse)
+            return
+
+        def compare(left, right):
+            left_key, left_values, _ = left
+            right_key, right_values, _ = right
+            for a, b in zip(left_values, right_values):
+                left_offsets, kind, left_words = a
+                right_offsets, _, right_words = b
+                if left_offsets != right_offsets:
+                    return -1 if left_offsets < right_offsets else 1
+                if left_words == right_words:
+                    continue
+                left_rank, right_rank = value_rank(kind, left_words), value_rank(kind, right_words)
+                if left_rank != right_rank:
+                    return -1 if left_rank < right_rank else 1
+            return (left_key > right_key) - (left_key < right_key)
+
+        joined.sort(key=cmp_to_key(compare), reverse=order.reverse)
+
+    @staticmethod
+    def value_order(kind, words):
+        if kind in ('count', 'sum', 'min', 'max'):
+            rank = (signed_word(words[0], 64),)
+        elif kind == 'avg':
+            count, total = (signed_word(word, 64) for word in words)
+            mean = abs(total) // abs(count) if count else 0
+            if (total < 0) != (count < 0):
+                mean = -mean
+            # The SDK uses a signed integer quotient truncated toward zero.
+            rank = (signed_word(mean, 64),)
+        elif kind == 'stddev':
+            rank = (stddev_order(words),)
+        elif kind == 'quantize':
+            if len(words) != QUANTIZE_BUCKETS:
+                raise DtraceError('Invalid DTrace quantize aggregation layout')
+            weights = [quantize_bucket_value(index) for index in range(QUANTIZE_BUCKETS)]
+            rank = weighted_histogram_order(kind, weights, words)
+        elif kind == 'lquantize':
+            rank = lquantize_order(words)
+        else:
+            raise DtraceError(f'DTrace trunc() on {kind} aggregations requires --formatter')
+        return rank
+
+    @staticmethod
+    def validate_value_for_order(kind, words, value_rank):
+        if kind not in NATIVE_AGGREGATION_KINDS:
+            raise DtraceError(f'DTrace trunc() on {kind} aggregations requires --formatter')
+        if not words or len(words) != aggregation_word_count(kind, words[0]):
+            raise DtraceError(f'Invalid DTrace {kind} aggregation layout')
+        # Invalid stddev moments remain unsupported even when ordering
+        # can skip the native numeric comparison.
+        if kind == 'stddev':
+            value_rank(kind, words)
+
+    def remember_scalar_key(self, index, scope, slot):
+        keys = index[2]
+        # The stock lookup hashes the signed bytes of the declared key, then
+        # compares bytes at the incoming width against the retained wire slot.
+        # Each prefix with the same hash is an eligible incoming key.
+        hashed = signed_byte_sum(keys[0][1])
+        projections = tuple((scope, slot[:width]) for width in SCALAR_KEY_WIDTHS
+                            if signed_byte_sum(slot[:width]) == hashed)
+        self.scalar_projections[index] = projections
+        for projection in projections:
+            self.scalar_aliases.setdefault(projection, {})[index] = None
+
+    def match_compound_key(self, scope, key_layout, hashed, keys):
+        existing = self.compound_aliases.get(scope)
+        if existing is None or existing[0] == key_layout:
+            return None
+        _, buckets = existing
+        # Stock searches newest first and compares every incoming field at
+        # its own offset, including any retained padding that it overlaps.
+        for index, slot in reversed(buckets.get(hashed, {}).items()):
+            if all(slot[offset:offset + size] == raw for (offset, size), (_, raw) in zip(key_layout, keys)):
+                return index
+        return None
+
+    def remember_compound_key(self, index, scope, key_layout, hashed, slot):
+        prior, buckets = self.compound_aliases.get(scope, (key_layout, {}))
+        buckets.setdefault(hashed, {})[index] = slot
+        self.compound_aliases[scope] = (key_layout if prior == key_layout else None, buckets)
+        self.compound_entries[index] = scope, hashed
+
+    def update(self, aggid, fields, *, normal=1, descriptors=None, per_cpu=(), combine=True, wire_record=None):
         if len(fields) < 2 or len(fields[0][1]) != 8:
             raise DtraceError(f'Aggregation {aggid} is missing its compiler variable ID')
         variable = value(fields[0][1])
@@ -1456,21 +2489,45 @@ class Aggregations:
             raise DtraceError(f'Unsupported aggregation action {action:#x}')
         value_layout = struct.Struct(f'<{len(data) // 8}q')
         words = value_layout.unpack(data)
-        expected = {'count': 1, 'min': 1, 'max': 1, 'sum': 1, 'avg': 2, 'stddev': 4}
-        if kind in expected and len(words) != expected[kind]:
+        expected = FIXED_AGGREGATION_WORDS.get(kind)
+        if expected is not None and len(words) != expected:
             raise DtraceError(f'Invalid DTrace {kind} aggregation size')
         index = variable, kind, keys
         if combine:
+            storage = numeric_aggregation_key_storage(kind, descriptors, wire_record)
+            match = None
+            if storage is not None:
+                key_layout, slot, shape = storage
+                scope = variable, kind, len(keys), shape
+                if len(keys) == 1:
+                    candidates = self.scalar_aliases.get((scope, keys[0][1]))
+                    if candidates:
+                        match = next(reversed(candidates))
+                else:
+                    hashed = sum(signed_byte_sum(raw) for _, raw in keys)
+                    match = self.match_compound_key(scope, key_layout, hashed, keys)
+                if match is not None:
+                    index = match
             previous = self.rows.get(index)
+            record_layout = ((tuple(field.offset for field in descriptors),
+                              descriptors[-1].offset + descriptors[-1].size) if descriptors else None)
             if previous is None:
                 layouts = descriptors[1:-1] if descriptors is not None else [None] * len(keys)
                 self.key_fields[index] = [record_field(action, raw, layout, self.symbols)
                                           for layout, (action, raw) in zip(layouts, keys)]
+                self.record_layouts[index] = record_layout
+                if storage is not None:
+                    if len(keys) == 1:
+                        self.remember_scalar_key(index, scope, slot)
+                    else:
+                        self.remember_compound_key(index, scope, key_layout, hashed, slot)
             else:
                 parameterized = kind in ('lquantize', 'llquantize')
                 if len(previous) != len(words) or (parameterized and previous[0] != words[0]):
                     raise DtraceError(f'Inconsistent aggregation layout for variable {variable}')
                 words = merge_aggregate(kind, previous, words)
+                if match is None and record_layout != self.record_layouts[index]:
+                    self.record_layouts[index] = None
             self.rows[index] = words
             if normal != 1:
                 self.normalizations[index] = normal
@@ -1481,18 +2538,20 @@ class Aggregations:
                                   for prior, words in zip(self.per_cpu[index], cpu_words))
             self.per_cpu[index] = cpu_words
 
+    def result_row(self, index):
+        variable, kind, _ = index
+        row = dict(kind='aggregation', variable=variable, operation=kind,
+                   keys=self.key_fields[index], **aggregate_values(kind, self.rows[index]))
+        if normal := self.normalizations.get(index):
+            row['normalization'] = normal
+        if index in self.per_cpu:
+            row['per_cpu'] = [dict(cpu=cpu, **aggregate_values(kind, values))
+                              for cpu, values in enumerate(self.per_cpu[index])]
+        return row
+
     def results(self, *, native_order=False):
-        items = self.rows.items()
-        for (variable, kind, keys), words in (items if native_order else sorted(items)):
-            index = variable, kind, keys
-            row = dict(kind='aggregation', variable=variable, operation=kind,
-                       keys=self.key_fields[index], **aggregate_values(kind, words))
-            if normal := self.normalizations.get(index):
-                row['normalization'] = normal
-            if index in self.per_cpu:
-                row['per_cpu'] = [dict(cpu=cpu, **aggregate_values(kind, values))
-                                  for cpu, values in enumerate(self.per_cpu[index])]
-            yield row
+        for index in self.rows if native_order else sorted(self.rows):
+            yield self.result_row(index)
 
 
 def probe_report_attributes(probe):
@@ -1523,6 +2582,9 @@ def probe_report(probe, resolve_type=None):
         return lines[0]
     description, arguments = probe_report_attributes(probe)
     for title, attributes in (('Probe Description Attributes', description), ('Argument Attributes', arguments)):
+        if (attributes['name'] not in STABILITIES or attributes['data'] not in STABILITIES
+                or attributes['dependency'] not in DEPENDENCIES):
+            raise ValueError('Invalid probe stability attributes')
         lines += [f'\n\t{title}\n',
                   f'\t\tIdentifier Names: {attributes["name"]}\n',
                   f'\t\tData Semantics:   {attributes["data"]}\n',
@@ -1539,6 +2601,35 @@ def probe_report(probe, resolve_type=None):
     return ''.join(lines)
 
 
+def saved_probe_report(lines, *, verbose=False, resolve_type=None):
+    def valid_text(text):
+        return isinstance(text, str) and not any(ch in text for ch in '\0\r\n')
+
+    yield probe_listing_row(*PROBE_TABLE_HEADING)
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            probe = json.loads(line)
+            if not isinstance(probe, dict) or type(probe.get('id')) is not int or not 0 < probe['id'] < 0xffffffff:
+                raise ValueError('Expected a native probe ID')
+            if not all(valid_text(probe.get(field)) for field in PROBE_NAME_FIELDS):
+                raise ValueError('Expected four probe name fields')
+            if not verbose:
+                yield probe_listing_row(probe['id'], *(probe[field] for field in PROBE_NAME_FIELDS))
+                continue
+            if 'provider_info' in probe and 'arguments' in probe:
+                arguments = probe['arguments']
+                if not isinstance(arguments, list) or len(arguments) > MAX_PROBE_ARGUMENTS or any(
+                        not isinstance(arg, dict) or not all(valid_text(arg.get(field))
+                                                            for field in ('native_type', 'translated_type'))
+                        for arg in arguments):
+                    raise ValueError('Invalid saved argument descriptors')
+            yield probe_report(probe, resolve_type)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f'Saved DTrace probe on line {number}: {error}') from error
+
+
 def list_probes(dt, selector, output, *, bulk=False, probe_info=False, text_report=False,
                 verbose_report=False, formatter=None):
     try:
@@ -1548,7 +2639,7 @@ def list_probes(dt, selector, output, *, bulk=False, probe_info=False, text_repo
         resolve_type = lru_cache(maxsize=None)(formatter.type_name) if formatter is not None else None
         probes = dt.all_probes(selector) if bulk else dt.probes(selector)
         if text_report or verbose_report:
-            output.write(probe_listing_row('ID', 'PROVIDER', 'MODULE', 'FUNCTION', 'NAME'))
+            output.write(probe_listing_row(*PROBE_TABLE_HEADING))
         for probe in probes:
             if providers is not None:
                 try:
@@ -1782,22 +2873,41 @@ def deliver_callback(handler, row):
         raise DtraceError(f'DTrace {row["kind"]} callback requested abort')
 
 
+def run_host_system_command(row):
+    """Execute a formatted DTrace system() command via the host shell (stock dtrace_system semantics)."""
+    command = row.get('command')
+    if command is None:
+        return 0
+    # Match C system(const char *) at libdtrace10.dll:0x1002ffb2:
+    # ignore nonzero child exit codes, and abort only if spawning the shell fails (-1 / OSError).
+    try:
+        subprocess.run(command.split('\0', 1)[0], shell=True)
+    except OSError as error:
+        raise DtraceError(f'DTrace system() failed: {error}') from error
+    return 0
+
+
 def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=None,
           *, bulk=False, show_options=False, stop_requested=None, hardware_context=None,
           diagnostics=False, show_enabled=False, allow_unmatched=False, text_output=None,
           buffered_output=None, drop_output=None, drop_tags=False, fault_output=None, aggpercpu=False,
           symbol_modules=(), option_output=None, drop_handler=None, fault_handler=None, option_handler=None,
-          buffered_handler=None, sample_drop_output=None, stock_aggregation_refresh=False,
-          target_exit=None, display_overrides=None):
+          system_handler=None, buffered_handler=None, sample_drop_output=None, stock_aggregation_refresh=False,
+          target_exit=None, display_overrides=None, initial_language_version=None, library_fault_output=None,
+          ctf_outputs=True):
     """Capture a program image or ordered image sequence on one handle.
 
     Return SDK DTRACE_HANDLE_ABORT (-1) or the legacy runner value 1 to stop consumption.
     Buffered callbacks require a Formatter and receive byte data and the
     native flags, presence bits, probe, record and aggregation metadata.
     A sample drop stream reports only the status and snapshot data the capture already reads.
+    A library fault stream reports host-side action failures independently of the target ERROR enabling.
     The stop predicate can return a signal to select the fallback exit code.
     A target exit reader can return a native LOADP terminal notice to end the capture.
     Stock aggregation refresh polls again before consuming each software CPU buffer.
+    When destructive actions (-w / destructive) are enabled with a Formatter and no explicit
+    system_handler is supplied, formatted system() commands execute via the host shell after
+    flushing output, matching stock libdtrace dtrace_system() semantics.
     """
     diagnostics = diagnostics or fault_output is not None
     trace_errors = diagnostics or fault_handler is not None
@@ -1806,7 +2916,6 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
     buffering = buffered_output is not None or buffered_handler is not None
     display_aggregations = text_output is not None and not buffering
     interrupt_signal = signal.SIGINT
-    aggregations = Aggregations(symbols)
     summary = dict(kind='summary', events=0, errors=0, drops=0,
                    aggregation_errors=0, aggregation_drops=0, exit_status=None)
     if trace_errors:
@@ -1818,7 +2927,10 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
     saw_aggregate_records = False
     aggregation_allocated = True
     display_values = {}
+    compiler_version = ActiveCompilerVersion(initial_language_version)
     killed = False
+    active_system_handler = system_handler
+    ctf_files = ActiveCtfFiles() if ctf_outputs else None
 
     def emit(row):
         output.write(json.dumps(row, separators=(',', ':')) + '\n')
@@ -1851,6 +2963,49 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
             return agg_description(identifier)[:2]
         return dt.aggdesc(identifier, metadata=True)
 
+    @lru_cache(maxsize=1)
+    def aggregation_tokens():
+        return compiled_aggregation_tokens(programs, include_key_layout=True)
+
+    descriptor_shapes = {}
+    next_descriptor = 1
+
+    def describe_aggregation(variable):
+        nonlocal next_descriptor
+        tokens = aggregation_tokens()
+        empty_kinds = NATIVE_AGGREGATION_KINDS - {'stddev'}
+        if not any(identifier == variable and AGG_ACTIONS[action] in empty_kinds
+                   for identifier, action, _ in tokens.values()):
+            return None
+        # The target leaves dtagd_varid unset. Compare the echoed statement
+        # token with the compiled tuple instead of interpreting it as a pointer.
+        while variable not in descriptor_shapes:
+            try:
+                _, fields = agg_layout(next_descriptor)
+            except DtraceIoctlError as error:
+                if error.result != 0x80010016:  # The first unknown aggregation ID.
+                    raise
+                break
+            next_descriptor += 1
+            token = fields[0].uarg if fields else 0
+            identity = tokens.get(token)
+            if identity is None:
+                continue
+            identifier, action, keys = identity
+            kind = AGG_ACTIONS[action]
+            if (kind in empty_kinds and len(fields) == len(keys) + 2
+                    and all(field.uarg == token for field in fields)
+                    and fields[0].action == DTRACEACT_DIFEXPR and fields[0].size == 8
+                    and all(matches_aggregation_key(field, key) for field, key in zip(fields[1:-1], keys))
+                    and fields[-1].action == action and fields[-1].size % 8 == 0):
+                words = empty_join_words(kind, fields[-1].size // 8, fields[-1].arg)
+                if words is not None:
+                    layout = tuple((field.action, field.size) for field in fields[1:-1])
+                    descriptor_shapes.setdefault(identifier, (kind, layout, words))
+        return descriptor_shapes.get(variable)
+
+    aggregations = Aggregations(symbols, describe_variable=describe_aggregation)
+
     def agg_probe(identifier):
         epid = agg_description(identifier)[2]
         return probe_description(enabled(epid)[0]) if epid else None
@@ -1870,33 +3025,67 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
                 summary['exit_status'], = struct.unpack('<i', data)
 
         def library_fault(message):
-            emit_fault(dict(kind='fault', cpu=cpu, epid=epid, probe_id=probe, probe=description,
-                            action=-1, dif_offset=-1, fault=1000, tag='DTRACEFLT_LIBRARY',
-                            address=0, message=message))
-            summary['library_faults'] += 1
+            row = dict(kind='fault', cpu=cpu, epid=epid, probe_id=probe, probe=description,
+                       action=-1, dif_offset=-1, fault=1000, tag='DTRACEFLT_LIBRARY',
+                       address=0, message=message)
+            emit_fault(row)
+            if fault_output is None and library_fault_output is not None:
+                library_fault_output.write(fault_message(row))
+            summary['library_faults'] = summary.get('library_faults', 0) + 1
 
         def option_changed(option):
+            nonlocal drop_tags
+            if option['name'] == 'droptags':
+                drop_tags = True
             deliver_callback(option_handler, dict(kind='option_change', cpu=cpu, epid=epid,
                                                   probe_id=probe, probe=description, **option))
+
+        header_written = False
+
+        def write_text(chunk=''):
+            nonlocal header_written
+            if text_output is None:
+                return
+            if not header_written:
+                text_output.write(heading + label)
+                header_written = True
+            if chunk:
+                text_output.write(chunk)
+
+        def system_action(system_info):
+            if text_output is not None:
+                write_text()
+                if hasattr(text_output, 'flush'):
+                    text_output.flush()
+            if active_system_handler is run_host_system_command:
+                if buffered_output is not None and hasattr(buffered_output, 'flush'):
+                    buffered_output.flush()
+                if output is not None and hasattr(output, 'flush'):
+                    output.flush()
+            deliver_callback(active_system_handler, dict(kind='system', cpu=cpu, epid=epid,
+                                                         probe_id=probe, probe=description, **system_info))
 
         if buffering:
             formatter.buffered_probe = description
         row = dict(kind='event', cpu=cpu, epid=epid, probe_id=probe, probe=description,
                    fields=event_fields(epid, size, descriptors, fields, format_string, formatter,
                                        symbols, runtime_options=settings,
-                                       on_library_fault=library_fault if trace_errors else None,
+                                       on_library_fault=(library_fault if trace_errors or library_fault_output is not None
+                                                         else None),
                                        render_trace=text_output is not None,
                                        buffered=buffering,
-                                       on_option=option_changed if option_handler is not None else None,
-                                       display_values=display_values))
+                                       on_option=option_changed,
+                                       on_system=(system_action if text_output is not None
+                                                  or active_system_handler is not None else None),
+                                       on_text=write_text if text_output is not None else None,
+                                       display_values=display_values, aggregations=aggregations,
+                                       compiler_version=compiler_version, ctf_files=ctf_files))
         if flow is not None:
             row['flow'] = dict(flow, text=label)
             if heading:
                 row['flow']['heading'] = heading
         if text_output is not None:
-            text_output.write(heading + label)
-            for field in row['fields']:
-                text_output.write(field.get('text', ''))
+            write_text()
             if not settings.get(OPTIONS['quiet']):
                 text_output.write('\n')
         emit(row)
@@ -1947,10 +3136,10 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
             if drops:
                 emit_drop('AGGREGATION', drops, cpu=cpu)
             identifiers = set()
-            for aggid, fields in records(data, agg_layout):
+            for aggid, fields, wire_record in records(data, agg_layout, include_record=True):
                 identifiers.add(aggid)
                 if not native_aggs:
-                    aggregations.update(aggid, fields, descriptors=agg_layout(aggid)[1])
+                    aggregations.update(aggid, fields, descriptors=agg_layout(aggid)[1], wire_record=wire_record)
             if identifiers and (native_aggs or aggpercpu or display_aggregations):
                 if aggpercpu:
                     formatter.snapshot(data, identifiers, agg_layout, cpu=cpu)
@@ -1964,7 +3153,7 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
         def consume_buffer(cpu, data, oldest, begin_only=None):
             if stock_aggregation_refresh:
                 # The SDK clears its aggregation deadline before each principal pass.
-                agg_poll.last = time.monotonic_ns()
+                agg_poll.reanchor(time.monotonic_ns())
                 consume_aggregations()
             previous = None
             indent = 0
@@ -2029,6 +3218,8 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
             emit_event(*event)
 
     stack = ExitStack()
+    if ctf_files is not None:
+        stack.callback(ctf_files.close)
     hardware = None
     try:
         if (text_output is not None or buffering) and formatter is None:
@@ -2044,6 +3235,9 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
                 display_values[option] = 1 if value else OPTION_UNSET
         if display_overrides:
             display_values.update(display_overrides)
+        destructive = settings.get(OPTIONS['destructive'], OPTION_UNSET) != OPTION_UNSET
+        if active_system_handler is None and destructive and formatter is not None:
+            active_system_handler = run_host_system_command
         # Four CPUs allocate one buffer per speculative stream. Bound the
         # explicit reservation as well as the individual option values.
         n = settings.get(OPTIONS['nspec'], 1)
@@ -2059,9 +3253,8 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
             raise ValueError('DTrace fill_hw requires a PAMP capture context')
         format_settings = {option: value for option, value in settings.items()
                            if OPTION_NAMES[option] in FORMAT_OPTIONS}
-        if formatter is None and any(OPTION_NAMES[option] in AGGSORT_OPTIONS | {'stackindent'}
-                                     for option in format_settings):
-            raise ValueError('DTrace aggregation sorting and stack indentation require --formatter')
+        if formatter is None and OPTIONS['stackindent'] in format_settings:
+            raise ValueError('DTrace stack indentation requires --formatter')
         if formatter is None and format_settings.get(OPTIONS['rawbytes']):
             raise ValueError('DTrace rawbytes requires --formatter')
         native_aggs = formatter is not None and (buffering or aggregate_sort_requested(settings)
@@ -2204,11 +3397,12 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
                         consume_events(order, stopped, buffers, defer_end=end_cpu is None)
                 if stopped:
                     break
-                wake = min(deadline, status_poll.last + status_rate)
+                sleep_now = time.monotonic_ns()
+                wake = min(deadline, status_poll.next_poll(sleep_now, status_rate))
                 if switching:
-                    wake = min(wake, agg_poll.last + runtime_interval(settings, 'aggrate'),
-                               buf_poll.last + runtime_interval(settings, 'switchrate'))
-                remaining = (wake - time.monotonic_ns()) / 10**9
+                    wake = min(wake, agg_poll.next_poll(sleep_now, runtime_interval(settings, 'aggrate')),
+                               buf_poll.next_poll(sleep_now, runtime_interval(settings, 'switchrate')))
+                remaining = (wake - sleep_now) / 10**9
                 time.sleep(max(0, min(remaining, 0.1 if stop_requested or target_exit else seconds)))
             # The stock plain-text separator follows the final drain even in quiet mode.
             if text_output is not None:
@@ -2237,7 +3431,14 @@ def trace(dt, program, seconds, output, formatter=None, symbols=None, overrides=
         for identifier, fields, normal, *cpu_rows in formatter.aggregation_rows(agg_layout, sort=sorted_rows):
             aggregations.update(identifier, fields, normal=normal, descriptors=agg_layout(identifier)[1],
                                 per_cpu=cpu_rows[0] if cpu_rows else (), combine=native_aggs)
-    for row in aggregations.results(native_order=sorted_rows):
+    ordered = None
+    if sorted_rows and not (native_aggs or aggpercpu):
+        ordered = aggregations.ordered_rows(aggregations.rows, AggregationOrder(settings))
+        if ordered is None:
+            summary['aggregation_sort_unavailable'] = True
+    if ordered is None:
+        ordered = aggregations.results(native_order=sorted_rows and (native_aggs or aggpercpu))
+    for row in ordered:
         emit(row)
     if show_options:
         summary['host_options'] = {OPTION_NAMES[option]: value for option, value in settings.items()
@@ -2285,6 +3486,8 @@ def run_command(resources):
                         help='report numeric settings from a saved ILP32 or LP64 option DOF without a target')
     source.add_argument('--read-histograms', type=Path, metavar='JSONL',
                         help='report native labels and counts for saved quantize and lquantize rows')
+    source.add_argument('--read-probes', type=Path, metavar='JSONL',
+                        help='format saved --list JSONL as an SDK probe table without a target')
     source.add_argument('--read-program', type=Path, metavar='DOF',
                         help='inspect clauses, DIF, provider tables, option descriptors and relocations in saved DOF')
     parser.add_argument('--option', action='append', default=[], choices=OPTION_NAMES, metavar='NAME',
@@ -2298,7 +3501,7 @@ def run_command(resources):
     parser.add_argument('--probe-info', action='store_true',
                         help='add provider stability, typed argument descriptors and native query errors to --list')
     parser.add_argument('-v', dest='verbose_probes', action='store_true',
-                        help='print the probe argument and stability report with --list')
+                        help='print probe argument and stability details with --list or --read-probes')
     parser.add_argument('--show-options', action='store_true',
                         help='include effective runtime options and compiled string widths in the summary')
     parser.add_argument('--show-enabled', action='store_true',
@@ -2313,7 +3516,7 @@ def run_command(resources):
                         help='report anonymous tracing availability on Vita 3.65 (alias for -x grabanon)')
     parser.add_argument('--hardware-trace', type=Path, metavar='FILE',
                         help='retain native PA blocks from a bufpolicy=fill_hw capture')
-    parser.add_argument('--compiler', help='command prefix receiving SCRIPT OUTPUT.dof, such as "wine dtrace-compile.exe"')
+    parser.add_argument('--compiler', help='native D compiler command receiving SCRIPT OUTPUT.dof, such as dtrace-compile')
     parser.add_argument('--compiler-options', action='store_true',
                         help='save compiler options in a companion DOF and use source buffer precedence')
     parser.add_argument('--target-pid', type=option_number, metavar='PID',
@@ -2325,7 +3528,9 @@ def run_command(resources):
     parser.add_argument('--options-dof', type=Path,
                         help='one compiler options DOF overriding the options embedded in all program images')
     parser.add_argument('--host-options', type=Path,
-                        help='apply the host-options companion emitted with precompiled --dof inputs')
+                        help='apply host options and recorded language version from the compiler companion')
+    parser.add_argument('--initial-language-version', type=sdk_language_version, metavar='VERSION',
+                        help='known starting SDK compiler language version for captured setopt("version", ...) actions')
     parser.add_argument('--options-out', type=Path, metavar='FILE',
                         help='save a new file containing the target\'s effective options DOF after GO')
     parser.add_argument('-b', '--bufsize', dest='trace_options', action=TraceOptionAction, metavar='SIZE',
@@ -2335,13 +3540,8 @@ def run_command(resources):
                         + '), or retain per-CPU aggregations with -x aggpercpu (requires --formatter). '
                           'Use -x core for an exit-time host core dump. '
                           'Use -x droptags for tagged drop reports on stderr. '
-                          'Use -x errtags to include tags in source compiler diagnostics. '
-                          'Use -x defaultargs for omitted source macro arguments. '
-                          'Use -x argref to permit unused trailing source macro arguments. '
-                          'Use -x amin=ATTR to require minimum source stability. '
-                          'Use -x version=VERSION to select the D source language level. '
-                          'Repeat -x libdir=DIR to add D compiler library directories. '
-                          'Use -x syslibdir=DIR to replace the compiler system library directory. '
+                          'With D source, accepts compiler flags (' + ', '.join(sorted(COMPILER_SOURCE_FLAGS))
+                          + ') and compiler options with values (' + ', '.join(sorted(COMPILER_SOURCE_VALUES)) + '). '
                           'Set strsize at compilation to size fixed string records.')
     parser.add_argument('-F', dest='trace_options', action=TraceOptionAction, nargs=0,
                         help='indent and display entry and return probes')
@@ -2377,11 +3577,13 @@ def run_command(resources):
     args = parser.parse_args(cli)
     cli_display_values = getattr(args, 'native_display_values', {})
     core_requested = ('core', True) in args.trace_options
+    source_host_options = set()
+    compiler_language_version = None
     if args.host_options is not None:
         if args.dof is None:
             parser.error('--host-options requires precompiled --dof inputs')
-        verify_host_options(args.host_options)
-        core_requested = True
+        source_host_options, compiler_language_version = read_host_options(args.host_options, include_version=True)
+        core_requested |= 'core' in source_host_options
     if core_requested:
         atexit.register(abort_for_host_core)
         args.trace_options = [(name, value) for name, value in args.trace_options if name != 'core']
@@ -2402,8 +3604,9 @@ def run_command(resources):
         # Native GO claims the anonymous state, so even a check must stay
         # offline. The 3.65 boot-time property provider is a stub.
         raise DtraceError(NO_ANONYMOUS_TRACE)
-    drop_tags = trace_options.pop('droptags', False)
-    saved_report = any(path is not None for path in (args.read_options, args.read_histograms, args.read_program))
+    drop_tags = trace_options.pop('droptags', False) or 'droptags' in source_host_options
+    saved_report = any(path is not None for path in
+                       (args.read_options, args.read_histograms, args.read_program, args.read_probes))
     if args.socket is None and not saved_report:
         parser.error('--socket is required for target operations')
     if args.option and args.read_options is None:
@@ -2433,11 +3636,11 @@ def run_command(resources):
         parser.error('--stop-on-target-exit requires --target-pid')
     if args.probe_info and list_selector is None:
         parser.error('--probe-info requires --list')
-    if args.verbose_probes and list_selector is None:
-        parser.error('-v probe reports require --list')
+    if args.verbose_probes and list_selector is None and args.read_probes is None:
+        parser.error('-v probe reports require --list or --read-probes')
     if args.buffered and not args.formatter:
         parser.error('-B requires --formatter')
-    aggpercpu = trace_options.pop('aggpercpu', False)
+    aggpercpu = trace_options.pop('aggpercpu', False) or 'aggpercpu' in source_host_options
     if aggpercpu and not args.formatter:
         parser.error('-x aggpercpu requires --formatter')
     if args.elf_path and not args.find_user_elf:
@@ -2455,11 +3658,19 @@ def run_command(resources):
     if metadata or list_selector is not None or saved_report:
         if ((args.formatter and not args.verbose_probes) or args.user_elf or args.find_user_elf or args.elf
                 or args.options_dof or args.options_out or args.user_symbol
-                or args.trace_options
+                or args.trace_options or args.initial_language_version is not None
                 or args.show_options or args.show_enabled or diagnostics or args.hardware_trace
                 or args.text_out or args.buffered
                 or ((metadata or saved_report) and (args.bulk or args.allow_unmatched))):
             parser.error('This query does not use capture settings, formatting or symbol maps')
+        if args.read_probes is not None:
+            with args.read_probes.open(encoding='utf-8') as source, \
+                    (Formatter(args.formatter) if args.formatter else nullcontext()) as formatter:
+                resolve_type = lru_cache(maxsize=None)(formatter.type_name) if formatter is not None else None
+                report = list(saved_probe_report(source, verbose=args.verbose_probes, resolve_type=resolve_type))
+            with (args.out.open('x', encoding='utf-8') if args.out else nullcontext(sys.stdout)) as output:
+                output.writelines(report)
+            return
         if saved_report:
             if args.read_options is not None:
                 rows = list(saved_option_rows(args.read_options.read_bytes(), args.option))
@@ -2547,9 +3758,13 @@ def run_command(resources):
                 return 2
             finally:
                 with suppress(FileNotFoundError):
-                    verify_host_options(host_options)
-                    if not core_requested:
+                    source_host_options, compiler_language_version = read_host_options(host_options, include_version=True)
+                    if 'core' in source_host_options and not core_requested:
                         atexit.register(abort_for_host_core)
+            drop_tags |= 'droptags' in source_host_options
+            aggpercpu |= 'aggpercpu' in source_host_options
+            if aggpercpu and not args.formatter:
+                parser.error('Source option aggpercpu requires --formatter')
             program = pin_probe_ids(dof.read_bytes(), requested)
             if args.compiler_options:
                 options.update(verify_program(settings.read_bytes(), options_only=True,
@@ -2586,8 +3801,10 @@ def run_command(resources):
     fill_hw = (embedded | options).get(DTRACEOPT_BUFPOLICY) == POLICIES['fill_hw']
     if args.hardware_trace and not fill_hw:
         parser.error('--hardware-trace requires bufpolicy=fill_hw')
-    symbols = target_symbols(args.elf) if args.elf else []
-    scoped = process_symbols(args.socket, args.user_elf)
+    kernel_ranges = []
+    symbols = target_symbols(args.elf, module_ranges=kernel_ranges) if args.elf else []
+    module_ranges = [(None, *entry) for entry in kernel_ranges]
+    scoped = process_symbols(args.socket, args.user_elf, module_ranges=module_ranges)
     symbol_modules = []
     if args.find_user_elf:
         paths = elf_search_paths(args.elf_path, os.environ)
@@ -2596,7 +3813,8 @@ def run_command(resources):
         dt = Dtracep(args.socket, verbose=args.verbose)
         try:
             dt.hello()
-            discovered, symbol_modules = find_process_symbols(dt, args.find_user_elf, paths, explicit=scoped)
+            discovered, symbol_modules = find_process_symbols(dt, args.find_user_elf, paths, explicit=scoped,
+                                                               module_ranges=module_ranges)
         finally:
             dt.sock.close()
         scoped = sorted(scoped + discovered)
@@ -2610,8 +3828,8 @@ def run_command(resources):
         if fill_hw:
             from dtrace_hw import hardware_capture
             hardware_context = lambda: hardware_capture(args.socket, hardware_output)
-        if formatter is not None and (symbols or scoped):
-            formatter.symbols(symbols, scoped=scoped)
+        if formatter is not None and (symbols or scoped or module_ranges):
+            formatter.symbols(symbols, scoped=scoped, module_ranges=module_ranges)
         if target is not None:
             output.write(json.dumps(dict(kind='target_process', **target), separators=(',', ':')) + '\n')
         if user_symbols:
@@ -2625,17 +3843,20 @@ def run_command(resources):
             return -2
         return trace(dt,
                      programs[0] if len(programs) == 1 else programs, args.seconds, output, formatter,
-                     StackSymbols(symbols, scoped), options, bulk=args.bulk, show_options=args.show_options,
+                     StackSymbols(symbols, scoped, module_ranges=module_ranges), options,
+                     bulk=args.bulk, show_options=args.show_options,
                      stop_requested=stop_requested, hardware_context=hardware_context,
                      diagnostics=diagnostics, show_enabled=args.show_enabled,
                      allow_unmatched=args.allow_unmatched, text_output=None if args.buffered else display_output,
                      buffered_output=display_output if args.buffered else None,
                      drop_output=sys.stderr if args.buffered or drop_tags else None,
                      sample_drop_output=sys.stderr,
+                     library_fault_output=sys.stderr,
                      drop_tags=drop_tags, fault_output=sys.stderr if diagnostics else None, aggpercpu=aggpercpu,
                      symbol_modules=symbol_modules, option_output=option_output,
                      stock_aggregation_refresh=args.stock_aggregation_refresh, target_exit=target_exit,
-                     display_overrides=display_overrides)
+                     display_overrides=display_overrides,
+                     initial_language_version=args.initial_language_version or compiler_language_version)
 
 
 if __name__ == '__main__':

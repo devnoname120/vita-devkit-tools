@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run PSP2CoreView commands against saved Vita core dumps."""
 import argparse
+import ast
 from contextlib import ExitStack
 from fnmatch import fnmatchcase
 from hashlib import sha256
@@ -21,29 +22,35 @@ import termios
 import tty
 
 from parse_core import (Core, Elf, SAVED_OBJECT_COLLECTIONS, THREAD_STATUS, Symbols,
-                        decode, load_command, object_summary, saved_deadlocks, saved_objects, to_json, user_data,
-                        write_gdb_core)
+                        decode, load_command, object_summary, saved_deadlocks, saved_device_owners,
+                        saved_objects, saved_thread_waits, to_json, user_data, write_gdb_core)
 from core_exceptions import describe_stop, select_exception_thread
-from core_fibers import saved_registers as saved_fiber_registers, write_unwind_elf
+from core_fibers import (saved_registers as saved_fiber_registers, saved_wait_unwind_command,
+                         saved_wait_unwind_rules, write_unwind_elf)
 from coreview_gdb import MAX_PROPERTY_CHILDREN, MAX_STACK_FRAMES
-from coreview_gdb import (WATCH_ENUM_FORMAT, WATCH_FLOAT, WATCH_INTEGER, WATCH_MEMORY, WATCH_MEMORY_GROUPS,
-                          WATCH_SIGNED, WATCH_STRING,
-                          dwarf_address_source, gdb_symbol_file, sdk_error_table,
+from coreview_gdb import (WATCH_ENUM_EXTENDED, WATCH_ENUM_FORMAT, WATCH_FLOAT, WATCH_INTEGER, WATCH_MEMORY,
+                          WATCH_MEMORY_GROUPS, WATCH_SIGNED, WATCH_STRING, WatchOptions, sdk_watch_expression,
+                          sdk_watch_options, dwarf_address_source, dwarf_anonymous_records, dwarf_overload_definitions,
+                          gdb_symbol_file, saved_gdb_unwind_code, saved_static_expression_path,
                           stock_frame_sources, stock_linked_inline_scopes,
-                          watch_character, watch_expression, watch_float, watch_integer, watch_memory_text,
-                          watch_source_function)
+                          watch_character, watch_error_table, watch_expression, watch_float, watch_float_memory_text,
+                          watch_integer,
+                          watch_memory_text, watch_pseudos, watch_source_function, watch_wide_character)
 from coreview_gdb import command as gdb_query_command, result as gdb_query_result
-from dbgp_objects import format_sdk_table
+from dbgp_objects import format_sdk_table, stop_reason_properties
+from error_names import names as error_names
 from tm_targets import HARDWARE_ID
 
 
 COMMANDS = {
-    'coredump': ('load', 'target', 'delete', 'status', 'info', 'applications', 'budgets', 'devices', 'event-log', 'gpu',
+    'coredump': ('load', 'target', 'delete', 'status', 'info', 'applications', 'budgets', 'devices', 'device-owners',
+                 'event-log', 'gpu',
                  'userdata', 'memory-coverage', 'add-sympath', 'load-symbols'),
-    'process': ('status', 'external', 'files', 'memory-blocks', 'objects', 'object-summary', 'deadlock', 'heap', 'vmem',
+    'process': ('status', 'stop-reason', 'waits', 'stack-usage', 'external', 'files', 'memory-blocks', 'objects',
+                'object-summary', 'deadlock', 'heap', 'vmem',
                 'load-symbols', 'analysis', 'source', 'disassembly', 'console-output', 'save-mem', 'search-memory'),
-    'module': ('list', 'info', 'libraries', 'metadata'),
-    'thread': ('list', 'info', 'select'),
+    'module': ('list', 'info', 'libraries', 'metadata', 'unload-symbols'),
+    'thread': ('list', 'info', 'stop-reason', 'wait-info', 'save-stack', 'select'),
     'fiber': ('list', 'info', 'registers', 'stack'),
     'ult': ('list', 'info', 'thread', 'fiber'),
     'stack': ('list', 'frames', 'context', 'source', 'evaluate', 'current', 'frame', 'up', 'down', 'top', 'bottom', 'auto'),
@@ -80,6 +87,17 @@ def unquote(text):
 
 def arguments(text):
     return [unquote(word) for word in shlex.split(text, posix=False)]
+
+
+def stack_source_arguments(text):
+    fields = arguments(text)
+    sdk_text = fields[:1] == ['--sdk-text']
+    sdk_frame = None
+    if sdk_text:
+        fields = fields[1:]
+        if fields and fields[0].startswith('sdk:'):
+            sdk_frame = number(fields.pop(0)[4:])
+    return sdk_text, sdk_frame, fields
 
 
 def first_debug_frame(frames):
@@ -132,41 +150,24 @@ def split_paths(text):
     return [Path(item.strip().strip('"')).expanduser() for item in text.split(';') if item.strip()]
 
 
-def stock_corefile_version(path):
-    """Read the separately installed SDK component's PE product version."""
-    try:
-        import pefile
-    except ImportError as error:
-        raise ValueError('Reading the SDK CoreFile API version requires the pefile Python package') from error
-    try:
-        with pefile.PE(str(path), fast_load=True) as image:
-            image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
-            descriptions = (table.entries.get(b'ProductName') for group in getattr(image, 'FileInfo', ())
-                            for item in group for table in getattr(item, 'StringTable', ()))
-            if b'PSP2 ProDG CoreFile API' not in descriptions:
-                raise ValueError('Expected a stock PSP2 ProDG CoreFile API DLL')
-            versions = {(version.ProductVersionMS, version.ProductVersionLS)
-                        for version in getattr(image, 'VS_FIXEDFILEINFO', ())}
-    except pefile.PEFormatError as error:
-        raise ValueError(f'Cannot read SDK CoreFile API version from {path}') from error
-    if len(versions) != 1:
-        raise ValueError('The SDK CoreFile API DLL does not contain one product version')
-    high, low = versions.pop()
-    return '.'.join(str(part) for part in (high >> 16, high & 0xffff, low >> 16, low & 0xffff))
-
-
 class DumpView:
     def __init__(self, scratch, output, symbol_paths, elf, mirror=None, source_paths=(), load_events=None, *,
-                 sdk_load_events=None):
+                 sdk_load_events=None, source_maps=()):
         self.scratch = scratch
         self.output = output
         self.mirror = mirror
         self.symbol_paths = list(symbol_paths)
         self.source_paths = [Path(path).resolve() for path in source_paths]
+        self.source_maps = {}
+        for recorded, local in source_maps:
+            recorded = recorded.replace('\\', '/')
+            if not recorded.startswith('/') and not re.match(r'^[A-Za-z]:/', recorded):
+                raise ValueError('--source-map requires an absolute build directory')
+            self.source_maps[recorded.rstrip('/') or '/'] = Path(local).resolve()
         self.elf = elf
         self.load_events = load_events
         self.sdk_load_events = sdk_load_events
-        self.sdk_errors = {}
+        self.error_table = {}
         self.core = None
         self.info = None
         self.target_id = None
@@ -179,12 +180,17 @@ class DumpView:
         self.scripts = set()
         self.symbols = []
         self.module_symbols = {}
+        self.symbol_provider_order = []
         self.symbol_search = {}
         self.symbol_history = {}
         self.gdb_path = None
         self.gdb_threads = []
+        self.gdb_unwind_segments = ()
         self.gdb_unwind = {}
+        self.gdb_has_unwinder = {}
         self.gdb_symbol_files = {}
+        self.gdb_overload_definitions = {}
+        self.gdb_anonymous_records = {}
         self.instruction_stream = None
 
     def show(self, text, *, flush=False):
@@ -239,10 +245,13 @@ class DumpView:
         self.core, self.info = core, info
         self.dump_path, self.dump_sha256, self.target_id = path, digest, target_id
         self.symbols, self.module_symbols, self.symbol_search, self.symbol_history = symbols
+        self.symbol_provider_order = [m['uid'] for m in info['modules'] if m['uid'] in self.module_symbols]
         self.gdb_path = None
         self.gdb_threads = []
         self.gdb_unwind.clear()
         self.gdb_symbol_files.clear()
+        self.gdb_overload_definitions.clear()
+        self.gdb_anonymous_records.clear()
         self.instruction_stream = None
         self.thread = thread
         self.frame = None
@@ -283,9 +292,12 @@ class DumpView:
             if target_id == self.target_id:
                 self.core = self.info = self.target_id = self.gdb_path = self.instruction_stream = None
                 self.symbols, self.module_symbols, self.symbol_search, self.symbol_history = [], {}, {}, {}
+                self.symbol_provider_order.clear()
                 self.gdb_threads = []
                 self.gdb_unwind.clear()
                 self.gdb_symbol_files.clear()
+                self.gdb_overload_definitions.clear()
+                self.gdb_anonymous_records.clear()
             return
         if target_id != self.target_id:
             self.load_snapshot(Path(target['path']), target_id, target['sha256'])
@@ -335,13 +347,55 @@ class DumpView:
         return found, module_symbols, symbol_search, symbol_history
 
     def load_symbols(self):
+        old_paths, old_symbols = self.module_symbols, dict(self.symbols)
         self.symbols, self.module_symbols, self.symbol_search, self.symbol_history = self.find_symbols(self.info)
+        modules = [m for m in self.info['modules'] if m['uid'] in self.module_symbols]
+        by_path = dict(self.symbols)
+        unchanged = all(self.module_symbols.get(uid) == path and old_symbols[path].ranges == by_path[path].ranges
+                        and old_symbols[path].fingerprint == by_path[path].fingerprint
+                        for uid, path in old_paths.items())
+        exact = all(m.get('fingerprint') and by_path[self.module_symbols[m['uid']]].fingerprint == m['fingerprint']
+                    for m in modules)
+        if unchanged and exact:
+            # Stock reload leaves registered providers in place and appends
+            # the newly resolved modules in their saved enumeration order.
+            self.symbol_provider_order.extend(m['uid'] for m in modules if m['uid'] not in old_paths)
+        else:
+            self.symbol_provider_order = [m['uid'] for m in modules]
+        self.invalidate_symbol_views()
+
+    def invalidate_symbol_views(self):
+        self.gdb_path = None
+        self.gdb_unwind_segments = ()
         self.gdb_symbol_files.clear()
+        self.gdb_overload_definitions.clear()
+        self.gdb_anonymous_records.clear()
         self.instruction_stream = None
 
-    def attached_thread(self):
+    def unload_module_symbols(self, argument):
+        fields = arguments(argument)
+        if len(fields) != 1:
+            raise ValueError('Expected module unload-symbols SELECTOR')
+        modules = self.info['modules']
+        module = modules[self.select(modules, fields[0], 'module')]
+        uid = module['uid']
+        elf = self.module_symbols.get(uid)
+        if elf is None:
+            raise ValueError(f"No symbols are loaded for module {module['name']!r}")
+        start = module['segments'][0]['start'] if module['segments'] else None
+        matches = [i for i, (path, symbols) in enumerate(self.symbols)
+                   if path == elf and symbols.ranges and symbols.ranges[0][0] == start]
+        if len(matches) != 1:
+            raise ValueError(f"Cannot identify a unique symbol provider for module {module['name']!r}")
+        self.symbols.pop(matches[0])
+        del self.module_symbols[uid]
+        self.symbol_provider_order = [each for each in self.symbol_provider_order if each != uid]
+        self.symbol_history.setdefault(uid, []).append(dict(path=str(elf), result='unloaded'))
+        self.invalidate_symbol_views()
+
+    def attached_thread(self, index=None):
         try:
-            return self.info['threads'][self.thread]
+            return self.info['threads'][self.thread if index is None else index]
         except IndexError as error:
             raise ValueError('No selected thread in the dump') from error
 
@@ -363,7 +417,7 @@ class DumpView:
                 return index
         raise ValueError(f'No {label} matches {selector!r}')
 
-    def select_thread(self, selector):
+    def select_thread(self, selector, *, keep_sdk_frame=False):
         if selector == '.':
             self.attached_thread()
             return
@@ -371,10 +425,54 @@ class DumpView:
             fault = select_exception_thread(self.info['threads'])
             if fault is None:
                 raise ValueError('The dump has no faulting thread')
-            self.thread = self.info['threads'].index(fault)
+            thread = self.info['threads'].index(fault)
         else:
-            self.thread = self.select(self.info['threads'], selector, 'thread')
-        self.frame = None
+            thread = self.select(self.info['threads'], selector, 'thread')
+        frame = None
+        if keep_sdk_frame:
+            if thread == self.thread:
+                return
+            rows = self.frame_rows()
+            current = first_debug_frame(rows) if self.frame is None else self.frame
+            selected = next((row for row in rows if row['index'] == current), None)
+            if selected is None:
+                raise ValueError('The selected thread has no corresponding SDK stack frame')
+            ordinal = selected['sdk_index']
+            target = self.attached_thread(thread)
+            rows = self.frame_rows(thread=target)
+            frame = rows[ordinal]['index'] if 0 <= ordinal < len(rows) else None
+            if frame is None:
+                uid = target['uid']
+                raise ValueError(f'SDK stack frame {ordinal} is unavailable on thread {uid:#010x}')
+        self.thread, self.frame = thread, frame
+
+    def gdb_symbol_path(self, elf, index):
+        if elf not in self.gdb_symbol_files:
+            private = self.scratch / f'linked-debug-{index}.elf'
+            self.gdb_symbol_files[elf] = gdb_symbol_file(elf, private)
+        return self.gdb_symbol_files[elf]
+
+    def gdb_unwind_code(self):
+        # Only the ELF explicitly supplied for this analysis can provide
+        # omitted instructions. The native dump remains the memory authority.
+        if self.elf is None or self.gdb_symbol_files.get(self.elf) in (None, self.elf):
+            return ()
+        modules = self.info['modules']
+        matches = [module for module in modules if self.module_symbols.get(module['uid']) == self.elf]
+        symbols = dict(self.symbols).get(self.elf)
+        if len(matches) != 1 or symbols is None:
+            return ()
+
+        def addresses():
+            for thread in self.info['threads']:
+                registers = thread['registers']
+                if registers:
+                    yield registers['r'][15] & ~1 | bool(registers['cpsr'] & 32)
+                    for _, _, _, _, restored in saved_wait_unwind_rules(self.core, modules, thread) or ():
+                        if 'lr' in restored:
+                            yield restored['lr']
+
+        return saved_gdb_unwind_code(self.core, modules, matches[0], symbols, addresses())
 
     def gdb(self, *commands, at_frame=False, thread=None, frame=None, fiber=None):
         gdb = shutil.which('gdb-multiarch') or shutil.which('arm-vita-eabi-gdb')
@@ -384,14 +482,14 @@ class DumpView:
         preamble = ['set pagination off', 'set auto-load off']
         for path in reversed(self.source_paths):
             preamble.append('directory ' + json.dumps(str(path), ensure_ascii=False))
+        for recorded, local in self.source_maps.items():
+            preamble.append('set substitute-path '
+                            + json.dumps(recorded, ensure_ascii=False) + ' '
+                            + json.dumps(str(local), ensure_ascii=False))
         if Path(gdb).name == 'gdb-multiarch':
             preamble.append('set osabi GNU/Linux')
         for index, (elf, symbols) in enumerate(self.symbols):
-            if elf not in self.gdb_symbol_files:
-                private = self.scratch / f'linked-debug-{index}.elf'
-                self.gdb_symbol_files[elf] = gdb_symbol_file(elf, private)
-            command = load_command(self.gdb_symbol_files[elf], symbols)
-            preamble.append(command.replace('file "', 'add-symbol-file "', 1) if index else command)
+            preamble.append(load_command(self.gdb_symbol_path(elf, index), symbols, additional=bool(index)))
         for module in self.info['modules']:
             uid = module['uid']
             if uid in self.module_symbols:
@@ -400,16 +498,28 @@ class DumpView:
                 unwind_file = self.scratch / f"unwind-{uid:08x}.elf"
                 self.gdb_unwind[uid] = unwind_file if write_unwind_elf(self.core, module, unwind_file) else None
             if self.gdb_unwind[uid] is not None:
-                preamble.append(load_command(self.gdb_unwind[uid], None).replace('file "', 'add-symbol-file "', 1))
+                preamble.append(load_command(self.gdb_unwind[uid], None, additional=True))
         if fiber is None:
             if self.gdb_path is None:
-                self.gdb_path = self.scratch / 'core.arm'
-                self.gdb_threads = write_gdb_core(self.core, self.info, self.gdb_path)
+                path = self.scratch / 'core.arm'
+                unwind_code = self.gdb_unwind_code()
+                self.gdb_threads = write_gdb_core(self.core, self.info, path, unwind_code=unwind_code)
+                self.gdb_path, self.gdb_unwind_segments = path, unwind_code
             thread = self.attached_thread() if thread is None else thread
             if thread not in self.gdb_threads:
                 raise ValueError('The selected thread has no saved register state')
             index = self.gdb_threads.index(thread) + 1
             preamble += [f'core-file {self.gdb_path}', f'thread {index}']
+            wait_unwind = saved_wait_unwind_command(self.core, self.info['modules'], thread,
+                                                    self.gdb_unwind_segments)
+            if wait_unwind is not None:
+                if gdb not in self.gdb_has_unwinder:
+                    probe = subprocess.run([gdb, '-nx', '-batch', '-ex',
+                                            'python from gdb.unwinder import Unwinder, register_unwinder'],
+                                           capture_output=True, check=False)
+                    self.gdb_has_unwinder[gdb] = probe.returncode == 0
+                if self.gdb_has_unwinder[gdb]:
+                    preamble.append(wait_unwind)
         else:
             command = shlex.join([sys.executable, '-B', str(Path(__file__).with_name('core_fibers.py').resolve()),
                                   str(self.dump_path), self.dump_sha256, hex(fiber['address'])])
@@ -420,10 +530,25 @@ class DumpView:
             preamble.append(f'frame {self.current_frame() if frame is None else frame}')
         argv = [gdb, '-nx', '-batch']
         output_marker = '__PSP2COREVIEW_OUTPUT__'
-        for item in [*preamble, f'echo {output_marker}\\n', *commands]:
-            argv.extend(('-ex', item))
-        result = subprocess.run(argv, capture_output=True, text=True, check=False,
-                                env={**os.environ, 'LC_ALL': 'C'})
+        temp_scripts = []
+        try:
+            for item in [*preamble, f'echo {output_marker}\\n', *commands]:
+                if len(item) > 65536 and item.startswith('python exec(') and item.endswith(')'):
+                    script_dir = self.scratch if self.scratch is not None else Path(tempfile.gettempdir())
+                    script_path = script_dir / f'query-{token_hex(8)}.py'
+                    script_path.write_text(ast.literal_eval(item[len('python exec('):-1]), encoding='utf-8')
+                    temp_scripts.append(script_path)
+                    argv.extend(('-ex', f'python exec(open({str(script_path)!r}, encoding="utf-8").read())'))
+                else:
+                    argv.extend(('-ex', item))
+            result = subprocess.run(argv, capture_output=True, text=True, check=False,
+                                    env={**os.environ, 'LC_ALL': 'C'})
+        finally:
+            for script_path in temp_scripts:
+                try:
+                    script_path.unlink()
+                except OSError:
+                    pass
         before, marker, output = result.stdout.partition(output_marker + '\n')
         text = ((output if marker else before) + result.stderr).strip()
         if fiber is not None and fiber_marker not in before.splitlines():
@@ -448,8 +573,177 @@ class DumpView:
             self.frame = self.default_frame(listing=listing) if frames is None else first_debug_frame(frames)
         return self.frame
 
-    def gdb_query(self, mode, *, thread=None, fiber=None, **params):
-        if params.get('sdk_text') or params.get('indirect_hex'):
+    def saved_overload_providers(self, name, *, require_exact=False):
+        by_path = dict(self.symbols)
+        providers = []
+        multiple_units = False
+        exact = True
+        for module in self.info['modules']:
+            path = self.module_symbols.get(module['uid'])
+            symbols = by_path.get(path)
+            if symbols is None:
+                continue
+            if path not in self.gdb_overload_definitions:
+                self.gdb_overload_definitions[path] = dwarf_overload_definitions(path)
+            definitions = self.gdb_overload_definitions[path].get(name)
+            if not definitions:
+                continue
+            multiple_units = multiple_units or len(definitions) > 1
+            exact = exact and bool(symbols.fingerprint) and module.get('fingerprint') == symbols.fingerprint
+            text = [(segment['start'], segment['start'] + segment['size'])
+                    for segment in module['segments'] if segment['attributes'] & 1]
+            members = []
+            for address in (address for unit in definitions for address in unit):
+                mapped = {address - bias for start, end, bias in symbols.ranges
+                          if start <= address - bias < end}
+                if len(mapped) != 1:
+                    return ()
+                runtime, = mapped
+                if not any(start <= runtime < end for start, end in text):
+                    return ()
+                members.append(runtime)
+            providers.append((module['uid'], text, members))
+        if (require_exact or multiple_units) and not exact:
+            return ()
+        single_unit_group = require_exact and len(providers) == 1 and len(providers[0][2]) > 1
+        if not (multiple_units or len(providers) > 1 or single_unit_group):
+            return ()
+        if exact and self.symbol_provider_order:
+            order = {uid: index for index, uid in enumerate(self.symbol_provider_order)}
+            providers.sort(key=lambda row: order.get(row[0], len(order)))
+        return [(text, members) for _, text, members in providers]
+
+    def gdb_query(self, mode, *, thread=None, fiber=None, frame=None, sdk_context=False, **params):
+        sdk_expression = sdk_context or params.get('sdk_text') or params.get('enum_format') or mode == 'type'
+        if sdk_context:
+            params['sdk_context'] = True
+        expression = params.get('expression', '')
+        if mode in ('value', 'type', 'child', 'children') and (params.get('sdk_text') or params.get('enum_format')) and self.symbols:
+            captures = {self.module_symbols.get(module['uid']): module
+                        for module in self.info['modules']}
+            anonymous, static_candidates = {}, {}
+            direct = saved_static_expression_path(expression)
+            root, members = (direct if direct is not None and params.get('array_count') is None
+                             and params.get('array_bound') is None else (None, ()))
+            levels = {'->': 1, '*->': 2}.get(members[0], 0) if members else 0
+            for index, (elf, symbols) in enumerate(self.symbols):
+                module = captures.get(elf)
+                if module is None or not symbols.fingerprint or module.get('fingerprint') != symbols.fingerprint:
+                    continue
+                span = [(part['start'], part['start'] + part['size']) for part in module['segments']]
+                if span != [(start, end) for start, end, _ in symbols.ranges]:
+                    continue
+                if elf not in self.gdb_anonymous_records:
+                    self.gdb_anonymous_records[elf] = dwarf_anonymous_records(elf, with_statics=True)
+                definitions, statics = self.gdb_anonymous_records[elf]
+                if definitions:
+                    anonymous[str(self.gdb_symbol_path(elf, index).resolve())] = definitions
+                if root in statics:
+                    linked, size, file, line, paths, *pointer = statics[root]
+                    if levels != (pointer[1] if pointer else 0):
+                        continue
+                    addresses = [linked - bias for start, end, bias in symbols.ranges
+                                 if start <= linked - bias < linked - bias + size <= end]
+                    if len(addresses) != 1:
+                        continue
+                    address, = addresses
+                    binding = (address, size, file, line, paths)
+                    if pointer:
+                        width, _ = pointer
+                        base = address
+                        for _ in range(levels):
+                            saved = self.core.read(base, size) if base else None
+                            if saved is None:
+                                base = 0
+                                break
+                            base = int.from_bytes(saved, 'little')
+                        end = base + width
+                        if (not 0 < base < end <= 1 << 32
+                                or sum(len(chunk) for _, chunk in self.core.memory_chunks(base, end)) != width):
+                            continue
+                        binding += (base, width, levels)
+                    objfile = str(self.gdb_symbol_path(elf, index).resolve())
+                    static_candidates[objfile] = binding
+            if anonymous:
+                params['sdk_anonymous_records'] = anonymous
+            if static_candidates:
+                params['sdk_anonymous_static_candidates'] = (root, members, static_candidates)
+        bare_overload = (re.fullmatch(r'(?P<global_scope>::)?(?P<name>(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)',
+                                      expression.strip())
+                         if params.get('sdk_text') else None)
+        if (bare_overload is not None and fiber is None and self.module_symbols
+                and (mode in ('value', 'child', 'children') or mode == 'type' and bare_overload['global_scope'])):
+            providers = self.saved_overload_providers(bare_overload['name'],
+                                                      require_exact=bool(bare_overload['global_scope']))
+            if providers:
+                params['saved_overload_providers'] = providers
+        elif ((sdk_context or params.get('sdk_text') or params.get('enum_format'))
+              and fiber is None and self.module_symbols):
+            signature = re.fullmatch(r'(?:::)?((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*\([^;\n]*\)', expression.strip())
+            if signature:
+                providers = self.saved_overload_providers(signature[1], require_exact=True)
+                if len(providers) > 1:
+                    params['saved_signature_providers'] = providers
+        pseudos, alias = watch_pseudos(expression) if sdk_expression else (set(), expression)
+        if alias != expression:
+            params['sdk_pseudo_expression'] = alias
+        bound = params.get('array_bound')
+        if bound is not None:
+            bound_pseudos, bound_alias = watch_pseudos(bound)
+            pseudos.update(bound_pseudos)
+            if bound_alias != bound:
+                params['sdk_bound_expression'] = bound_alias
+        if fiber is None and 'tid' in pseudos:
+            params['saved_thread_id'] = self.attached_thread(thread)['uid']
+        if 'tpid' in pseudos:
+            pid = self.info.get('PROCESS_INFO', {}).get('pid')
+            if pid is not None:
+                params['saved_process_id'] = pid
+        if 'runtime' in pseudos:
+            params['saved_runtime'] = 0.0
+        if 'runtime_delta' in pseudos:
+            params['saved_runtime_delta'] = 0.0
+        if fiber is None and pseudos.intersection(('frame', 'module_base_address')):
+            rows = self.frame_rows(thread=thread)
+            selected = frame if frame is not None else self.current_frame(rows if thread is None else None)
+            row = next((row for row in rows if row['index'] == selected), None)
+            if row is not None:
+                if 'frame' in pseudos:
+                    params['saved_frame_index'] = row['sdk_index']
+                module = row.get('module')
+                if module is not None and 'module_base_address' in pseudos:
+                    code = (part['start'] for part in module['segments'] if part['attributes'] & 1)
+                    params['saved_module_base'] = min(code, default=0)
+        if (sdk_expression and ('__IsFunctionOnStack' in expression
+                                or (bound is not None and '__IsFunctionOnStack' in bound))):
+            try:
+                stack_names = []
+                for frow in self.frame_rows(thread=thread, fiber=fiber):
+                    if frow.get('flags', 0) & 1:
+                        continue
+                    for key in ('function', 'sdk_function_name'):
+                        val = frow.get(key)
+                        if val:
+                            if val.startswith('[Inline Function] '):
+                                val = val[len('[Inline Function] '):]
+                            if val not in stack_names:
+                                stack_names.append(val)
+                if stack_names:
+                    params['saved_stack_functions'] = stack_names
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        if params.get('enum_format') == 'hr':
+            params['hr_devkit_dir'] = str(Path(__file__).resolve().parent)
+            if self.error_table:
+                params['hr_error_names'] = {
+                    code: items[0]['name'] for code, items in self.error_table.items()
+                    if items and isinstance(items[0], dict) and 'name' in items[0]
+                }
+        need_ranges = (
+            (params.get('sdk_text') or params.get('enum_format') or params.get('sdk_context'))
+            or params.get('indirect_hex') or params.get('array_count') is not None or bound is not None
+        )
+        if need_ranges and self.core is not None and (mode != 'type' or params.get('sdk_text')):
             ranges = []
             for segment in sorted(self.core.unique_segments(), key=lambda item: item.address):
                 start, end = segment.address, segment.address + len(segment.data)
@@ -458,7 +752,8 @@ class DumpView:
                 elif start < end:
                     ranges.append((start, end))
             params['saved_ranges'] = ranges
-        output = self.gdb(gdb_query_command(mode, **params), at_frame=mode != 'frames', thread=thread, fiber=fiber)
+        output = self.gdb(gdb_query_command(mode, **params), at_frame=mode != 'frames', thread=thread, fiber=fiber,
+                          frame=frame)
         return gdb_query_result(output)
 
     def module_at(self, address):
@@ -645,6 +940,11 @@ class DumpView:
     def local_source_file(self, filename, local_file):
         recorded = filename.replace('\\', '/')
         candidates = []
+        for prefix, directory in self.source_maps.items():
+            boundary = prefix.rstrip('/') + '/'
+            if recorded.startswith(boundary):
+                candidates.append(directory / recorded[len(boundary):].lstrip('/'))
+                break
         if local_file:
             candidates.append(Path(local_file))
         basename = Path(recorded).name
@@ -671,35 +971,43 @@ class DumpView:
             source = dict(source, local_file=local, file_available=local is not None)
         self.show_json(dict(address=address, source=source))
 
-    def stack_document(self, *, sdk_text=False):
-        location = self.gdb_query('source')
+    def stack_document(self, *, sdk_text=False, sdk_frame=None):
+        frames = None
+        if sdk_frame is None:
+            location = self.gdb_query('source')
+        else:
+            frames = self.frame_rows()
+            if not 0 <= sdk_frame < len(frames):
+                raise ValueError(f'Unavailable SDK stack index {sdk_frame}')
+            selected = frames[sdk_frame]
+            frame = selected['index']
+            # A linked inline scope can have a document without a GDB frame.
+            location = selected.get('source') if frame is None else self.gdb_query('source', frame=frame)
         if location is None:
             raise ValueError('The selected frame has no source-line information')
         local = self.local_source_file(location['filename'], location['local_file'])
         resolved = dict(location, local_file=local, file_available=local is not None,
                         document=dict(filename=location['filename'], local_file=local))
         if sdk_text:
-            frames = self.frame_rows()
-            selected = self.current_frame(frames)
-            for index, frame in enumerate(frames):
-                if frame['index'] != selected:
-                    continue
+            if frames is None:
+                frames = self.frame_rows()
+                selected = self.current_frame(frames)
+                sdk_frame = next((i for i, frame in enumerate(frames) if frame['index'] == selected), None)
+            else:
+                resolved['sdk_index'] = sdk_frame
+            if sdk_frame is not None:
                 # The preceding inline row distinguishes its physical caller.
-                context = frames[max(0, index - 1):index + 1]
-                source = self.sdk_stack_sources(context).get(frame['sdk_index'])
+                context = frames[max(0, sdk_frame - 1):sdk_frame + 1]
+                source = self.sdk_stack_sources(context).get(frames[sdk_frame]['sdk_index'])
                 if source is not None:
                     resolved['sdk_source'] = source
-                break
         return resolved
 
     def stack_source(self, argument):
-        fields = arguments(argument)
-        sdk_text = fields[:1] == ['--sdk-text']
-        if sdk_text:
-            fields = fields[1:]
+        sdk_text, sdk_frame, fields = stack_source_arguments(argument)
         if len(fields) not in (0, 2):
-            raise ValueError('Expected stack source [--sdk-text] [FIRST COUNT]')
-        location = self.stack_document(sdk_text=sdk_text)
+            raise ValueError('Expected stack source [--sdk-text [sdk:INDEX]] [FIRST COUNT]')
+        location = self.stack_document(sdk_text=sdk_text, sdk_frame=sdk_frame)
         focus = location.get('sdk_source', location)['line']
         first, count = map(number, fields) if fields else (max(1, focus - 5), 10)
         if first < 1 or not 0 <= count <= 10000:
@@ -717,7 +1025,8 @@ class DumpView:
             if fields and fields[0] == '--sdk-text':
                 if len(fields) == 1:
                     raise ValueError('Expected stack evaluate --sdk-text EXPRESSION')
-                self.show_property_value(self.value_property(fields[1], sdk_text=True), sdk_text=True)
+                row = self.value_property(fields[1], sdk_text=True, expand_memory_children=True)
+                self.show_property_value(row, sdk_text=True)
             else:
                 self.evaluate(argument, frame_registers=True)
             return
@@ -730,9 +1039,10 @@ class DumpView:
             self.stack_frames()
             return
         if action == 'context':
-            if argument not in ('', '--sdk-text'):
-                raise ValueError('Expected stack context [--sdk-text]')
-            self.show_json(self.stack_document(sdk_text=bool(argument)))
+            sdk_text, sdk_frame, fields = stack_source_arguments(argument)
+            if fields:
+                raise ValueError('Expected stack context [--sdk-text [sdk:INDEX]]')
+            self.show_json(self.stack_document(sdk_text=sdk_text, sdk_frame=sdk_frame))
             return
         if action == 'source':
             self.stack_source(argument)
@@ -820,7 +1130,11 @@ class DumpView:
 
     def show_property_value(self, row, *, sdk_text=False):
         value = row['value']
-        if value is not None and row.get('format') in WATCH_STRING:
+        format_ = row.get('format')
+        options = (sdk_watch_options(format_) if sdk_text and format_ is not None else None) or WatchOptions(
+            format=format_)
+        if (value is not None and options.format in WATCH_STRING and not options.bare_string
+                and (not sdk_text or options.format not in ('s', 's8', 'ssj', 'sej'))):
             value = json.dumps(value, ensure_ascii=False)
         self.show(value if value is not None else '<unavailable>')
 
@@ -834,10 +1148,10 @@ class DumpView:
         shown = len(row['children'])
         if not row['available'] or shown >= total:
             return
-        if sdk_text and 'format' not in row:
+        if sdk_text:
             for first in range(shown, total, MAX_PROPERTY_CHILDREN):
                 count = min(total - first, MAX_PROPERTY_CHILDREN)
-                page = self.gdb_query('children', expression=row['name'], first=first, count=count, sdk_text=True)
+                page = self.watch_child_data('children', row['name'], options, first, count, sdk_text=True)
                 if page['count'] != total or page['first'] != first or len(page['children']) != count:
                     raise ValueError('The saved property children changed during rendering')
                 show_children(page['children'])
@@ -860,71 +1174,145 @@ class DumpView:
             return data.decode(encoding, errors='replace')
         raise ValueError(f'No complete saved string at {address:#010x}')
 
-    def watch_utf8_property(self, expression, specifier, radix):
-        row = self.gdb_query('watch-utf8', expression=expression)
+    def watch_utf8_property(self, expression, specifier, radix, *, sdk_text=False, child_page=None,
+                            no_auto_expand=False, **presentation):
+        if sdk_text:
+            presentation['sdk_text'] = True
+            if specifier in ('ssj', 'sej'):
+                presentation['string_encoding'] = WATCH_STRING[specifier]
+        if child_page is not None:
+            presentation['preview'] = False
+        row = self.gdb_query('watch-utf8', expression=expression, **presentation)
         row['format'] = specifier
+        first, count = child_page if child_page is not None else (0, MAX_PROPERTY_CHILDREN)
+        if child_page is not None:
+            if not row['available']:
+                row['child_count'] = 0
+            if not 0 <= first <= row['child_count']:
+                raise ValueError(f'Unavailable property child index {first}')
         if 'scalar' in row:
-            row['value'] = watch_character(row.pop('scalar'), row.pop('character_signed'), radix)
+            row['value'] = watch_character(row.pop('scalar'), row.pop('character_signed'), radix,
+                                           number_only=no_auto_expand)
             row['format'] = 'c'
         elif 'string_address' in row:
             address, extent = row.pop('string_address'), row.pop('string_extent')
             index = row.pop('first_index')
             signed, type_ = row.pop('character_signed'), row.pop('character_type')
-            row['value'] = self.watch_string(address, WATCH_STRING[specifier], extent=extent)
-            count = row['child_count'] if extent is None else min(row['child_count'], extent)
-            for offset in range(min(count, MAX_PROPERTY_CHILDREN)):
+            if not sdk_text:
+                row['value'] = self.watch_string(address, WATCH_STRING[specifier], extent=extent)
+            total = row['child_count'] if extent is None else min(row['child_count'], extent)
+            for offset in range(first, min(total, first + count)):
                 char_address = address + offset
-                raw = self.core.read(char_address, 1)
+                raw = self.core.read(char_address, 1) if address or not sdk_text else None
                 value = watch_character(raw[0], signed, radix) if raw is not None else None
                 row['children'].append(dict(index=offset, name='*' if index is None else f'[{index + offset}]',
                                             type=type_, address=char_address, value=value,
                                             available=raw is not None, child_count=0, children=[]))
         return row
 
-    def watch_utf16_property(self, expression, radix):
-        row = self.gdb_query('watch-utf16', expression=expression)
+    def watch_utf16_property(self, expression, radix, *, child_page=None, **presentation):
+        row = self.gdb_query('watch-utf16', expression=expression, sdk_context=True, **presentation)
         row['format'] = 'su'
+        requested_units = row.pop('string_units', None)
+        if child_page is not None:
+            first, count = child_page
+            if not row['available'] or (not row.get('string_address') and requested_units is None):
+                row['child_count'] = 0
+            if not 0 <= first <= row['child_count']:
+                raise ValueError(f'Unavailable property child index {first}')
         if not row['available']:
             return row
-        address, extent = row.pop('string_address'), row.pop('string_extent')
-        first = row.pop('first_index')
-        type_ = row.pop('character_type')
-        row.pop('character_signed')
+        signed = row.pop('character_signed')
         row['type'] = row['type'].replace(' *', '*').replace(' [', '[')
-        if not address:
+        if 'scalar' in row:
+            row['value'] = watch_wide_character(row.pop('scalar'), signed, radix)
+            return row
+        address, extent = row.pop('string_address'), row.pop('string_extent')
+        index = row.pop('first_index')
+        type_ = row.pop('character_type')
+        if not address and requested_units is None:
             row.update(value='<Bad Ptr>', child_count=0)
             return row
 
-        limit = address + min(400, extent) if extent is not None else address + 400
-        parts = []
-        expected = address
-        for start, block in self.core.memory_chunks(address, limit):
-            if start != expected:
-                break
-            parts.append(block)
-            expected += len(block)
-        data = b''.join(parts)
-        units = [number for number, in struct.iter_unpack('<H', data[:len(data) & ~1])]
-        if not units:
-            raise ValueError(f'No saved wide-string units at {address:#010x}')
-        terminator = units.index(0) if 0 in units else None
-        length = len(units) if terminator is None else terminator
-        text = data[:length * 2].decode('utf-16-le')
-        row['value'] = '"' + text + ('...' if terminator is None else '"')
-        for offset, number in enumerate(units[:min(row['child_count'], MAX_PROPERTY_CHILDREN)]):
-            value = f'0x{number:04X}' if radix == 16 else str(number)
-            available = not 0xd800 <= number <= 0xdfff
-            if number and available:
-                value += f" L'{chr(number)}'"
-            row['children'].append(dict(index=offset, name='*' if first is None else f'[{first + offset}]',
+        if child_page is None:
+            if row['value'] is not None:
+                return row
+            if not address:
+                row['value'] = '<Bad Ptr>'
+                return row
+            # Explicit wide previews use the contiguous saved memory window.
+            # The declared array extent still bounds the typed children below.
+            maximum_units = 200 if requested_units is None else requested_units
+            limit = min(address + maximum_units * 2, 1 << 32)
+            parts = []
+            expected = address
+            for start, block in self.core.memory_chunks(address, limit):
+                if start != expected:
+                    break
+                parts.append(block)
+                expected += len(block)
+            data = b''.join(parts)
+            if not data:
+                row['value'] = '<Bad Ptr>'
+                return row
+            units = [number for number, in struct.iter_unpack('<H', data[:len(data) & ~1])]
+            terminator = units.index(0) if 0 in units else None
+            length = len(units) if terminator is None else terminator
+            content = data[:length * 2]
+            if terminator is None and len(data) % 2 and data[-1]:
+                # The native converter sees zero padding after the saved
+                # bytes. This preview-only unit never produces a child.
+                content += data[-1:] + b'\0'
+            text = content.decode('utf-16-le', errors='replace')
+            suffix = '...' if terminator is None and requested_units is None else '"'
+            row['value'] = '"' + text + suffix
+            members = enumerate(units[:min(row['child_count'], MAX_PROPERTY_CHILDREN)])
+        else:
+            total = row['child_count'] if extent is None else min(row['child_count'], extent // 2)
+            members = []
+            for offset in range(first, min(total, first + count)):
+                raw = self.core.read(address + offset * 2, 2) if address else None
+                members.append((offset, int.from_bytes(raw, 'little') if raw is not None else None))
+        for offset, number in members:
+            available = number is not None and not 0xd800 <= number <= 0xdfff
+            value = watch_wide_character(number, signed, radix) if available else None
+            row['children'].append(dict(index=offset, name='*' if index is None else f'[{index + offset}]',
                                         type=type_, address=address + offset * 2,
-                                        value=value if available else None, available=available,
+                                        value=value, available=available,
                                         child_count=0, children=[]))
         return row
 
-    def watch_stacktrace(self, value, *, no_auto_expand=False):
+    def watch_string_page(self, expression, specifier, radix, first, count, **presentation):
+        if specifier == 'su':
+            row = self.watch_utf16_property(expression, radix, child_page=(first, count), **presentation)
+        else:
+            row = self.watch_utf8_property(expression, specifier, radix, sdk_text=True,
+                                           child_page=(first, count), **presentation)
+        return dict(count=row['child_count'], first=first, children=row['children'])
+
+    def watch_child_data(self, action, expression, options, first, count, **presentation):
+        if options.format in ('s', 's8', 'su', 'ssj', 'sej') and not presentation.get('property_path'):
+            page = self.watch_string_page(expression, options.format, presentation.get('radix', 10), first, count,
+                                          **options.evaluation())
+            if action == 'child':
+                if not page['children']:
+                    raise ValueError(f'Unavailable property child index {first}')
+                return page['children'][0]
+            return page
+        presentation.update(options.property_flags())
+        if options.raw == 1:
+            presentation.pop('raw_array', None)
+        if options.format == 'x' and not options.counted:
+            presentation['indirect_hex'] = True
+        elif options.format in WATCH_ENUM_EXTENDED and not options.counted:
+            presentation['enum_format'] = options.format
+        if action == 'children':
+            presentation['count'] = count
+        return self.gdb_query(action, expression=expression, first=first, **presentation)
+
+    def watch_stacktrace(self, value, *, no_auto_expand=False, include_address=True):
         address = value & 0xffffffff
-        text = f'0x{address:08x}'
+        text = f'0x{address:08x}' if include_address else ''
         if no_auto_expand:
             return text
         module, _ = self.module_at(address)
@@ -935,30 +1323,58 @@ class DumpView:
         function = function or self.sdk_unwind_function_name(address)
         return f"{text} {{{module['name']}!{function}}}" if function is not None else text
 
-    def value_property(self, argument, radix=10, *, sdk_text=False, no_auto_expand=False):
-        expression, specifier = watch_expression(unquote(argument), sdk_text=sdk_text)
+    def _finish_sdk_function_row(self, row, no_auto_expand):
+        reference = row.pop('sdk_function', None)
+        if reference is None or reference[0] == 0 or no_auto_expand:
+            return row
+        address, parameters = reference
+        module, _ = self.module_at(address & ~1)
+        if module is None:
+            return row
+        path, linked = self.linked_symbol_pc(module, address)
+        if linked is not None:
+            function = watch_source_function(path, linked, parameters=parameters, include_line=False)
+            if function is not None:
+                prefix = row['value'] + ' ' if row['value'] else ''
+                row['value'] = f'{prefix}{{{function}}}'
+        return row
+
+    def value_property(self, argument, radix=10, *, sdk_text=False, no_auto_expand=False,
+                       expand_memory_children=False):
+        if sdk_text:
+            expression, options = sdk_watch_expression(unquote(argument))
+        else:
+            expression, specifier = watch_expression(unquote(argument))
+            options = WatchOptions(label=specifier, format=specifier)
+        specifier = options.format
         if specifier is None:
             presentation = {'sdk_text': True} if sdk_text else {}
-            if no_auto_expand:
-                presentation['no_auto_expand'] = True
+            if no_auto_expand or options.counted:
+                presentation['no_auto_expand'] = no_auto_expand
+            presentation.update(options.property_flags())
             row = self.gdb_query('value', expression=expression, depth=1, radix=radix, **presentation)
-            reference = row.pop('sdk_function', None)
-            if reference is None or reference[0] == 0 or no_auto_expand:
-                return row
-            address, parameters = reference
-            module, _ = self.module_at(address & ~1)
-            if module is None:
-                return row
-            path, linked = self.linked_symbol_pc(module, address)
-            if linked is not None:
-                function = watch_source_function(path, linked, parameters=parameters, include_line=False)
-                if function is not None:
-                    row['value'] += f' {{{function}}}'
+            if options.label is not None:
+                row['format'] = options.label
+            return self._finish_sdk_function_row(row, no_auto_expand)
+        if specifier == 't':
+            presentation = options.evaluation()
+            if sdk_text:
+                presentation['sdk_text'] = True
+            return dict(self.gdb_query('type', expression=expression, **presentation), format=options.label)
+        if specifier in ('s', 's8', 'su') or (sdk_text and specifier in ('ssj', 'sej')):
+            if specifier == 'su':
+                row = self.watch_utf16_property(expression, radix, **options.evaluation())
+            else:
+                extra = {'no_auto_expand': no_auto_expand} if no_auto_expand else {}
+                row = self.watch_utf8_property(expression, specifier, radix, sdk_text=sdk_text,
+                                               **extra, **options.evaluation())
+            if row['format'] != 'c':
+                row['format'] = options.label
+                value = row['value']
+                if options.bare_string and value is not None and value.startswith('"'):
+                    row['value'] = value[1:-1] if value.endswith('"') else value[1:]
             return row
-        if specifier in ('s', 's8'):
-            return self.watch_utf8_property(expression, specifier, radix)
-        if specifier == 'su':
-            return self.watch_utf16_property(expression, radix)
+        include_address = not options.omit_address
         scalar = 'float' if specifier in WATCH_FLOAT else 'integer'
         if specifier in WATCH_SIGNED:
             scalar = 'signed_integer'
@@ -966,33 +1382,58 @@ class DumpView:
             scalar = 'character'
         elif specifier in WATCH_STRING:
             scalar = 'character_or_pointer'
-        presentation = {'enum_format': specifier} if sdk_text and specifier in WATCH_ENUM_FORMAT else {}
-        if sdk_text and specifier == 'x':
+        presentation = {'enum_format': specifier} if sdk_text and specifier in WATCH_ENUM_EXTENDED else {}
+        if sdk_text and specifier not in WATCH_ENUM_EXTENDED:
+            presentation['sdk_context'] = True
+        if sdk_text and (specifier in WATCH_MEMORY or specifier in WATCH_MEMORY_GROUPS):
+            scalar = 'address'
+            if expand_memory_children and not (options.counted and options.omit_address):
+                presentation.update(sdk_text=True, collect_children=True)
+        if sdk_text and specifier == 'x' and not options.counted:
             presentation['indirect_hex'] = True
+        if sdk_text and specifier in WATCH_ENUM_EXTENDED and options.omit_address:
+            presentation['omit_address'] = True
+        if sdk_text and specifier in WATCH_ENUM_EXTENDED and no_auto_expand:
+            presentation['no_auto_expand'] = True
+        presentation.update(options.evaluation())
+        if options.enum_names_only:
+            presentation['enum_names_only'] = True
         row = self.gdb_query('value', expression=expression, depth=0, radix=radix, scalar=scalar, **presentation)
-        row['format'] = specifier
-        if row.pop('indirect_formatted', False) or not row['available'] or row.pop('enum_formatted', False):
+        row['format'] = options.label
+        if row.pop('indirect_formatted', False):
+            return self._finish_sdk_function_row(row, no_auto_expand)
+        if not row['available'] or row.pop('enum_formatted', False):
             return row
         value, size, pointer = row.pop('scalar'), row.pop('byte_size'), row.pop('pointer')
         if specifier in WATCH_INTEGER:
             row['value'] = watch_integer(value, size, specifier)
             if specifier == 'hr':
-                matches = self.sdk_errors.get(value & 0xffffffff, ())
+                matches = list(self.error_table.get(value & 0xffffffff, ()))
+                supplied = {item['name'] for item in matches}
+                matches.extend(dict(name=name) for name in error_names(value) if name not in supplied)
                 if matches:
                     row['error_codes'] = matches
                     row['value'] = f"{matches[0]['name']} ({row['value']})"
         elif specifier in WATCH_FLOAT:
+            neg_zero = row.pop('float_negative_zero', False)
             if row.pop('float_bits', False):
+                special = row.pop('float_bits_special', None)
+                if special is not None:
+                    row['value'] = special
+                    return row
                 bits = (value & ((1 << (size * 8)) - 1)).to_bytes(size, 'little')
                 value, = struct.unpack({2: '<e', 4: '<f', 8: '<d'}[size], bits)
-            elif value == 0 and NEGATIVE_ZERO_LITERAL.fullmatch(expression.strip()):
+            elif value == 0 and (neg_zero or NEGATIVE_ZERO_LITERAL.fullmatch(expression.strip())):
                 # GDB can canonicalize a negated floating-point zero literal.
                 value = -0.0
             row['value'] = watch_float(value, WATCH_FLOAT[specifier], specifier)
         elif specifier == 'c':
             row['value'] = watch_character(value, row.pop('character_signed'), radix)
         elif specifier == 'stacktrace':
-            row['value'] = self.watch_stacktrace(value, no_auto_expand=no_auto_expand)
+            if include_address:
+                row['value'] = self.watch_stacktrace(value, no_auto_expand=no_auto_expand)
+            else:
+                row['value'] = self.watch_stacktrace(value, no_auto_expand=no_auto_expand, include_address=False)
         elif specifier in WATCH_STRING:
             if not pointer:
                 row['value'] = watch_character(value, row.pop('character_signed'), radix, number_only=no_auto_expand)
@@ -1008,36 +1449,50 @@ class DumpView:
                 row['child_count'] = 1
         else:
             data = b''
-            limit = value + (64 if specifier == 'ma' else 16)
-            if specifier in WATCH_MEMORY_GROUPS:
-                limit = min(limit, 1 << 32) if 0 <= value < 1 << 32 else value
+            size = 64 if specifier == 'ma' else 16
+            limit = min(value + size, 1 << 32) if 0 <= value < 1 << 32 else value
             for start, part in self.core.memory_chunks(value, limit):
                 if start != value + len(data):
                     break
                 data += part
-            if specifier in WATCH_MEMORY_GROUPS:
-                row['value'] = watch_memory_text(value, data, specifier)
-                return row
-            if len(data) != 16:
-                raise ValueError(f'No complete saved floating-point memory range at {value:#010x}')
-            layout, precision = WATCH_MEMORY[specifier]
-            numbers = ', '.join(watch_float(item, precision) for item in struct.unpack(layout, data))
-            row['value'] = f'0x{value:08X} {numbers}'
+            formatter = watch_memory_text if specifier in WATCH_MEMORY_GROUPS else watch_float_memory_text
+            row['value'] = formatter(value, data, specifier, include_address=include_address)
         return row
 
     def property_children(self, action, argument):
         fields = arguments(argument)
+        presentation = {}
+        if fields[:1] == ['--sdk-text']:
+            presentation['sdk_text'] = True
+            fields.pop(0)
+        if fields[:1] == ['--radix']:
+            if len(fields) < 2 or fields[1] not in ('10', '16'):
+                raise ValueError('--radix requires 10 or 16')
+            presentation['radix'] = int(fields[1])
+            del fields[:2]
+        if fields[:1] == ['--path']:
+            if not presentation.get('sdk_text'):
+                raise ValueError('Property paths require --sdk-text')
+            if len(fields) < 2 or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', fields[1]):
+                raise ValueError('--path requires a dot-separated list of zero-based child indices')
+            presentation['property_path'] = tuple(int(index) for index in fields[1].split('.'))
+            del fields[:2]
         if action == 'child':
             if len(fields) != 2:
-                raise ValueError('Expected var child EXPRESSION INDEX')
-            self.show_json(self.gdb_query('child', expression=fields[0], first=number(fields[1])))
-            return
-        if len(fields) not in (1, 3):
-            raise ValueError('Expected var children EXPRESSION [FIRST COUNT]')
-        first, count = map(number, fields[1:]) if len(fields) == 3 else (0, MAX_PROPERTY_CHILDREN)
-        if not 0 <= count <= MAX_PROPERTY_CHILDREN:
-            raise ValueError(f'Property queries can return up to {MAX_PROPERTY_CHILDREN} children per page')
-        self.show_json(self.gdb_query('children', expression=fields[0], first=first, count=count))
+                raise ValueError('Expected var child [--sdk-text] [--radix 10|16] [--path INDEX...] EXPRESSION INDEX')
+            first, count = number(fields[1]), 1
+        else:
+            if len(fields) not in (1, 3):
+                raise ValueError('Expected var children [--sdk-text] [--radix 10|16] [--path INDEX...] '
+                                 'EXPRESSION [FIRST COUNT]')
+            first, count = map(number, fields[1:]) if len(fields) == 3 else (0, MAX_PROPERTY_CHILDREN)
+            if not 0 <= count <= MAX_PROPERTY_CHILDREN:
+                raise ValueError(f'Property queries can return up to {MAX_PROPERTY_CHILDREN} children per page')
+        expression, options = (sdk_watch_expression(fields[0]) if presentation.get('sdk_text')
+                               else (fields[0], WatchOptions()))
+        if presentation.get('property_path') and options.format in ('t', 'stacktrace'):
+            raise ValueError('Property paths are not supported for type or stackTrace formats')
+        self.show_json(self.watch_child_data(action, expression, options, first, count, **presentation))
 
     def address(self, expression):
         try:
@@ -1063,6 +1518,10 @@ class DumpView:
             end = start + self.address(fields[2][1:])
         else:
             end = self.address(fields[2])
+        self.write_saved_range(output, start, end, replace)
+        self.show(f'Wrote {end - start} bytes to {output}')
+
+    def write_saved_range(self, output, start, end, replace):
         if not 0 <= start < end <= 1 << 32:
             raise ValueError('Invalid saved memory range')
         at = start
@@ -1082,7 +1541,37 @@ class DumpView:
                 os.replace(staged, output)
             else:
                 os.link(staged, output)
-        self.show(f'Wrote {end - start} bytes to {output}')
+
+    def saved_stack_row(self, thread):
+        base, size = thread['stack_base'], thread['stack_size']
+        top = base + size
+        regs = thread['registers']
+        sp = regs['r'][13] if regs is not None else None
+        active = None
+        if sp is not None and 0 <= base <= sp < top <= 1 << 32:
+            captured = sum(len(data) for _, data in self.core.memory_chunks(sp, top))
+            active = dict(start=sp, end=top, bytes=top - sp, captured_bytes=captured,
+                          complete=captured == top - sp)
+        return dict(thread_id=thread['uid'], name=thread['name'], stack_base=base, stack_size=size,
+                    stack_end=top, saved_sp=sp, stack_info=thread['stack'], active_stack=active)
+
+    def save_stack(self, argument, directory):
+        fields = arguments(argument)
+        replace = fields[:1] == ['--replace']
+        if replace:
+            fields.pop(0)
+        if len(fields) not in (1, 2):
+            raise ValueError('Expected thread save-stack [--replace] FILE [SELECTOR]')
+        index = self.select(self.info['threads'], fields[1], 'thread') if len(fields) == 2 else None
+        stack = self.saved_stack_row(self.attached_thread(index))
+        if stack['saved_sp'] is None:
+            raise ValueError('The thread has no saved stack pointer')
+        active = stack['active_stack']
+        if active is None:
+            raise ValueError('The saved stack pointer does not identify a nonempty declared stack range')
+        output = directory / fields[0]
+        self.write_saved_range(output, active['start'], active['end'], replace)
+        self.show(f"Wrote {active['bytes']} bytes to {output} from thread {stack['thread_id']:#010x}")
 
     def module_details(self, module):
         uid = module['uid']
@@ -1328,6 +1817,14 @@ class DumpView:
             libraries = [library for library in libraries if library['module'] == module['uid']]
         self.show_json(libraries)
 
+    def saved_stop_reason(self, record, **identity):
+        reason, detail = record['stop_reason'], record['stop_reason_detail']
+        # The stock saved Target Manager reader normalizes GPU stops for
+        # processes and threads. It supplies zero for both attributes fields.
+        properties = stop_reason_properties(reason, detail, 0, process=True)
+        self.show_json(dict(**identity, reason=reason, data=detail,
+                            attributes_recorded=False, **properties))
+
     def saved_module_metadata(self, argument, directory):
         args = arguments(argument)
         if len(args) not in (1, 2):
@@ -1433,10 +1930,15 @@ class DumpView:
             self.show(f'{prefix} {row["address"]:#010x}:\t{row["opcode"]}\t{row["operands"]}')
 
     def disassembly_stream(self, argument):
-        from core_disassembly import CodeMemory, DisassemblyStream
+        from core_disassembly import CodeMemory, DisassemblyStream, captured_nop_plan
 
         operation, *fields = arguments(argument)
         operation = operation.lower()
+        if operation == 'nop-plan' and 1 <= len(fields) <= 2:
+            address = number(fields[0])
+            count = number(fields[1]) if len(fields) == 2 else 1
+            self.show_json(captured_nop_plan(self.core, self.symbols, address, count))
+            return
         mapping_only = operation == 'open' and fields[:1] == ['--mapping-only']
         if mapping_only:
             fields = fields[1:]
@@ -1482,7 +1984,7 @@ class DumpView:
                 self.show_json(dict(address=stream.address))
                 return
         raise ValueError('Expected disassembly open [--mapping-only] [ADDRESS [arm|thumb]], read [COUNT], '
-                         'backwards COUNT, forwards COUNT or address')
+                         'backwards COUNT, forwards COUNT, address or nop-plan ADDRESS [COUNT]')
 
     def help(self, argument):
         fields = arguments(argument.lower())
@@ -1501,7 +2003,8 @@ class DumpView:
             formats = {('process', 'save-mem'): ' [--replace] FILE BEGIN [END|lSIZE]',
                        ('process', 'search-memory'): ' [-s N] [-t] [-u b|w|d|q] BEGIN END|lSIZE PATTERN...',
                        ('process', 'disassembly'): (' [open [--mapping-only] [ADDRESS [arm|thumb]] | read [COUNT] |'
-                                                    ' backwards COUNT | forwards COUNT | address]'),
+                                                    ' backwards COUNT | forwards COUNT | address |'
+                                                    ' nop-plan ADDRESS [COUNT]]'),
                        ('process', 'status'): ' [--sdk-text]',
                        ('process', 'source'): ' ADDRESS',
                        ('coredump', 'status'): ' [--sdk-text]',
@@ -1513,18 +2016,26 @@ class DumpView:
                        ('process', 'objects'): ' [COLLECTION [INDEX|id:ID|NAME]]',
                        ('process', 'heap'): (' [view|check|bins] [MSPACE_ADDRESS] |'
                                              ' --sdk-text [view|check|both] [MSPACE_ADDRESS]'),
-                       ('thread', 'select'): ' INDEX|id:ID|NAME|.|#', ('module', 'info'): ' SELECTOR ...',
+                       ('thread', 'select'): ' [--keep-sdk-frame] INDEX|id:ID|NAME|.|#',
+                       ('thread', 'stop-reason'): ' [INDEX|id:ID|NAME]',
+                       ('thread', 'wait-info'): ' [INDEX|id:ID|NAME]',
+                       ('thread', 'save-stack'): ' [--replace] FILE [INDEX|id:ID|NAME]',
+                       ('module', 'info'): ' SELECTOR ...',
+                       ('module', 'unload-symbols'): ' INDEX|id:ID|NAME',
                        ('thread', 'list'): ' [--sdk-text]', ('module', 'list'): ' [--sdk-text]',
                        ('fiber', 'info'): ' INDEX|id:ADDRESS|NAME', ('fiber', 'registers'): ' SELECTOR',
                        ('fiber', 'stack'): ' SELECTOR',
                        ('ult', 'info'): ' RUNTIME', ('ult', 'thread'): ' RUNTIME THREAD',
                        ('ult', 'fiber'): ' RUNTIME THREAD',
                        ('module', 'metadata'): ' SELECTOR [OUTPUT]', ('module', 'libraries'): ' [SELECTOR]',
-                       ('stack', 'context'): ' [--sdk-text]', ('stack', 'source'): ' [--sdk-text] [FIRST COUNT]',
-                       ('locals', 'info'): ' [DEPTH]',
-                       ('locals', 'item'): ' INDEX',
+                       ('stack', 'context'): ' [--sdk-text [sdk:INDEX]]',
+                       ('stack', 'source'): ' [--sdk-text [sdk:INDEX]] [FIRST COUNT]',
+                       ('locals', 'info'): ' [--sdk-text] [DEPTH]',
+                       ('locals', 'item'): ' [--sdk-text] INDEX',
                        ('var', 'info'): ' [--sdk-text [--no-auto-expand]] [--radix 10|16] EXPRESSION',
-                       ('var', 'children'): ' EXPRESSION [FIRST COUNT]', ('var', 'child'): ' EXPRESSION INDEX',
+                       ('var', 'children'): ' [--sdk-text] [--radix 10|16] [--path INDEX[.INDEX...]] '
+                                            'EXPRESSION [FIRST COUNT]',
+                       ('var', 'child'): ' [--sdk-text] [--radix 10|16] [--path INDEX[.INDEX...]] EXPRESSION INDEX',
                        ('stack', 'list'): ' [--sdk-text]', ('stack', 'evaluate'): ' [--sdk-text] EXPRESSION',
                        ('coredump', 'load'): ' [--hardware-id ID] FILE', ('coredump', 'target'): ' [ID]',
                        ('coredump', 'delete'): ' ID'}
@@ -1566,6 +2077,8 @@ class DumpView:
             raise ValueError('Load a coredump first')
         if action == 'load-symbols' and group in ('coredump', 'process'):
             self.load_symbols()
+        elif group == 'module' and action == 'unload-symbols':
+            self.unload_module_symbols(argument)
         elif group == 'coredump' and action == 'status':
             self.show(self.info.get('PROCESS_INFO', {}).get('path', '<unknown>'))
         elif group == 'coredump' and action == 'userdata':
@@ -1576,6 +2089,10 @@ class DumpView:
             self.saved_memory_coverage()
         elif group == 'coredump' and action == 'event-log':
             self.saved_event_log(argument, directory)
+        elif group == 'coredump' and action == 'device-owners':
+            if argument:
+                raise ValueError('Expected coredump device-owners')
+            self.show_json(saved_device_owners(self.info))
         elif (group, action) in SAVED_COLLECTIONS:
             self.saved_info(SAVED_COLLECTIONS[group, action])
         elif group == 'coredump' and action == 'applications':
@@ -1595,7 +2112,7 @@ class DumpView:
                 raise ValueError('process deadlock takes no arguments')
             self.show_json(saved_deadlocks(self.info))
         elif group == 'process' and action == 'heap':
-            from core_heap import heap_report, mspace_address
+            from core_heap import heap_report, mspace_address, stock_mspace_address
             from core_heap_text import SDK_HEAP_MODES, heap_sdk_text
 
             fields = arguments(argument)
@@ -1609,7 +2126,8 @@ class DumpView:
             if len(fields) > 1:
                 raise ValueError('Expected process heap [view|check|bins] [MSPACE_ADDRESS]'
                                  ' or process heap --sdk-text [view|check|both] [MSPACE_ADDRESS]')
-            address = mspace_address(fields[0], allow_zero=sdk_text) if fields else None
+            parse_address = stock_mspace_address if sdk_text else mspace_address
+            address = parse_address(fields[0]) if fields else None
             libraries = self.info.get('LIBRARY_INFO')
             if sdk_text:
                 self.show(heap_sdk_text(self.core, libraries, address, mode=mode).removesuffix('\n'))
@@ -1617,6 +2135,29 @@ class DumpView:
                 self.show_json(heap_report(self.core, libraries, address, check=mode == 'check', bins=mode == 'bins'))
         elif group == 'process' and action == 'status':
             self.show_json(self.info.get('PROCESS_INFO', {}))
+        elif group == 'process' and action == 'stop-reason':
+            if argument:
+                raise ValueError('Expected process stop-reason')
+            process = self.info.get('PROCESS_INFO')
+            if process is None:
+                raise ValueError('The dump did not save PROCESS_INFO')
+            self.saved_stop_reason(process, pid=process['pid'])
+        elif group == 'process' and action == 'waits':
+            if argument:
+                raise ValueError('Expected process waits')
+            report = saved_thread_waits(self.info)
+            if report['pid'] is None:
+                raise ValueError('The dump did not save PROCESS_INFO')
+            threads = [row for row in report['threads'] if row['wait_type'] or row['object_links']]
+            self.show_json(dict(report, threads=threads, count=len(threads)))
+        elif group == 'process' and action == 'stack-usage':
+            if argument:
+                raise ValueError('Expected process stack-usage')
+            process = self.info.get('PROCESS_INFO')
+            if process is None:
+                raise ValueError('The dump did not save PROCESS_INFO')
+            threads = [self.saved_stack_row(thread) for thread in self.info['threads']]
+            self.show_json(dict(pid=process['pid'], count=len(threads), threads=threads))
         elif group == 'process' and action == 'vmem':
             self.show_json([dict(address=segment.address, size=len(segment.data), flags=segment.flags,
                                  mapped_size=segment.memory_size, recorded_size=segment.file_size,
@@ -1653,11 +2194,26 @@ class DumpView:
                 self.show(f'{mark} {index}: {row["uid"]:#010x} {row["name"]} {pc:#010x} '
                           f'state={state} priority={row["priority"]} affinity={row["affinity"]:#x}')
         elif group == 'thread' and action == 'select':
-            self.select_thread(argument)
-        elif group == 'thread' and action == 'info':
-            rows = self.info['threads']
-            row = rows[self.select(rows, unquote(argument), 'thread')] if argument else self.attached_thread()
-            self.show_json(row)
+            fields = argument.split(None, 1)
+            if fields and fields[0] == '--keep-sdk-frame':
+                if len(fields) != 2:
+                    raise ValueError('Expected thread select --keep-sdk-frame SELECTOR')
+                self.select_thread(fields[1], keep_sdk_frame=True)
+            else:
+                self.select_thread(argument)
+        elif group == 'thread' and action == 'save-stack':
+            self.save_stack(argument, directory)
+        elif group == 'thread' and action in ('info', 'stop-reason', 'wait-info'):
+            index = self.select(self.info['threads'], unquote(argument), 'thread') if argument else self.thread
+            row = self.attached_thread(index)
+            if action == 'info':
+                self.show_json(row)
+            elif action == 'stop-reason':
+                self.saved_stop_reason(row, thread_id=row['uid'])
+            else:
+                report = saved_thread_waits(self.info)
+                waits = report.pop('threads')
+                self.show_json(dict(report, **waits[index]))
         elif group == 'fiber' and action in COMMANDS['fiber']:
             self.fiber(action, argument)
         elif group == 'ult' and action in COMMANDS['ult']:
@@ -1675,16 +2231,22 @@ class DumpView:
             self.stack(action, argument)
         elif group == 'locals' and action == 'list':
             self.show(self.gdb('info locals', at_frame=True))
-        elif group == 'locals' and action == 'info':
-            depth = number(argument) if argument else 1
-            if not 0 <= depth <= 3:
-                raise ValueError('Locals depth must be between 0 and 3')
-            values = self.gdb_query('locals', depth=depth)
-            self.show_json(dict(count=len(values), variables=values))
-        elif group == 'locals' and action == 'item':
-            if not argument:
-                raise ValueError('Expected locals item INDEX')
-            self.show_json(self.gdb_query('local', index=number(argument), depth=1))
+        elif group == 'locals' and action in ('info', 'item'):
+            fields = argument.split(None, 1)
+            presentation = {}
+            if fields and fields[0] == '--sdk-text':
+                argument = fields[1] if len(fields) == 2 else ''
+                presentation['sdk_text'] = True
+            if action == 'info':
+                depth = number(argument) if argument else 1
+                if not 0 <= depth <= 3:
+                    raise ValueError('Locals depth must be between 0 and 3')
+                values = self.gdb_query('locals', depth=depth, **presentation)
+                self.show_json(dict(count=len(values), variables=values))
+            else:
+                if not argument:
+                    raise ValueError('Expected locals item [--sdk-text] INDEX')
+                self.show_json(self.gdb_query('local', index=number(argument), depth=1, **presentation))
         elif group == 'var' and action == 'info':
             radix = 10
             option = argument.split(None, 1)
@@ -1709,7 +2271,10 @@ class DumpView:
         elif group == 'registers':
             self.registers(rest)
         elif group == 'var':
-            self.evaluate(rest)
+            if action == '--sdk-text':
+                self.stack('evaluate', rest)
+            else:
+                self.evaluate(rest)
         else:
             raise ValueError(f'Unknown PSP2CoreView command {group} {action}')
 
@@ -1808,19 +2373,19 @@ def main():
     parser.add_argument('--sympath', type=split_paths, default=[])
     parser.add_argument('--source-path', type=Path, action='append', default=[],
                         help='search this local directory for source files')
+    parser.add_argument('--source-map', nargs=2, action='append', default=[],
+                        metavar=('BUILD_PREFIX', 'LOCAL_DIRECTORY'),
+                        help='replace a recorded build directory prefix for local source lookup')
     parser.add_argument('--elf', type=Path, help='exact program ELF for symbols')
-    parser.add_argument('--sdk-error-table', type=Path, help='error_table.csv from the SDK for Watch hr formatting')
+    parser.add_argument('--error-table', type=Path,
+                        help='CSV with VALUE,NAME or DISPLAY_ID,VALUE,NAME for Watch hr formatting')
     parser.add_argument('-o', '--outfile', type=Path)
     parser.add_argument('-q', action='store_true', help='exit after executing the script')
     parser.add_argument('-v', '--version', action='store_true', help='print the repository revision and exit')
-    parser.add_argument('--sdk-corefile-api', type=Path, help='include this SDK DLL\'s version in --version')
     args = parser.parse_args()
     if args.hardware_id is not None and args.dumpfile is None:
         parser.error('--hardware-id requires a core dump')
-    if args.sdk_corefile_api is not None and not args.version:
-        parser.error('--sdk-corefile-api requires --version')
     if args.version:
-        sdk_version = stock_corefile_version(args.sdk_corefile_api) if args.sdk_corefile_api is not None else None
         git = shutil.which('git')
         revision = ''
         if git:
@@ -1829,8 +2394,6 @@ def main():
             if result.returncode == 0:
                 revision = result.stdout.strip()
         print(f'psp2coreview {revision or "source revision unavailable"}')
-        if sdk_version is not None:
-            print(f'psp2corefileapi Version : {sdk_version}')
         return
     with ExitStack() as stack:
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='psp2coreview-')))
@@ -1839,9 +2402,10 @@ def main():
             print(json.dumps(event), file=sys.stderr, flush=True)
 
         view = DumpView(scratch, sys.stdout, args.sympath, args.elf, mirror, args.source_path,
-                        load_event if args.progress else None, sdk_load_events=load_event if args.sdk_progress else None)
-        if args.sdk_error_table is not None:
-            view.sdk_errors = sdk_error_table(args.sdk_error_table)
+                        load_event if args.progress else None, sdk_load_events=load_event if args.sdk_progress else None,
+                        source_maps=args.source_map)
+        if args.error_table is not None:
+            view.error_table = watch_error_table(args.error_table)
         if args.dumpfile:
             view.load(args.dumpfile, args.hardware_id)
         if args.script and not view.script(args.script):

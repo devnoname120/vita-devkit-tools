@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from draw_windows import add_sdk_draw_associations
 from gpu_cpu import cpu_events
-from gpu_rzr import assemble, edit_archive, replay_list, snapshot_archive, standalone_trace
+from gpu_rzr import assemble, cg_inputs, edit_archive, replay_list, snapshot_archive, standalone_trace
 from gpu_timeline import timeline_rows
 from pmon import capture_overview, read_pmon
 from heatmap import USSE_INPUTS, export_heatmaps, tile_heatmaps
@@ -437,6 +437,55 @@ class PmonTest(unittest.TestCase):
         self.assertEqual([row[0]['association_index'] for row in (first, second)], [0, 7])
         with self.assertRaisesRegex(ValueError, 'already exists'):
             edit_archive(edited, [], set(), FILETIME_EPOCH, [one])
+
+    def test_gpu_rzr_authors_path_only_debug_associations(self):
+        sgx = struct.pack('<5I', 0x801a2b00, 12, 2, 0x801a2b07, 8)
+        path = 'C:\\work\\日本語\\missing.sdb'
+        reference = ('fragment', '3', '0x7', path)
+        inputs = cg_inputs([], [reference])
+        archive = Document(snapshot_archive(sgx, [], FILETIME_EPOCH, inputs))
+        (info, xml), = archive.cg_sources()
+        self.assertEqual(info, dict(version=2, stage='fragment', flags=3, path=path,
+                                    program_index=3, association_index=7, embedded_bytes=0))
+        self.assertEqual(xml, b'')
+        group = archive.find(CG_ASSOCIATIONS_V2, archive.find(GPU))
+        self.assertEqual(archive.read(archive.find(CG_DEBUG_DATA, group)), bytes(4))
+        with self.assertRaisesRegex(ValueError, 'Duplicate requested Cg association'):
+            cg_inputs([], [reference, reference])
+
+    def test_gpu_rzr_appends_to_legacy_cg_by_stage_and_both_guids(self):
+        sgx = struct.pack('<5I', 0x801a2b00, 12, 2, 0x801a2b07, 8)
+        store = DataStore()
+        name = 'C:\\作業\\sample.sdb'.encode() + b'\0\0'
+        xml = b'<sdb><guid src="0x76543210" bin="0x89ABCDEF"/></sdb>\r\n'
+        payload = xml + b'\0\0\0'
+        records = (store.value(CG_DESCRIPTOR_V1, struct.pack('<II', 1, 0x6e13)),
+                   store.value(CG_FILENAME, name), store.value(CG_DEBUG_DATA, payload))
+        frame = chunk(GPU_FRAME, store.value(SGX, sgx))
+        archive = Document(assemble(store, chunk(GPU, frame, chunk(CG_ASSOCIATIONS_V1, *records))))
+        extra = ('vertex', 3, 7, 'other.sdb', None)
+        guid = ('0x76543210', '0x89abcdef')
+        native_slots = {('fragment', 2): guid, ('vertex', 1): guid, ('fragment', 3): guid,
+                        ('fragment', 4): (guid[0], '0x89abcdee'), ('fragment', 5): None}
+        with patch('shader_perf.captured_native_program_guids', return_value=native_slots):
+            edited = Document(edit_archive(archive, [], set(), FILETIME_EPOCH, [extra]))
+            with self.assertRaisesRegex(ValueError, 'same stage, program and index already exists'):
+                edit_archive(archive, [], set(), FILETIME_EPOCH, [('fragment', 3, 0, 'duplicate.sdb', xml)])
+            repeated = Document(assemble(store, chunk(GPU, frame, chunk(CG_ASSOCIATIONS_V1, *records, *records))))
+            with self.assertRaisesRegex(ValueError, 'resolve to the same native slot'):
+                edit_archive(repeated, [], set(), FILETIME_EPOCH, [extra])
+        with patch('shader_perf.captured_native_program_guids', return_value={('vertex', 1): guid}):
+            with self.assertRaisesRegex(ValueError, 'Cannot resolve legacy Cg association'):
+                edit_archive(archive, [], set(), FILETIME_EPOCH, [extra])
+        self.assertEqual(edited.sgx(), sgx)
+        self.assertIsNone(edited.find(CG_ASSOCIATIONS_V1, edited.find(GPU)))
+        entries = list(edited.cg_sources())
+        self.assertEqual([(r['stage'], r['program_index'], r['association_index'], data)
+                          for r, data in entries],
+                         [('fragment', 2, 0, xml), ('fragment', 3, 0, xml), ('vertex', 3, 7, b'')])
+        group = edited.find(CG_ASSOCIATIONS_V2, edited.find(GPU))
+        leaves = list(edited.children(group))
+        self.assertEqual([edited.read(leaves[i]) for i in (1, 2, 4, 5)], [name, payload, name, payload])
 
     def test_gpu_rzr_preserves_standalone_pmon_and_relative_clocks(self):
         config, _, decoder = setup_group(0)

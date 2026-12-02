@@ -11,6 +11,7 @@ import time
 
 SCHEMA_VERSION = 2
 DISCOVERY_PROGRESS_LIMIT = 1024
+HOST_EXEC_SETTING_KEY = 'EnableHostExec'
 HARDWARE_ID = re.compile(r'[0-9a-fA-F]{32}')
 SCHEMA = (
     '''CREATE TABLE targets (
@@ -34,7 +35,7 @@ SCHEMA = (
 
 def target_registry_path():
     base = os.environ.get('XDG_CONFIG_HOME')
-    return (Path(base) if base else Path.home() / '.config') / 'psp2-tooling' / 'targets.sqlite3'
+    return (Path(base) if base else Path.home() / '.config') / 'vita-devkit-tools' / 'targets.sqlite3'
 
 
 def target_record(row):
@@ -127,6 +128,10 @@ def select_target_list(targets, selectors):
     return list(selected.values()), invalid
 
 
+class TargetSelectionError(ValueError):
+    pass
+
+
 class TargetRegistry:
     def __init__(self, registry=None):
         self.path = Path(registry) if registry is not None else target_registry_path()
@@ -169,11 +174,11 @@ class TargetRegistry:
     def current_default(db):
         return db.execute('SELECT * FROM targets WHERE is_default = 1').fetchone() if db is not None else None
 
-    def select(self, db, selector):
+    def select(self, db, selector, *, sdk_selector=False):
         if selector is None:
             target = self.current_default(db)
             if target is None:
-                raise ValueError('No default DevKit is registered')
+                raise TargetSelectionError('No default DevKit is registered')
             return target
         rows = []
         if db is not None:
@@ -181,11 +186,17 @@ class TargetRegistry:
                 target = db.execute('SELECT * FROM targets WHERE hardware_id = ?', (selector.lower(),)).fetchone()
                 if target is not None:
                     return target
-            rows = db.execute('SELECT * FROM targets WHERE name = ?', (selector,)).fetchall()
+            if sdk_selector:
+                key = match_units(selector)
+                rows = [row for row in db.execute('SELECT * FROM targets')
+                        if any(name and match_units(name) == key
+                               for name in (row['name'], target_record(row).get('cached_name')))]
+            else:
+                rows = db.execute('SELECT * FROM targets WHERE name = ?', (selector,)).fetchall()
         if len(rows) != 1:
             if rows:
-                raise ValueError(f'Target {selector!r} is ambiguous. Use its hardware ID.')
-            raise ValueError(f'Unknown registered DevKit {selector!r}')
+                raise TargetSelectionError(f'Target {selector!r} is ambiguous. Use its hardware ID.')
+            raise TargetSelectionError(f'Unknown registered DevKit {selector!r}')
         return rows[0]
 
     def get(self, selector=None):
@@ -224,16 +235,16 @@ class TargetRegistry:
             db.execute('UPDATE targets SET is_default = 1 WHERE internal_id = ?', (new['internal_id'],))
         self.emit(db, 'default_target_changed', previous=before, current=after)
 
-    def default(self, selector=None):
-        with self.open(write=selector is not None) as db:
+    def default(self, selector=None, *, sdk_selector=False):
+        with self.open(write=selector is not None and (not sdk_selector or self.path.exists())) as db:
             current = self.current_default(db)
             if selector is not None:
-                target = self.select(db, selector)
+                target = self.select(db, selector, sdk_selector=sdk_selector)
                 self.change_default(db, current, target)
                 current = self.current_default(db)
             return target_record(current)
 
-    def register(self, targets, *, make_default=False):
+    def register(self, targets, *, make_default=False, only_new=False):
         if not targets or (make_default and len(targets) != 1):
             raise ValueError('Select one DevKit when registering a default')
         with self.open(write=True) as db:
@@ -243,6 +254,8 @@ class TargetRegistry:
                 if not HARDWARE_ID.fullmatch(hardware_id):
                     raise ValueError('A DevKit hardware ID must be 32 hexadecimal digits')
                 old = db.execute('SELECT * FROM targets WHERE hardware_id = ?', (hardware_id,)).fetchone()
+                if only_new and old is not None:
+                    continue
                 name = target['name']
                 if name is None:
                     name = old['name'] if old is not None else hardware_id
@@ -283,15 +296,28 @@ class TargetRegistry:
                            else (self.select(db, selector),))
                 for target in matches:
                     selected.setdefault(target['internal_id'], target)
-            previous = self.current_default(db)
-            db.executemany('DELETE FROM targets WHERE internal_id = ?', ((key,) for key in selected))
-            if previous is not None and previous['internal_id'] in selected:
-                replacement = db.execute('SELECT * FROM targets ORDER BY hardware_id LIMIT 1').fetchone()
-                self.change_default(db, previous, replacement)
-            removed = [target_record(target) for target in selected.values()]
-            for target in removed:
-                self.emit(db, 'target_deleted', target=target)
-            return removed
+            return self._remove_targets(db, selected.values())
+
+    def unregister_target_list(self, selectors):
+        """Resolve and remove the stock prompt's selection in one transaction."""
+        with self.open(write=self.path.exists()) as db:
+            rows = db.execute('SELECT * FROM targets ORDER BY hardware_id') if db is not None else ()
+            targets, invalid = select_target_list([target_record(row) for row in rows], selectors)
+            return self._remove_targets(db, targets), invalid
+
+    def _remove_targets(self, db, selected):
+        removed = [target_record(target) for target in selected]
+        if not removed:
+            return []
+        previous = self.current_default(db)
+        db.executemany('DELETE FROM targets WHERE internal_id = ?',
+                       ((target['internal_id'],) for target in removed))
+        if previous is not None and any(target['is_default'] for target in removed):
+            replacement = db.execute('SELECT * FROM targets ORDER BY hardware_id LIMIT 1').fetchone()
+            self.change_default(db, previous, replacement)
+        for target in removed:
+            self.emit(db, 'target_deleted', target=target)
+        return removed
 
     def last_event_sequence(self):
         with self.open() as db:
@@ -327,6 +353,34 @@ class TargetRegistry:
             if self.has_discovery_progress(db):
                 return db.execute('SELECT COALESCE(MAX(sequence), 0) FROM discovery_progress').fetchone()[0]
         return 0
+
+    @staticmethod
+    def has_server_settings(db):
+        return db is not None and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_settings'").fetchone() is not None
+
+    def host_exec_enabled(self) -> bool:
+        with self.open() as db:
+            if not self.has_server_settings(db):
+                return False
+            row = db.execute('SELECT value FROM server_settings WHERE key = ?',
+                             (HOST_EXEC_SETTING_KEY,)).fetchone()
+            return row is not None and row['value'] in ('1', 'true', 'True')
+
+    def set_host_exec_enabled(self, enabled: bool) -> bool:
+        if type(enabled) is not bool:
+            raise ValueError('Expected a boolean EnableHostExec setting')
+        with self.open(write=True) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS server_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )''')
+            db.execute(
+                'INSERT INTO server_settings (key, value) VALUES (?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                (HOST_EXEC_SETTING_KEY, '1' if enabled else '0'),
+            )
+        return enabled
 
     def discovery_progress_events(self, after):
         with self.open() as db:

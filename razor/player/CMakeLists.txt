@@ -26,6 +26,6 @@ target_compile_options(psp2_replay_player PRIVATE -Wall -Wextra)
 # vita-elf-create appends SCE module and import tables to the executable segment.
 target_link_options(psp2_replay_player PRIVATE -Wl,--defsym=__sce_headroom=0x1000)
 target_link_libraries(psp2_replay_player "${REPLAY_STUB}" "${HUD_STUB}"
-  SceGxm_stub SceLibKernel_stub SceDeci4pUserp_stub SceSysmodule_stub
+  SceGxm_stub SceLibKernel_stub SceDeci4pUserp_stub SceSysmodule_stub SceIofilemgr_stub
   ScePower_stub SceRazorCapture_stub_weak)
 vita_create_self(psp2_replay_player.self psp2_replay_player UNSAFE)

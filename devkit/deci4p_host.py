@@ -65,11 +65,13 @@ from event_host import HostFileEvents
 from pamp_wire import PROTOCOL as PROTOCOL_PAMP, trace_notice, unpack_packet as unpack_pamp_packet
 from process_snapshot import PROCESS_LIST_REQUEST, parse_processes
 from title_lifecycle import (INSTALLED_APP_OPCODES, LIVE_AREA, MODULE_COMMANDS, SAVE_DATA, TITLE_ID, TOOLS,
-                             TitleOperations, module_notice, process_load_info, process_notice, request_payload,
-                             validate_load_thread_overrides)
+                             TitleOperations, loadp_is_title, module_notice, process_load_info, process_notice,
+                             request_payload, validate_load_thread_overrides)
 from tm_network import (MANAGEMENT_NODE, NetworkLink, PORT as NETWORK_PORT, POWER_COMPLETE, POWER_STARTED,
-                        SYSTEM_ERROR_NOTICE, TSMP, power_notification, system_error_notification)
+                        SYSTEM_ERROR_NOTICE, TSMP, custom_protocol_callback, power_notification,
+                        system_error_notification)
 from tm_targets import TargetRegistry
+from tmcp_host_exec import PROTOCOL_TMCP, TmcpServer
 
 NODE_PC = 0x4000
 NODE_CP = 0x6000
@@ -120,13 +122,14 @@ class Deci4pStream:
         event_channel = {'console_output': 'console', 'console_cache_updated': 'cache',
                          'console_cache_cleared': 'cache', 'target_busy': 'operations',
                          'target_idle': 'operations', 'file_serving_root_changed': 'file-serving',
-                         'file_serving_case_changed': 'file-serving'}.get(kind)
+                         'file_serving_case_changed': 'file-serving',
+                         'custom_protocol_callback': 'monitor'}.get(kind)
         if kind.startswith('target_operation_'):
             event_channel = 'operations'
         if event_channel is None and kind != 'load_reply':
             event_channel = EVENT_PROTOCOLS.get(event.get('protocol'))
         for_run = event_channel in ('console', 'loading', 'debug') or kind == 'target_system_error'
-        event_log = None if event_channel == PA_EVENTS else self.events
+        event_log = None if event_channel in (PA_EVENTS, 'monitor') else self.events
         listeners = [queue for channel, queue in self.subscribers.values() if len(queue) <= EVENT_QUEUE_LIMIT
                      and (channel == event_channel or event_channel != PA_EVENTS
                           and (channel == 'monitor' or channel == 'run' and for_run))]
@@ -1068,24 +1071,21 @@ def loadp_string(text):
     return struct.pack('<I', len(raw)) + raw.ljust((len(raw) + 3) & ~3, b'\0')
 
 
-def loadp_is_title(text):
-    return len(text) == 9 and text.isalnum() and text == text.upper()
-
-
 def loadp_app_options(working_directory=None, mapping_file=None):
     # PSP2TM 1401140F0 writes the mapping file first, then the app0
     # directory. 1400DBEC0 appends this whole record to the LOADP request.
-    if mapping_file is not None:
-        if (not isinstance(mapping_file, str) or not mapping_file.startswith(('host0:', 'sd0:'))
-                or not mapping_file.partition(':')[2].strip('/\\')):
-            raise ValueError('Mapping file must name a file on host0: or sd0:')
+    # The SDK client supplies host0: for unqualified option paths.
     paths = []
     for value, label in ((mapping_file, 'Mapping file'), (working_directory, 'Working directory')):
         raw = b''
-        if value is not None:
-            if (not isinstance(value, str) or '\0' in value or ':' not in value
-                    or not value.partition(':')[0]):
+        if value not in (None, ''):
+            if not isinstance(value, str) or '\0' in value or value.startswith(':'):
                 raise ValueError(f'{label} must be a Vita device path')
+            if ':' not in value:
+                value = 'host0:' + value
+            if label == 'Mapping file' and (not value.startswith(('host0:', 'sd0:'))
+                                            or not value.partition(':')[2].strip('/\\')):
+                raise ValueError('Mapping file must name a file on host0: or sd0:')
             raw = value.encode('utf-8', 'surrogateescape')
             if len(raw) >= LOADP_OPT_PATH_SIZE:
                 raise ValueError(f'{label} must be shorter than {LOADP_OPT_PATH_SIZE} UTF-8 bytes')
@@ -1131,8 +1131,8 @@ def loadp_title(opcode, title):
 
 
 def loadp_launch(target, arguments, appmgr, *, suspended=False, working_directory=None, mapping_file=None,
-                 priority=None, stack_size=None):
-    title = loadp_is_title(target)
+                 priority=None, stack_size=None, raw_path=False):
+    title = not raw_path and loadp_is_title(target)
     if title:
         if suspended:
             raise ValueError('Starting suspended requires a SELF path')
@@ -1185,7 +1185,8 @@ def loadp_command(operation, arguments, *, options=None):
         if operation not in ('launch', 'spawn', 'launch-suspended', 'spawn-suspended') or not arguments:
             raise ValueError('Process options require an AppMgr or bare SELF launch')
         if (not isinstance(options, dict) or set(options) - {'working_directory', 'mapping_file',
-                                                             'priority', 'stack_size'}
+                                                             'priority', 'stack_size', 'raw_path'}
+                or ('raw_path' in options and type(options['raw_path']) is not bool)
                 or any(not isinstance(options[path], str)
                        for path in ('working_directory', 'mapping_file') if path in options)):
             raise ValueError('Invalid SELF launch options')
@@ -2000,6 +2001,9 @@ class TargetManager:
         self.disconnecting_units = set()
         self.wait_for_ready = getattr(args, 'wait_for_ready', False)
         self.cp_console = None
+        self.cp_status = None
+        self.cp_tmcp_active = False
+        self.tmcp_node = None
         self.ctrlp = CtrlpClient(self.sender(PROTOCOL_CTRLP), stream.note)
         self.loadp = LoadpClient(self.sender(PROTOCOL_LOADP), stream.note)
         self.title_operations = TitleOperations(self.loadp, stream.emit)
@@ -2011,15 +2015,22 @@ class TargetManager:
         self.dbgp_pipe.when_idle = self.release_dbgp_pipe
         self.ctrlp_pipe = PipeServer(PROTOCOL_CTRLP, self.sender(PROTOCOL_CTRLP), stream.note)
         self.tty_input_pipe = ConsoleInputPipe(self.send_console_input, stream.note, self.echo_console_input)
+        tmcp_registry = getattr(args, 'tmcp_registry', None)
+        if tmcp_registry is None and getattr(args, 'registry', None) is not None:
+            tmcp_registry = TargetRegistry(args.registry)
+        drfp = DrfpServer(args.host0, self.sender(PROTOCOL_DRFP), stream.note,
+                          stream.emit if getattr(stream, 'events', None) is not None else None)
+        self.tmcp = TmcpServer(lambda: drfp.root, self.send_tmcp, stream.note, registry=tmcp_registry)
         self.servers = {
-            PROTOCOL_DRFP: DrfpServer(args.host0, self.sender(PROTOCOL_DRFP), stream.note,
-                                      stream.emit if getattr(stream, 'events', None) is not None else None),
+            PROTOCOL_DRFP: drfp,
             PROTOCOL_CTRLP: self.ctrlp,
             PROTOCOL_LOADP: self.loadp,
             PROTOCOL_DBGP: self.dbgp,
+            PROTOCOL_TMCP: self.tmcp,
         }
         tty_log = getattr(args, 'tty_log', None)
         self.console_cache = ConsoleCache(stream.emit, getattr(stream, 'console_processes', None))
+        self.console_cache.resize(getattr(args, 'console_cache_size', 0))
         console_log_dir = getattr(args, 'console_log_dir', None)
         for port in range(TTYP_PORTS):
             channel_log = None
@@ -2029,6 +2040,7 @@ class TargetManager:
             self.servers[PROTOCOL_TTYP + port] = TtyServer(port, tty_log, stream.note, self.console_cache, channel_log)
         # Protocols the Vita announced, with their last 2/1 status.
         self.announced = {}
+        self.custom_protocols = set()
         self.release_at = None
         # --launch: asked once, LAUNCH_AFTER seconds after LOADP opens.
         self.launch = list(getattr(args, 'launch', None) or [])
@@ -2041,7 +2053,9 @@ class TargetManager:
     def next_timeout(self):
         """Seconds until a timed press has to be released or --launch is due, or None."""
         cp_retry = self.cp_console.retry_at if self.cp_console is not None else None
-        due = [at for at in (self.release_at, self.launch_at, self.connect_due(), self.console_refresh_due(), cp_retry)
+        tmcp_poll = time.monotonic() + 0.05 if self.tmcp.has_active_processes() else None
+        due = [at for at in (self.release_at, self.launch_at, self.connect_due(),
+                             self.console_refresh_due(), cp_retry, tmcp_poll)
                if at is not None]
         if not due:
             return None
@@ -2051,6 +2065,7 @@ class TargetManager:
         return None if self.answered or self.connect_at is None else self.connect_at + CONNECT_RETRY
 
     def run_timers(self):
+        self.tmcp.poll()
         due = self.connect_due()
         if due is not None and time.monotonic() >= due:
             self.stream.note(f'DCMP: no answer {CONNECT_RETRY:g} s after the connect, connecting again')
@@ -2097,13 +2112,15 @@ class TargetManager:
         if not word or word[0].startswith('#'):
             return ''
         try:
-            if word in (['target-session'], ['target-session', 'details']):
+            if word in (['target-session'], ['target-session', 'details'], ['target-session', 'transport']):
                 link = self.stream.sock
                 session = link.session_info() if isinstance(link, NetworkLink) else None
-                if session is not None and len(word) == 2:
+                if session is not None and word[-1] == 'details':
                     files = self.servers[PROTOCOL_DRFP]
                     session.update(file_serving_root=str(files.root), case_sensitive_file_serving=files.case_sensitive,
                                    console_cache_size=self.console_cache.packets.maxlen)
+                if session is not None and word[-1] == 'transport':
+                    session.update(owner_peer=link.socket.getsockname()[:2], relay_endpoint=link.socket.getpeername()[:2])
                 return 'ok ' + json.dumps(session)
             if word == ['target-busy']:
                 return 'ok ' + json.dumps(dict(queue='title', busy=self.title_operations.busy))
@@ -2183,6 +2200,15 @@ class TargetManager:
                         files.case_sensitive = setting
                         self.stream.emit(dict(kind='file_serving_case_changed', case_sensitive=setting))
                 return 'ok ' + next(name for name, value in modes.items() if value is files.case_sensitive)
+            if word[0] == 'hostexec':
+                if len(word) > 2:
+                    raise ValueError('Expected hostexec [enable|disable]')
+                if len(word) == 2:
+                    mode = word[1].lower()
+                    if mode not in ('enable', 'disable'):
+                        raise ValueError('Expected hostexec [enable|disable]')
+                    self.tmcp.set_enabled(mode == 'enable')
+                return 'ok ' + ('enabled' if self.tmcp.is_enabled() else 'disabled')
             if word[0] == 'cache-size' and len(word) in (1, 2):
                 if len(word) == 2:
                     self.console_cache.resize(int(word[1], 0))
@@ -2342,6 +2368,7 @@ class TargetManager:
         return ('error commands: buttons BUTTONS | press BUTTONS [SECONDS] | release | '
                 'pad BUTTONS LX LY RX RY | playpad PORT BUTTONS LX LY RX RY | '
                 'playpress BUTTONS | playstop | touch X Y [FORCE] | untouch | status | '
+                'hostexec [enable|disable] | '
                 'launch PATH_OR_TITLEID [ARG...] | spawn PATH [ARG...] | connect | echo HEX | '
                 'kill PID_OR_TITLEID | launchstatus | pdump PID [full|mini] | pdumpstatus | '
                 'moduleload PID PATH | '
@@ -2390,10 +2417,23 @@ class TargetManager:
             # PCH-2000.
             self.dcmp(0, 4, struct.pack('<I', protocol))
             self.announced[protocol] = status | 2
+        self.custom_protocols.add(protocol)
         return server
 
     def sender(self, protocol):
         return lambda payload: self.stream.send(NODE_PC, self.vita_node, protocol, payload)
+
+    def send_tmcp(self, payload):
+        if self.cp_tmcp_active and self.cp_status is not None:
+            self.stream.record('>>', NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, payload)
+            self.cp_status.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP, payload))
+            return
+        node = self.tmcp_node
+        if node is None:
+            link = self.stream.sock
+            if isinstance(link, NetworkLink) and PROTOCOL_TMCP in link.routes:
+                node = link.routes[PROTOCOL_TMCP][0] & 0xffff
+        self.stream.send(NODE_PC, node or self.vita_node, PROTOCOL_TMCP, payload)
 
     def send_console_input(self, payload):
         if self.cp_console is not None:
@@ -2473,6 +2513,14 @@ class TargetManager:
         self.dcmp(0, 0)
 
     def receive(self, src, dst, protocol, reserved, payload):
+        if protocol == PROTOCOL_DCMP or (protocol in self.custom_protocols and self.stream.subscribers):
+            if callback := custom_protocol_callback(self.custom_protocols, src, protocol, payload):
+                self.stream.emit(callback)
+                if callback['callback'] == 'OnStatusForceUnregistered':
+                    revoked = callback['protocol']
+                    self.custom_protocols.discard(revoked)
+                    if isinstance(self.stream.sock, NetworkLink):
+                        self.stream.sock.registered_protocols.discard(revoked)
         if protocol == PROTOCOL_DCMP:
             self.receive_dcmp(src, payload)
             return
@@ -2497,6 +2545,8 @@ class TargetManager:
                 and len(payload) >= TTYP_HEADER and payload[2] == TTYP_ACK):
             self.tty_input_pipe.receive(payload)
             return
+        if protocol == PROTOCOL_TMCP and src >= NODE_VITA_SDIO:
+            self.tmcp_node = src
         server = self.servers.get(protocol)
         if server is None:
             if console_channel(protocol) is not None and (event := packet_event('<<', protocol, payload)) is not None:
@@ -2518,7 +2568,10 @@ class TargetManager:
         if len(payload) < 4:
             return
         kind, code = payload[0], payload[1]
-        if (kind, code) == (2, 1) and len(payload) >= 0x18:
+        if (kind, code) == (2, 0):
+            if len(payload) < 5 or payload[4] == 0:
+                self.tmcp.reset()
+        elif (kind, code) == (2, 1) and len(payload) >= 0x18:
             protocol, version, limit, node = struct.unpack_from('<IIIH', payload, 0x04)
             status = payload[0x14]
             self.announced[protocol] = status
@@ -2527,11 +2580,22 @@ class TargetManager:
             if src >= NODE_VITA_SDIO and src not in self.vita_managers:
                 self.vita_managers.add(src)
                 self.dcmp(0, 0)
+            if protocol == PROTOCOL_TMCP and status & 1:
+                if node >= NODE_VITA_SDIO:
+                    self.tmcp_node = node
+                elif src >= NODE_VITA_SDIO:
+                    self.tmcp_node = src
             # Registered and not yet open: open the protocols this host serves.
             # The Vita sends nothing back for an open.
             cp_owned = self.cp_console is not None and console_channel(protocol) is not None
             if protocol in self.servers and status & 1 and not status & 2 and not cp_owned:
-                self.dcmp(0, 4, struct.pack('<I', protocol))
+                if protocol == PROTOCOL_TMCP and node == NODE_VITA_SDIO and self.vita_node != NODE_VITA_SDIO:
+                    self.stream.send(NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP,
+                                     struct.pack('<BBHI', 0, 4, 0, protocol))
+                else:
+                    self.dcmp(0, 4, struct.pack('<I', protocol))
+            if protocol == PROTOCOL_TMCP:
+                self.tmcp.on_protocol_status(status)
             if protocol == PROTOCOL_LOADP and status & 1:
                 # Open now either way; the Vita confirms no 0/4.
                 self.loadp.opened()
@@ -2545,6 +2609,7 @@ class TargetManager:
             protocol, alias = struct.unpack_from('<II', payload, 0x04)
             self.stream.note(f'DCMP {src:#06x} protocol {protocol:#x} alias {alias:#x}')
         elif (kind, code) == (2, 5) and src == NODE_PC:
+            self.custom_protocols.clear()
             link = self.stream.sock
             if isinstance(link, NetworkLink):
                 # The relay uses this notice for both session and protocol
@@ -2584,9 +2649,13 @@ class TargetManager:
                     else:
                         self.dcmp(0, disconnect_kind)
         elif kind == 3 and len(payload) >= 0x14:
-            _, _, _, protocol, _ = HEADER.unpack_from(payload, 0x04)
+            word, _, _, protocol, _ = HEADER.unpack_from(payload, 0x04)
             reason = {2: 'no such protocol', 3: 'receiver overflow'}.get(code, f'code {code}')
             self.stream.note(f'DCMP {src:#06x} {reason}: protocol {protocol:#x}')
+            if code == 2 and protocol == PROTOCOL_TMCP:
+                orig_len = word & 0xffffff
+                orig_end = 0x04 + orig_len if HEADER.size <= orig_len <= len(payload) - 4 else len(payload)
+                self.tmcp.on_no_protocol(payload[0x14:orig_end])
 
     def close(self):
         self.title_operations.pending.clear()
@@ -2624,13 +2693,22 @@ class UsbLink:
         if device is None:
             raise RuntimeError(
                 f'no {USB_VENDOR:04x}:{product:04x} on this machine')
+        # A SET_CONFIGURATION resets the endpoints: retail's dbgusb then never sees the
+        # OUT transfers that follow. Only configure a device that is not configured yet.
+        try:
+            configuration = device.get_active_configuration()
+        except usb.core.USBError:
+            device.set_configuration()
+            configuration = device.get_active_configuration()
         # DECI4p is the vendor interface: on retail other plugins' USB functions can share the
         # device ahead of it (udcd_uvc's video interfaces), and their kernel drivers stay bound.
-        configuration = device.get_active_configuration()
         interface = (usb.util.find_descriptor(configuration, bInterfaceClass=0xff) or
                      configuration[(0, 0)])
-        if device.is_kernel_driver_active(interface.bInterfaceNumber):
-            device.detach_kernel_driver(interface.bInterfaceNumber)
+        try:
+            if device.is_kernel_driver_active(interface.bInterfaceNumber):
+                device.detach_kernel_driver(interface.bInterfaceNumber)
+        except (NotImplementedError, usb.core.USBError):
+            pass
 
         def endpoint(direction):
             return usb.util.find_descriptor(interface, custom_match=lambda e: (
@@ -2726,8 +2804,11 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
     clients = {}    # control client -> incomplete command line
     pipes = {}      # control client -> PipeServer, once it asked for "pipe PROTOCOL"
     histories = {}  # send retained console packets before that subscriber's live queue
+    lifecycle_observers = set()
     cp_stream = Deci4pStream(None, None)
     release_client = None
+    if cp_status is not None and manager.cp_status is None:
+        manager.cp_status = cp_status
 
     def disconnect_client(client):
         nonlocal release_client
@@ -2735,13 +2816,17 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
             release_client = None
         del clients[client]
         stream.subscribers.pop(client, None)
+        lifecycle_observers.discard(client)
         histories.pop(client, None)
         if pipe := pipes.pop(client, None):
             pipe.detach()
         client.close()
 
     def release_busy():
-        return (len(clients) != 1 or manager.title_operations.busy or manager.loadp.waiting is not None
+        # A lifecycle observer opts in to finishing its local event stream
+        # while its independently selected relay observer receives the release.
+        active = clients.keys() - lifecycle_observers
+        return (len(active) != 1 or manager.title_operations.busy or manager.loadp.waiting is not None
                 or manager.loadp.queue or manager.dbgp.job is not None or manager.launch
                 or manager.release_at is not None)
 
@@ -2778,6 +2863,10 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                     manager.cp_console = cp_console = None
                 else:
                     stream.note('CP title status link closed')
+                if manager.cp_tmcp_active:
+                    manager.tmcp.reset()
+                manager.cp_tmcp_active = False
+                manager.cp_status = None
                 cp_status = None
             else:
                 for packet in cp_stream.packets(data):
@@ -2790,6 +2879,31 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                             stream.note(f'CP DCMP title status {src:#06x}: {payload.hex(" ")}')
                         if cp_console is not None:
                             cp_console.receive_dcmp(src, payload)
+                        if (len(payload) >= 0x18 and payload[:2] == b'\x02\x01'
+                                and struct.unpack_from('<I', payload, 4)[0] == PROTOCOL_TMCP):
+                            status = payload[0x14]
+                            manager.announced[PROTOCOL_TMCP] = status
+                            manager.cp_tmcp_active = True
+                            manager.tmcp_node = NODE_VITA_SDIO
+                            if status & 1 and not status & 2:
+                                open_body = struct.pack('<BBHI', 0, 4, 0, PROTOCOL_TMCP)
+                                stream.record('>>', NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body)
+                                cp_status.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body))
+                            manager.tmcp.on_protocol_status(status)
+                        elif len(payload) >= 4 and payload[:2] == b'\x02\x00':
+                            if len(payload) < 5 or payload[4] == 0:
+                                manager.tmcp.reset()
+                        elif len(payload) >= 0x14 and payload[:2] == b'\x03\x02':
+                            word, _, _, bounced_proto, _ = HEADER.unpack_from(payload, 0x04)
+                            if bounced_proto == PROTOCOL_TMCP:
+                                orig_len = word & 0xffffff
+                                orig_end = 0x04 + orig_len if HEADER.size <= orig_len <= len(payload) - 4 else len(payload)
+                                manager.tmcp.on_no_protocol(payload[0x14:orig_end])
+                    elif protocol == PROTOCOL_TMCP and src >= NODE_VITA_SDIO:
+                        stream.record('<<', src, dst, protocol, payload)
+                        manager.cp_tmcp_active = True
+                        manager.tmcp_node = src
+                        manager.receive(*packet)
                     elif cp_console is not None and console_channel(protocol) is not None:
                         stream.record('<<', src, dst, protocol, payload)
                         manager.receive(*packet)
@@ -2848,6 +2962,9 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                 elif words == ['release-session']:
                     reply = 'error session release requires the dedicated prepared connection'
                 elif words and words[0] == 'events':
+                    lifecycle = words[1:2] == ['monitor'] and words[-1] == 'lifecycle'
+                    if lifecycle:
+                        words = words[:-1]
                     event_viewer = words == ['events', 'monitor', 'event-viewer']
                     if len(words) == 4 and words[1:3] == ['console', 'from'] and not data:
                         try:
@@ -2877,6 +2994,8 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                             else:
                                 queue.extend(root)
                         stream.subscribers[client] = (words[1], queue)
+                        if lifecycle:
+                            lifecycle_observers.add(client)
                         break
                     else:
                         reply = 'error expected events ' + '|'.join(EVENT_CHANNELS) + ' on a dedicated connection'
@@ -2961,6 +3080,7 @@ def run_link(link, control, args, log, opened, transport='usb', cp_status=None):
     manager = TargetManager(stream, args, args.vita_node)
     cp_console = CpConsole(cp_status, stream) if getattr(args, 'cp_console', False) else None
     manager.cp_console = cp_console
+    manager.cp_status = cp_status
     stream.note(opened)
     stream.emit(dict(kind='target_connected', transport=transport, node=args.vita_node,
                      utc_us=time.time_ns() // 1000))
@@ -3061,7 +3181,8 @@ def main():
     transport.add_argument('--target', nargs='?', const='', metavar='NAME_OR_HWID',
                            help='connect to a registered DevKit (omit the value for the default)')
     parser.add_argument('--force-connect', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('--registry', type=Path, help='DevKit registry to use with --target')
+    parser.add_argument('--registry', type=Path,
+                        help='DevKit registry to use with --target and persisted server settings')
     parser.add_argument('--network-port', type=int, help='override the SDK host port')
     parser.add_argument('--network-timeout', type=float, default=5.0)
     parser.add_argument('--unit', type=lambda value: int(value, 0),
@@ -3071,6 +3192,8 @@ def main():
     parser.add_argument('--log-name', default='deci4p.log',
                         help='file name of the packet log (default deci4p.log)')
     parser.add_argument('--console-log-dir', type=Path, help='also save a separate log for each TTYP channel')
+    parser.add_argument('--console-cache-size', type=lambda value: int(value, 0), default=0,
+                        metavar='COUNT', help='retain up to COUNT native console packets from startup')
     parser.add_argument('--console-log-mode', choices=('fixed', 'process', 'both'), default='fixed',
                         help='choose fixed channel logs, per-PID logs, or both')
     parser.add_argument('--console-processes', choices=('all', 'known', 'games'),
@@ -3103,6 +3226,8 @@ def main():
                         help='destination node for packets to the Vita (default 0xA000 with '
                              '--cp-usb, 0xA100 with --usb, and the advertised LOADP node on TCP)')
     args = parser.parse_args()
+    if not 0 <= args.console_cache_size <= 0xffffffff:
+        parser.error('Console cache size must be an unsigned packet count')
     if args.console_log_mib < 0 or args.console_log_keep < 1:
         parser.error('Console rotation size must be nonnegative and retention must be positive')
     if args.console_log_mib and args.console_log_dir is None:
@@ -3123,9 +3248,11 @@ def main():
         parser.error('--allow-control-release requires --target and --control')
     if args.target is not None:
         try:
-            registered = TargetRegistry(args.registry).get(args.target or None)
+            tmcp_registry = TargetRegistry(args.registry)
+            registered = tmcp_registry.get(args.target or None)
         except (ValueError, OSError, sqlite3.Error) as error:
             parser.error(str(error))
+        args.tmcp_registry = tmcp_registry
         args.network = registered['host']
         args.registered_hardware_id = registered['hardware_id']
         if args.network_port is None:

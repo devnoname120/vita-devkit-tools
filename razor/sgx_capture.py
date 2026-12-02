@@ -13,6 +13,7 @@ from collections import Counter
 import csv
 import hashlib
 from io import BytesIO
+from itertools import groupby
 import json
 from pathlib import Path
 import struct
@@ -29,11 +30,16 @@ from sgx_tables import (SDK_COLOR_SURFACE_FIELDS, SDK_DEPTH_SURFACE_FIELDS, SDK_
                         sdk_depth_surface_rows, sdk_texture_resource_rows, surface_rows, texture_rows, vdm_rows,
                         write_sdk_texture_browser_csv, write_table)
 from sgx_yuv import csc_matrix
+from shader_diagnostics import ShaderDiagnostic
 from usse import analyze as analyze_usse
 
 
 class FormatError(ValueError):
     """Invalid container or declared extent."""
+
+
+class GxpFormatError(ShaderDiagnostic, FormatError):
+    """Invalid GXP data or declared extent."""
 
 
 class MissingMemory(ValueError):
@@ -64,6 +70,8 @@ TYPES = dict(enumerate(('f32', 'f16', 'c10', 'u32', 's32', 'u16', 's16',
 PRIMITIVES = {0: 'triangles', 1: 'lines', 2: 'points', 3: 'triangle_strip',
               4: 'triangle_fan', 5: 'triangle_edges'}
 EXTRACTABLE_RESOURCES = ('uniform_binding', 'buffer_binding', 'color_surface', *DEPTH_RESOURCES)
+SALVAGE_JOB_STARTS = (3, 5, 0x15)
+SALVAGE_SURFACE_SECTIONS = (5, 0x0b, 0x14, 0x15, 0x1b, 0x1c, 0x1d, 0x1f)
 USER_MARKERS = {
     0xc0debf00: ('push', 'immediate'), 0xc0debf01: ('pop', 'immediate'),
     0xc0debf02: ('set', 'immediate'), 0xc0debf05: ('push', 'deferred'),
@@ -246,15 +254,19 @@ class Memory:
             size -= count
         return b''.join(pieces)
 
-    def cpu_address(self, gpu_address, size=1):
+    def gpu_mapping(self, gpu_address):
+        """Return the translated CPU address and bytes remaining in its mapping."""
         matches = [(cpu + gpu_address - gpu, gpu + count - gpu_address)
                    for gpu, cpu, count in self.mappings if gpu <= gpu_address < gpu + count]
         if not matches:
             raise MissingMemory(f'GPU address {gpu_address:#010x} has no captured mapping')
         if len({cpu for cpu, _ in matches}) != 1:
             raise MissingMemory(f'GPU address {gpu_address:#010x} has ambiguous mappings')
-        cpu = matches[0][0]
-        if size > max(count for _, count in matches):
+        return matches[0][0], max(count for _, count in matches)
+
+    def cpu_address(self, gpu_address, size=1):
+        cpu, available = self.gpu_mapping(gpu_address)
+        if size > available:
             raise MissingMemory(f'GPU extent crosses mapping boundary at {gpu_address:#010x}')
         return cpu
 
@@ -589,11 +601,13 @@ def inspect_draw_state(memory, vdm, pages=(), fragment_registers=None, vertex_re
 
 
 def gxp_size(header, limit, location=''):
-    if len(header) < 0x94 or header[:4] != b'GXP\0':
-        raise FormatError(f'Missing or truncated GXP header{location}')
+    if len(header) >= 4 and header[:4] != b'GXP\0':
+        raise GxpFormatError('invalid_gxp_buffer', location=location)
+    if len(header) < 0x94:
+        raise GxpFormatError('truncated_gxp_header', location=location)
     size = struct.unpack_from('<I', header, 8)[0]
     if not 0x94 <= size <= limit:
-        raise FormatError(f'Invalid GXP length {size}{location}')
+        raise GxpFormatError('invalid_gxp_length', location=location, size=size)
     return size
 
 
@@ -606,19 +620,19 @@ def inspect_gxp(blob, location=''):
     parameter_count = struct.unpack_from('<I', header, 0x24)[0]
     parameter_offset = 0x28 + struct.unpack_from('<I', header, 0x28)[0]
     if parameter_count and (parameter_offset < 0x94 or parameter_offset + parameter_count * 16 > size):
-        raise FormatError(f'GXP parameter table exceeds program{location}')
+        raise GxpFormatError('invalid_gxp_parameters', location=location)
     code = {}
     for label, count_offset, relative_offset in (('primary', 0x3c, 0x40), ('secondary', 0x44, 0x48)):
         count = struct.unpack_from('<I', header, count_offset)[0]
         offset = relative_offset + struct.unpack_from('<I', header, relative_offset)[0]
         if count and (offset < 0x94 or offset + count * 8 > size):
-            raise FormatError(f'GXP {label} instruction range exceeds program{location}')
+            raise GxpFormatError(f'invalid_gxp_{label}_range', location=location)
         analysis = analyze_usse(blob[offset:offset + count * 8])
         code[label] = dict(instructions=count, offset=offset, bytes=count * 8, **analysis)
     try:
         samplers = dependent_sampler_registers(blob)
-    except ValueError as error:
-        raise FormatError(f'{error}{location}') from error
+    except ShaderDiagnostic as error:
+        raise GxpFormatError(error.kind, location=location, **error.fields) from error
     result = dict(size=size, sha256=hashlib.sha256(blob).hexdigest(),
                   stage='fragment' if flags & 1 else 'vertex', flags=hex32(flags),
                   parallel_mode=not bool(flags & 2),
@@ -642,7 +656,7 @@ def decode_gxp(memory, program, file_bytes):
     result = inspect_gxp(blob, location)
     fields = ('primary_registers', 'secondary_registers', 'temporary_registers', 'parameter_count')
     if any(result[field] != program[field] for field in fields):
-        raise FormatError(f'GXP fields disagree with native program metadata{location}')
+        raise GxpFormatError('gxp_metadata_mismatch', location=location)
     return result, blob
 
 
@@ -669,13 +683,38 @@ def matches_replay_draws(draws, counts, native_counts=None):
     return terminal == {scene: count - 1 for scene, count in counts.items()}
 
 
+def native_frame(scene):
+    streams = scene['streams']
+    return streams[0]['frame'] if streams else scene['frame']
+
+
+def select_native_frame(scenes, frame):
+    if not isinstance(frame, int) or not 0 <= frame <= 0xffffffff:
+        raise ValueError('Native frame must fit an unsigned 32-bit field')
+    available = []
+    selected = None
+    for identifier, group in groupby(scenes, native_frame):
+        available.append(identifier)
+        if identifier == frame:
+            if selected is not None:
+                raise ValueError(f'Native frame {frame} occurs in multiple frame groups')
+            selected = list(group)
+    if selected is None:
+        values = ', '.join(str(identifier) for identifier in dict.fromkeys(available))
+        raise ValueError(f'Native frame {frame} is not captured (available: {values or "none"})')
+    return selected
+
+
 class Capture:
-    def __init__(self, data, vdm_limit=65536, *, allow_missing_file_footer=False):
+    def __init__(self, data, vdm_limit=65536, *, allow_missing_file_footer=False, frame=None):
         self.data, self.program_blobs = data, []
+        self.program_errors = []
         self.document = dict(format='Sony Razor SGX', version=2, size=len(data),
                              sha256=hashlib.sha256(data).hexdigest(),
                              timings_available=False, sections=[], scenes=[], warnings=[])
         scene, footer = None, False
+        unattributed = None
+        unattributed_mapped = False
         for offset, tag, payload in sections(data):
             record = decode_section(offset, tag, payload)
             kind = tag & 255
@@ -686,9 +725,49 @@ class Capture:
                     raise FormatError('Expected Sony Razor v2 file header')
             elif kind == 0:
                 raise FormatError(f'Duplicate file header at {offset:#x}')
+            last_kind = self.document['sections'][-1]['kind'] if self.document['sections'] else None
+            if tag >> 24 != 0x80:
+                self.document['warnings'].append(f'Unverified tag flags {tag >> 24:#x} at {offset:#x}')
+            scene_boundary = kind in (1, 7)
+            group_boundary = kind in SALVAGE_JOB_STARTS and last_kind in ('memory_end', 'scene_end')
+            if unattributed is not None and unattributed['memory_complete'] and (scene_boundary or group_boundary):
+                unattributed = None
+            if scene is not None and (scene_boundary or group_boundary):
+                # Salvage saves every retained job's memory, but only emits
+                # a scene footer for jobs carrying the native close flag.
+                if last_kind != 'memory_end':
+                    if kind == 1:
+                        raise FormatError(f'New scene before previous scene end at {offset:#x}')
+                    raise FormatError('File footer before scene end')
+                scene['missing_footer'] = True
+                self.document['warnings'].append(f"SGX scene {scene['index']} has no scene footer at {offset:#x}")
+                scene = None
+            if unattributed is None and scene is None and group_boundary and self.document['scenes']:
+                # Firmware can still serialize a retained job's memory when
+                # its command stream cannot be mapped to create a scene header.
+                unattributed = dict(begin_offset=offset, sections=[], memory_complete=False)
+                self.document.setdefault('unattributed_jobs', []).append(unattributed)
+                self.document['warnings'].append(f'SGX memory group at {offset:#x} has no scene header')
+                unattributed_mapped = False
+            if unattributed is not None:
+                if unattributed['memory_complete']:
+                    allowed = (0x0e,)
+                elif unattributed_mapped:
+                    allowed = (3, 4, 0x18, 0x19)
+                else:
+                    allowed = (3, *SALVAGE_SURFACE_SECTIONS)
+                if kind not in allowed:
+                    raise FormatError(f'Unexpected section in SGX memory group without a scene at {offset:#x}')
+                unattributed['sections'].append(len(self.document['sections']))
+                self.document['sections'].append(record)
+                if kind == 0x19:
+                    unattributed['memory_complete'] = True
+                elif kind == 0x0e:
+                    unattributed = None
+                elif kind == 3:
+                    unattributed_mapped = True
+                continue
             if kind == 1:
-                if scene is not None:
-                    raise FormatError(f'New scene before previous scene end at {offset:#x}')
                 scene = dict(index=len(self.document['scenes']), frame=record['frame'],
                              begin_offset=offset, scene_index_byte=record['scene_index_byte'],
                              sections=[], mappings=[], memory=[], memory_failures=[],
@@ -709,8 +788,6 @@ class Capture:
             elif kind in (2, 3, 4, 0x0e, 0x0f, 0x17, 0x18, 0x19):
                 raise FormatError(f'Scene section outside scene at {offset:#x}')
             self.document['sections'].append(record)
-            if tag >> 24 != 0x80:
-                self.document['warnings'].append(f'Unverified tag flags {tag >> 24:#x} at {offset:#x}')
             if kind == 0x0e:
                 if not scene['memory_complete']:
                     raise FormatError(f'Scene ends without memory-end marker at {offset:#x}')
@@ -721,14 +798,21 @@ class Capture:
                     raise FormatError(f'Duplicate memory-end marker at {offset:#x}')
                 scene['memory_complete'] = True
             elif kind == 7:
-                if scene is not None:
-                    raise FormatError('File footer before scene end')
                 footer = True
+        if unattributed is not None and not unattributed['memory_complete']:
+            raise FormatError('Snapshot is incomplete: missing memory-end marker for a group without a scene')
         self.missing_file_footer = not footer
-        closed_scene = (scene is None and len(self.document['scenes']) == 1
-                        and self.document['sections'][-1]['kind'] == 'scene_end')
-        if self.missing_file_footer and not (allow_missing_file_footer and closed_scene):
+        self.missing_scene_footer = scene is not None or any(s.get('missing_footer') for s in self.document['scenes'])
+        end_kind = self.document['sections'][-1]['kind'] if self.document['sections'] else None
+        # Razor's warning path accepts EOF after either native boundary.
+        # In particular, a memory-end record can stand in for the final
+        # scene footer, but no amount of usable memory substitutes for it.
+        closed_scene = scene is None and end_kind == 'scene_end'
+        closed_memory = scene is not None and end_kind == 'memory_end' and scene['memory_complete']
+        if self.missing_file_footer and not (allow_missing_file_footer and (closed_scene or closed_memory)):
             raise FormatError('Snapshot is incomplete: missing file or scene footer')
+        if frame is not None:
+            self._select_frame(frame)
         for scene in self.document['scenes']:
             memory = Memory(data, scene)
             depth_surfaces = [dict(surface, offset=row['offset'], scene=scene['index'])
@@ -755,6 +839,7 @@ class Capture:
                     self.program_blobs.append((scene['index'], program, blob))
                 except (MissingMemory, FormatError) as error:
                     program['gxp_error'] = str(error)
+                    self.program_errors.append((scene['index'], program, error.with_traceback(None)))
             if vdm_limit:
                 marker_data = b''
                 marker_range = next((r for r in reversed(scene['resources']) if r['kind'] == 'referenced_range'), None)
@@ -786,6 +871,31 @@ class Capture:
                         if offsets:
                             command['binding_section_offsets'] = sorted(offsets)
         self.document['summary'] = self.summarize()
+        if 'unattributed_jobs' in self.document:
+            self.document['summary']['unattributed_job_count'] = len(self.document['unattributed_jobs'])
+        if frame is not None:
+            self.document['summary']['frame_selection'] = self.document['frame_selection']
+
+    def _select_frame(self, frame):
+        """Use frame-local scene indices while keeping original byte offsets."""
+        scenes = select_native_frame(self.document['scenes'], frame)
+        scene_indices = {scene['index']: index for index, scene in enumerate(scenes)}
+        section_indices = {}
+        sections = []
+        for original, record in enumerate(self.document['sections']):
+            if 'scene' in record:
+                if record['scene'] not in scene_indices:
+                    continue
+                record['scene'] = scene_indices[record['scene']]
+            section_indices[original] = len(sections)
+            sections.append(record)
+        for scene in scenes:
+            scene['index'] = scene_indices[scene['index']]
+            scene['sections'] = [section_indices[index] for index in scene['sections']]
+        for group in self.document.get('unattributed_jobs', ()):
+            group['sections'] = [section_indices[index] for index in group['sections']]
+        self.document.update(scenes=scenes, sections=sections,
+                             frame_selection=dict(frame=frame, capture_scenes=list(scene_indices)))
 
     def resource_query(self, target, space='gpu_address', scene_index=None):
         scenes = self.document['scenes']
@@ -1010,6 +1120,8 @@ def surface_display_range(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('capture', type=Path)
+    parser.add_argument('--frame', type=lambda text: int(text, 0), metavar='ID',
+                        help='analyze one native frame, numbering its scenes from zero')
     parser.add_argument('--json', type=Path, help='write decoded container, memory map and draws')
     parser.add_argument('--extract-memory', type=Path, metavar='DIR')
     parser.add_argument('--extract-programs', type=Path, metavar='DIR')
@@ -1147,8 +1259,7 @@ def main():
         if embedded:
             from rzr import Document
             data = Document(data).sgx()
-        # Stock accepts an otherwise complete SGX scene without the file footer.
-        # Allow that case only on the SDK browser exports verified against its warning model.
+        # Allow the stock warning boundaries only on the SDK browser exports.
         sdk_resource_rows = any((args.api_sdk_vertex_streams, args.api_sdk_program_resources,
                                  args.api_sdk_index_buffers, args.api_sdk_texture_usage))
         sdk_resource_api = sdk_resource_rows or args.api_sdk_pds_resources
@@ -1161,11 +1272,15 @@ def main():
                          args.vdm_csv, args.surface_csv, args.vertex_stream_csv, args.vertex_elements,
                          args.extract_memory, args.extract_programs, args.extract_resources, args.cg_associations))
         )
-        capture = Capture(data, args.vdm_limit, allow_missing_file_footer=sdk_browser_only and not embedded)
+        capture = Capture(data, args.vdm_limit, allow_missing_file_footer=sdk_browser_only and not embedded,
+                          frame=args.frame)
         report = capture.document['summary']
         if capture.missing_file_footer:
             report['missing_file_footer'] = True
-            print('Warning: SGX file footer missing; reporting the captured scene only', file=sys.stderr)
+            noun = 'scene' if len(capture.document['scenes']) == 1 else 'scenes'
+            print(f'Warning: SGX file footer missing; reporting the captured {noun} only', file=sys.stderr)
+        if capture.missing_scene_footer:
+            report['missing_scene_footer'] = True
         if args.resource is not None:
             report = capture.resource_query(*args.resource, scene_index=args.scene)
             capture.document['resource_query'] = report
@@ -1199,6 +1314,10 @@ def main():
                            sdk_index_buffers=args.api_sdk_index_buffers, sdk_texture_usage=args.api_sdk_texture_usage)
             if capture.missing_file_footer:
                 api['missing_file_footer'] = True
+            if capture.missing_scene_footer:
+                api['missing_scene_footer'] = True
+            if 'unattributed_jobs' in capture.document:
+                api['unattributed_job_count'] = len(capture.document['unattributed_jobs'])
             if args.api_sdk_pds_resources:
                 from sgx_pds_usage import native_pds_report
 

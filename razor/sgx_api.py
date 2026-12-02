@@ -445,7 +445,7 @@ def scene_boundary_calls(scene):
     terminators = [dict(stream=index, vdm_cpu_address=vdm['commands'][-1]['cpu_address'],
                         words=vdm['commands'][-1]['words'])
                    for index, vdm in enumerate(scene['vdm']) if vdm['terminated']]
-    end = dict(call='sceGxmEndScene', sgx_end_offset=scene['end_offset'], vdm_terminators=terminators)
+    end = dict(call='sceGxmEndScene', sgx_end_offset=scene.get('end_offset'), vdm_terminators=terminators)
     return begin, end
 
 

@@ -190,7 +190,7 @@ unsigned heap_report(void)
     return heap_probe("phycont", 0x1080d006);
 }
 
-/* Razor live's PA trace buffer (psp2-tooling razor/recorder): the recorder registers with pamgr
+/* Razor live's PA trace buffer (vita-devkit-tools razor/recorder): the recorder registers with pamgr
  * and hands it a physically contiguous user block of its own. pamgr translates only the buffer's
  * first page and trusts SceSysmemForDriver_A7C0D1FC (>= 0: accepted) for the rest; on a DevKit
  * that accepts only the PA window sysmem maps at user VA 0x40000000 from DevKit-only LPDDR2 on a

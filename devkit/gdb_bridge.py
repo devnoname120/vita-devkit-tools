@@ -4,7 +4,6 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 import json
-from pathlib import Path
 from select import select
 import shlex
 import socket
@@ -119,12 +118,12 @@ class Remote:
 
 
 class Target:
-    def __init__(self, port, remote, sdk_debug_server=None, attach_flags=0, *, system_registers=False):
+    def __init__(self, port, remote, attach_flags=0, *, system_registers=False, single_process=True):
         self.port = port
         self.remote = remote
-        self.sdk_debug_server = sdk_debug_server
         self.attach_flags = attach_flags
         self.system_registers = system_registers
+        self.single_process = single_process
         self.thread = None
         self.points = {}
         self.manual_breakpoints = set()
@@ -236,6 +235,33 @@ class Target:
                                         if data != original[register]})
         return b'OK'
 
+    def auxv_data(self):
+        # Provide AT_ENTRY (9) from Vita's process entry point so GNU GDB can
+        # place inferior function-call return breakpoints in executable .text
+        # (Vita's stack is non-executable, and relocated host0:/ SELFs have no
+        # static link-time entry matching runtime ASLR).
+        entry = 0
+        pipe = getattr(self.port, 'pipe', None)
+        if pipe is not None:
+            try:
+                processes = snapshot(pipe, events=getattr(self.port, 'events', None))
+                row = next((item for item in processes if item['pid'] == self.port.pid), None)
+                if row and row.get('entry'):
+                    entry = row['entry']
+            except (OSError, ValueError, DbgpError):
+                entry = 0
+        if not entry and hasattr(self.port, 'thread_info'):
+            try:
+                for thread in self.port.thread_info():
+                    if thread.get('entry') and 'preload' not in thread.get('name', '').lower():
+                        entry = thread['entry']
+                        break
+            except (OSError, ValueError, DbgpError):
+                entry = 0
+        if not entry:
+            return b''
+        return struct.pack('<IIII', 9, entry, 0, 0)
+
     def transfer(self, packet):
         _, object_type, operation, annex, bounds = packet.split(b':', 4)
         if operation != b'read':
@@ -244,6 +270,8 @@ class Target:
             data = target_description(system_registers=self.system_registers)
         elif (object_type, annex) == (b'libraries', b''):
             data = self.modules_xml()
+        elif (object_type, annex) == (b'auxv', b''):
+            data = self.auxv_data()
         else:
             return b''
         offset, size = (int(value, 16) for value in bounds.split(b','))
@@ -264,7 +292,7 @@ class Target:
                 raise ValueError('Expected monitor pipeline ADDRESS BYTE_COUNT [arm|thumb]')
             address, size = (int(value, 0) for value in args[1:3])
             raw = self.port.read(address, size)
-            result = list(analyze(raw, address, len(args) == 4 and args[3] == 'thumb', self.sdk_debug_server))
+            result = list(analyze(raw, address, len(args) == 4 and args[3] == 'thumb'))
         elif args[0] == 'search-memory':
             from debug_memory import search_memory
 
@@ -274,6 +302,11 @@ class Target:
                 raise ValueError('Expected monitor allocate-data SIZE')
             size = int(args[1], 0)
             result = dict(pid=self.port.pid, size=size, address=self.port.allocate_data_page(size))
+        elif args[0] == 'allocate-executable':
+            if len(args) != 2:
+                raise ValueError('Expected monitor allocate-executable SIZE')
+            size = int(args[1], 0)
+            result = dict(pid=self.port.pid, size=size, address=self.port.allocate_executable_page(size))
         elif args[0] == 'save-mem':
             from debug_memory import save_memory
 
@@ -285,6 +318,8 @@ class Target:
         elif args[0] == 'nop-instructions':
             from debug_memory import nop_instructions
 
+            if args[1:2] == ['--elf'] and (not self.single_process or self.finished):
+                raise ValueError('An ELF-mapped NOP requires one active debugger process')
             result = nop_instructions(self.port, args[1:], lambda: self.port.registers(self.execution_thread()))
         elif args[0] in ('suspend-thread', 'resume-thread'):
             if len(args) != 2:
@@ -650,13 +685,18 @@ class Target:
             reply = self.run(only, wait=wait)
             native_stop = self.last_native_stop
             if (temporary is not None and native_stop is not None and native_stop is not previous_stop
+                    and native_stop.get('tid') == thread
                     and native_stop.get('reason') == SOFTWARE_BREAKPOINT_REASON and native_stop.get('detail') == temporary):
                 reply = reply.replace(b'swbreak:;', b'')
             self.last_stop = reply
             return self.last_stop
         finally:
             if temporary is not None and not self.finished and self.port is port:
-                port.clear_point(temporary, False)
+                try:
+                    port.clear_point(temporary, False)
+                except DbgpError as error:
+                    if error.result != PROCESS_NOT_FOUND:
+                        raise
 
     def point(self, packet):
         kind, address, size = (int(value, 16) for value in packet[1:].split(b','))
@@ -715,7 +755,7 @@ class Target:
         if packet.startswith(b'qSupported'):
             # GDB advertises multiprocess+ when it can read variable-width W replies.
             self.client_multiprocess = b'multiprocess+' in packet.partition(b':')[2].split(b';')
-            return b'PacketSize=2000;qXfer:features:read+;qXfer:libraries:read+;swbreak+'
+            return b'PacketSize=2000;qXfer:features:read+;qXfer:libraries:read+;qXfer:auxv:read+;swbreak+'
         if packet.startswith(b'qXfer:'):
             return self.transfer(packet)
         if packet in (b'?', b'\x03'):
@@ -816,9 +856,9 @@ def serve_commands(remote, target):
         pass
 
 
-def serve(connection, port, sdk_debug_server=None, attach_flags=0, *, system_registers=False):
+def serve(connection, port, attach_flags=0, *, system_registers=False):
     remote = Remote(connection)
-    target = Target(port, remote, sdk_debug_server, attach_flags, system_registers=system_registers)
+    target = Target(port, remote, attach_flags, system_registers=system_registers)
     port.attach(attach_flags)
     resume_on_error = False
     try:
@@ -830,7 +870,7 @@ def serve(connection, port, sdk_debug_server=None, attach_flags=0, *, system_reg
             target.detach(resume_on_error or target.port is not port)
 
 
-def serve_multiple(connection, pipe, pids, sdk_debug_server=None, attach_flags=0, *, system_registers=False):
+def serve_multiple(connection, pipe, pids, attach_flags=0, *, system_registers=False):
     remote = Remote(connection)
     events, targets, resume = deque(), {}, {}
 
@@ -839,7 +879,7 @@ def serve_multiple(connection, pipe, pids, sdk_debug_server=None, attach_flags=0
             raise ValueError(f'PID {pid:#x} is outside the debugging session')
         port = DebugPort(pipe, pid)
         port.events = events
-        target = Target(port, remote, sdk_debug_server, attach_flags, system_registers=system_registers)
+        target = Target(port, remote, attach_flags, system_registers=system_registers, single_process=False)
         port.attach(attach_flags)
         try:
             resume[pid] = port.suspend()
@@ -876,8 +916,6 @@ def main():
     parser.add_argument('--also-pid', type=lambda text: int(text, 0), action='append', default=[],
                         help='add an existing debuggable PID to the all-stop session, repeatable')
     parser.add_argument('--port', type=int, default=0, help='TCP port on loopback, 0 selects a free port')
-    parser.add_argument('--sdk-debug-server', type=Path, metavar='FILE',
-                        help='use PSP2DebugServer_x64.exe for VFP and NEON timing')
     parser.add_argument('--system-registers', action='store_true',
                         help='expose ten read-only SDK registers to GDB info registers')
     parser.add_argument('--stop-on-prx-load', action='store_true',
@@ -906,10 +944,10 @@ def main():
             if args.follow_appmgr_exec:
                 attach_flags |= ATTACH_STOP_ON_APP_MGR_LOAD_EXEC
             if args.also_pid:
-                serve_multiple(connection, pipe, pids, args.sdk_debug_server, attach_flags,
+                serve_multiple(connection, pipe, pids, attach_flags,
                                system_registers=args.system_registers)
             else:
-                serve(connection, DebugPort(pipe, args.pid), args.sdk_debug_server, attach_flags,
+                serve(connection, DebugPort(pipe, args.pid), attach_flags,
                       system_registers=args.system_registers)
 
 

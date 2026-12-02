@@ -1,4 +1,4 @@
-# psp2-tooling
+# vita-devkit-tools
 
 Host tools for working with a PS Vita DevKit from Linux: console and power, app installs and
 launches, input, HDMI capture, CPU profiles (user and kernel space) and Sony Razor GPU data.
@@ -107,6 +107,8 @@ Don't remove retail-cp from the config by hand first: without it nothing can cle
 | `event_capture.py` | Record typed CP and host file-serving events, read and write native Event Viewer files, and decode provider properties |
 | `tm_network.py`, `tm_relay.py` | Discover SDK network hosts, enumerate DevKit units, and relay a USB DevKit over TCP |
 | `battery_monitor.py` | Read the CP's SDK battery, current, voltage, and thermal channels and control battery emulation |
+| `cp_firmware.py` | Inspect a CP recovery package or send it through the native local CP update protocol |
+| `system_update.py` | Inspect an SDK PUP and supervise its native VitaOS updater over a registered DevKit connection |
 | `psp2coreview.py` | Run Core Dump Viewer script commands against a saved dump, with GDB for stack and variable commands |
 | `crash_server.py` | Store native dumps and ELF symbols locally, query and export reports, and unwind saved stacks |
 | `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, and export PCM to WAV |
@@ -204,9 +206,12 @@ reports cycles among threads waiting on mutexes, lightweight mutexes
 and read/write locks in the stopped process. `monitor files` lists open
 descriptors for the stopped process, including both paths, the handle,
 flags, file length and current position. `monitor memory-blocks` reports
-exported process blocks. `monitor allocate-data SIZE` allocates native read/write
-tool-memory block for the attached process. Size must be a positive multiple
-of 1 MiB. The SDK exposes no separate release command for this allocation.
+exported process blocks. `monitor allocate-data SIZE` allocates read/write
+tool memory for the attached process. `monitor allocate-executable SIZE`
+requests read/execute tool memory for the selected, suspended inferior.
+Use a positive multiple of 1 MiB. The target applies its ordinary debugger
+permissions and reports the native result. The SDK exposes no separate
+release command for the data allocation.
 `monitor thread-info` gives native thread state,
 priorities, affinity and wait details. It also exposes `sdk_thread_state`
 and `inside_syscall` for the status before debug suspend, alongside the
@@ -241,8 +246,11 @@ Quote expressions that contain spaces.
 `monitor nop-instructions [ADDRESS [COUNT]] [arm|thumb]` replaces
 instructions while preserving their widths. The default is one
 instruction at the stopped PC. Supply the ISA for a raw even
-address away from the PC. Each request uses one ISA. Split any range
-that crosses an ARM/Thumb boundary into separate requests.
+address away from the PC. For a mixed ARM and Thumb range, use
+`monitor nop-instructions --elf FILE --text-base BASE ADDRESS [COUNT]`.
+Give the exact linked ELF on the bridge host and the native executable
+base reported by LOADP. The bridge verifies the stopped process, the
+relocated entry and the selected live bytes before writing the patch.
 `vita-nop-instructions` also resolves ARM and Thumb function symbols
 in GDB.
 
@@ -321,16 +329,12 @@ operation ID. A cancelled host wait retains `target_pending` until the
 native command finishes.
 
 `monitor pipeline ADDRESS BYTES [arm|thumb]` reports static VFP and NEON
-timing for a live code range. The built-in estimator uses Capstone. For
-the ProDG model, install Unicorn on the bridge host and pass
-`--sdk-debug-server FILE` with `PSP2DebugServer_x64.exe` version 3.60.1.2
-from the Debugger installer. The report includes cycle totals, dependency
-addresses, pipeline flushes, and ambiguous VFP/NEON modes. Capstone adds
-instruction mnemonics when installed. You can also analyze saved code.
+timing for a live code range. The native model includes cycle totals,
+dependency addresses, pipeline flushes and ambiguous VFP/NEON modes.
+Install Capstone for instruction decoding. To analyze saved code, run
 
 ```sh
-python3 devkit/a9_pipeline.py code.bin --address 0x81000000 --thumb \
-    --sdk-debug-server /path/to/PSP2DebugServer_x64.exe
+python3 devkit/a9_pipeline.py code.bin --address 0x81000000 --thumb
 ```
 
 ### Connect to a USB DevKit over the network
@@ -411,6 +415,21 @@ the session's verified hardware ID and unit to open a CP observer. Press
 a key in a terminal, use `--seconds SECONDS`, or press Ctrl-C to stop.
 Each stream keeps its own event order. Closing the monitor leaves the
 debug host's process and protocol ownership in place.
+Use `tm_network.py monitor --target NAME_OR_ID` with a shared relay to
+observe a registered DevKit's CP notices without a local owner socket.
+Repeat `--target` for multiple DevKits. With no socket or selector, it
+uses the saved default. Passive target rows carry the verified hardware
+ID and unit. Supply an owned socket to include that owner's debug and
+console events. The same DevKit gets one observer when selected twice.
+The Target Manager prompt also accepts `monitor [DEVKIT ...]`. A direct
+invocation is `tm_reports.py --registry FILE monitor [DEVKIT ...]`.
+It observes the saved default or the named DevKits, follows new
+registrations, and writes JSON Lines until a terminal key is pressed.
+Supply `--socket` or `--target-socket` to include streams from existing owners.
+The monitor also reports `custom_protocol_callback` rows for protocols
+opened by that owner. Each row carries the SDK callback name and protocol
+ID where applicable. TSMP setting notices are matched by the selected
+unit before they are decoded.
 Where the registered owner's client label has an exclusive protocol in
 the NETMP registration list, `target_connection_state` reports the
 current connection and stock connection-info text at attach.
@@ -434,6 +453,13 @@ definition before subsequent file-serving records. That row uses
 If the same owner already saw a native provider definition, the subscriber
 also gets its latest copy with `source=cached_notification` before live CP
 events. A cold startup or completed power-off clears that cache.
+The CP observer requests the current provider definitions at attach
+and after cold power-on completes. An exact match to an owned host's
+cached definition is emitted once during attachment. The monitor tags
+query results with the relay unit and request tag. Multipart replies keep
+their place among native notices. An inline definition seen during
+the query takes precedence for that provider. A native refusal appears
+as `event_query_error` and the monitor continues reading notifications.
 Use `--event-viewer-schema-events JSONL TARGET_ID` with an explicit
 `event_capture.py record --schema-events` file to replay and follow its
 accepted query callbacks. It starts at the first record and selects the
@@ -445,6 +471,19 @@ file. It selects one capture target ID and preserves the native result,
 packet index and observation timestamp in journal order. Clock-query errors
 stay in the recorder file. This source is local and read-only. Stock routes
 its separate COM notification by SDK target ID.
+Use `--sdk-event-viewer-query-errors IPC_FILE SDK_TARGET_ID` to follow
+those notifications from a saved SDK host IPC stream. The rows preserve
+the original target ID, error word and file offset. To read the same
+stream offline, use `event_capture.py sdk-query-errors IPC_FILE`, with
+an optional `--target-id SDK_TARGET_ID`.
+Use `event_capture.py sdk-callbacks IPC_FILE` to read typed events,
+schema changes and query errors in native IPC order. Monitor follows
+the same records with `--sdk-event-viewer-callbacks IPC_FILE SDK_TARGET_ID`.
+Schema rows keep the original provider name and XML bytes as UTF-8 text.
+To write a native capture for one SDK target, run
+`event_capture.py sdk-import IPC_FILE capture.psp2event --target-id SDK_TARGET_ID`.
+The capture keeps the event timestamps, durations, payloads and provider
+revision boundaries. Query errors remain available through `sdk-callbacks`.
 Use `--event-viewer-callbacks JSONL TARGET_ID` with a recorder's
 `--schema-callbacks` file to keep queried definitions, native schema
 announcements and requester-side schema refusals in one ordered stream.
@@ -468,6 +507,12 @@ switches to see the relay's USB and session events alongside the native
 monitor output.
 These are host-level events for the supplied journal, including units
 outside the selected debug socket set.
+For typed connection callbacks, add `--connection-callbacks`. Start the
+relay with `--events JSONL --owner-lifecycle-events` and pass that journal
+as `--relay-session-events JSONL` to the monitor. Acknowledged owner releases
+are matched using the verified CPID, unit and TCP endpoints.
+`tm_reports.py off --power-events JSONL [DEVKIT ...]` can record a scoped
+forced-off fallback in the monitor's `--power-events JSONL` input.
 Add `--event-viewer-filter-events STATE TARGET_ID` to one owned socket's
 monitor to follow filter revisions from an existing `event_capture.py
 filter` SQLite state. Use the Event Viewer target ID associated with that
@@ -484,6 +529,8 @@ Use `--follow-registered` to allow late advice for the supplied owner
 sockets. The initial set is limited to owners listed in the selected
 registry. Later registrations can add a matching observer when the named
 socket already has an owned session with the verified hardware ID.
+In passive mode, `--follow-registered` also attaches newly registered
+DevKits by their verified hardware IDs, even when the initial roster is empty.
 Registration, deletion and default changes retain their event records.
 Deletion leaves a live observer attached until its owner socket closes or
 the monitor ends. Set `--seconds` to bound the entire follow window. The
@@ -498,13 +545,18 @@ and resume rows also include the CP's native `percent` value. The
 percentages are relay-local. TCP clients receive the power start and
 completion notices.
 
-Use `tm_network.py error-description 0x8004031f` to look up an SDK HRESULT
-and its symbol aliases. Add `--sdk-dll PATH` with `psp2tmapi_x64.dll`
-3.60.0.2 and install Unicorn to obtain the original SDK message.
-`--language japanese` selects the SDK's Japanese text.
-`tm_network.py sdk-info DLL --server EXE --expected-revision 18` reports
-the audited automation DLL and server build, feature number and local
-interface compatibility result from those stock files.
+Use `tm_network.py error-description 0x8004031f` to look up a Target
+Manager HRESULT and its symbol aliases. Each result identifies the source
+and language of its description. Use `--language japanese` to request
+Japanese. Codes outside the bilingual catalog fall back to their English
+symbol when available. `tm_network.py interface-info --expected-revision 18`
+reports the local feature number, interface revision and comparison result.
+Add `--relay-control SOCKET` to also report the running relay's identity.
+The client and relay each report `product_version` with four numeric fields
+`major`, `minor`, `patch` and `build`, plus the entry-point hash. The running
+relay reports the version of the code it started with. The portable
+Target Manager component version starts at `0.1.0.0`. The TCP greeting
+version appears separately as `network_manager_version`.
 
 Use the relay's `--cp-control` socket to coordinate debugger ownership
 for a particular process. Each debugger keeps its own session open.
@@ -559,6 +611,12 @@ selects the same hardware ID.
 Run `tm_network.py protocol-register HOST PROTOCOL` to reserve one protocol
 and print its status and inbound messages as JSON lines. Press a key to
 release it, or use `--seconds` for a timed subscription.
+Use `tm_reports.py protocol-register PROTOCOL [DEVKIT]` for the SDK's
+callback summaries. It uses the saved default when no DevKit is supplied.
+The command also works inside the Target Manager prompt and releases
+its registration on a keypress.
+Use `tm_reports.py protocol-info PROTOCOL [DEVKIT]` with the same selectors
+to read the announced route and current registration.
 
 For a packet capture, start the relay with `--cp-control /tmp/tm-control.sock`.
 Run `pcap` on the relay host to start or stop logging. The capture contains
@@ -572,6 +630,11 @@ python3 devkit/tm_network.py pcap /tmp/tm-control.sock sdk.pcap
 python3 devkit/tm_network.py pcap /tmp/tm-control.sock
 python3 devkit/tm_network.py netlog /tmp/tm-control.sock interactive.pcap
 ```
+
+Use `tm_reports.py --relay-control /tmp/tm-control.sock interactive`
+for the stock `pcap [FILE1 [FILE2 MB]]`, `netlog FILE`,
+`get-logging-level` and `set-logging-level LEVEL` forms in the same
+prompt. The stock logging command clamps signed inputs to 0–6.
 
 Use `tm_network.py cp-busy /tmp/tm-control.sock` to check the selected
 unit's managed CP queue. The relay's `--events` stream emits `target_busy`
@@ -595,9 +658,12 @@ link has its own state, visible through `usb-info`. When the DevKit is
 already in standby, `off` uses the CP force-off command because the
 firmware refuses a new VitaOS shutdown request in that state.
 
-Use `tm_network.py force-disconnect NAME` to disconnect other SDK
-clients from a locally registered DevKit. Omit the name to use the
-default registration, or pass a hardware ID.
+The Target Manager prompt accepts `force-disconnect [DEVKIT ...]`.
+Use names, hardware IDs or patterns. Omit the selectors for the
+default, or pass a sole `@` for all. The prompt releases a selected
+owner it already holds and uses a temporary peer-disconnect session
+for an unowned target. Use `tm_network.py force-disconnect NAME` for
+the direct peer operation on a locally registered DevKit.
 
 The relay reads the board ID, versions, power state, and target name from
 the CP cable when Sony's Target Manager requests them. Keep that cable
@@ -610,6 +676,24 @@ software properties. Pass property names to select a subset, or add
 `--versions` to show the SDK and SysCon versions in SDK display format.
 The report includes system and VSH revision fields when the firmware
 supplies them. It also retains the original property values.
+`tm_network.py activation-key HOST --unit UNIT` reads the CP's 20-byte
+activation key and prints the raw and SDK-formatted values in JSON.
+`tm_network.py activate-file FILE --control DEBUG_SOCKET --cp-control CP_SOCKET`
+applies a supplied signed activation file through an existing debug host.
+Use `--host HOST --unit UNIT` in place of `--control`
+for a standalone session. It powers on the selected DevKit and serves the
+file from a private `host0:` directory. Both forms require a local CP queue
+with the same CPID.
+`tm_reports.py --relay-control CP_SOCKET activate FILE` uses the saved
+default DevKit and displays progress. The same command accepts a file
+inside the Target Manager prompt started with that control socket.
+
+The host restarts the DevKit after the target confirms success. The SDK's
+Syscon shutdown fallback is available after a native graceful shutdown
+failure or transition timeout. An uncertain activation reply leaves the
+staged file in place and reports its location. The startup, file-serving
+and restart sequence was checked offline. A genuine activation file still
+needs device verification.
 `units HOST` and `discover --inventory` show the separate Network
 Manager version advertised in the TCP greeting. The shared relay currently
 advertises a zero version word.
@@ -681,8 +765,8 @@ offline, and the registration's local lookup name remains the selector.
 Omit the value after `--target` to use the default. The host verifies the
 CPID before connecting and can find the same board if its unit number
 changes. `tm_network.py unregister RemoteDevKit` removes the saved entry.
-The registry lives under `$XDG_CONFIG_HOME/psp2-tooling`, with
-`~/.config/psp2-tooling` as the fallback. Use `--registry FILE` to select a
+The registry lives under `$XDG_CONFIG_HOME/vita-devkit-tools`, with
+`~/.config/vita-devkit-tools` as the fallback. Use `--registry FILE` to select a
 separate registry.
 
 Use `tm_network.py targets --connection-state` to query the current
@@ -740,6 +824,9 @@ index 0, and `console-cache-clear` to discard retained packets. The default
 capacity is zero.
 `console-cache-query '{"port":0,"pid":123,"match":"warning"}'` selects matching
 records. `console-cache-clear '{"port":0}'` clears a single port.
+The Target Manager prompt's `cache-size COUNT [DEVKIT ...]` applies
+the stock minimum of 4,096 records. Set it before `connect` to apply
+the setting from the start of that host session.
 Use `--console-log-dir DIR` with `--console-log-mib MIB` and
 `--console-log-keep COUNT` to retain separate rotating logs per port.
 Use `--console-log-mode process` or `both` for files named `pid-XXXXXXXX.log`.
@@ -803,6 +890,11 @@ confirms receipt at TTYP0, while the application's reads consume that queue.
 `launch_console.py` launches through the existing host, follows native
 replacement notices, and returns the observed process's exit code. Put runner
 options before the target path.
+`--sdk-args COMMAND_LINE` accepts one string in the native launcher's
+Windows quoting syntax. Pass the target path separately. The string's
+quoted empty arguments and trailing whitespace follow that parser.
+For a SELF with a basename shaped like a title ID, give its explicit
+device path, such as `--device raw host0:/RZRAW2123`.
 
 Use `launch_console.py --sdk-help full` or `--sdk-help compatibility` to
 look up stock psp2run options and their Linux equivalents. `--sdk-help`
@@ -907,7 +999,10 @@ resolve inside the current `host0:` root. `--fsroot DIRECTORY` applies
 a different root to the running host before the launch request.
 `--device host0` also accepts that local executable form. `--device sd0`
 selects an `sd0:` path and `--device raw` passes an explicit Vita path
-as supplied. The XML transcript records the device and ownership mode.
+as supplied, including a bare filename such as `VSDK00007`. An omitted
+device still allows installed-title launch by ID. A working directory or
+mapping filename without a device prefix is sent under `host0:`.
+The XML transcript records the device and ownership mode.
 
 Use `--console process` for the title's user streams, `user` for all
 user streams, or `all` for every stream. `--tty-format csv` and `xml`
@@ -1017,6 +1112,15 @@ erases that title across users, and `sd-format --raw` erases the entire
 `ux0:data/savedata/` area. Import uses `sd-install --raw DIRECTORY`
 for the native raw import mode.
 
+The Target Manager prompt also accepts `sd-format TITLE_ID [DEVKIT]`
+with the stock leading `/userid:SLOT` or `/allusers` option. Use
+`sd-format /raw [DEVKIT]` for raw formatting. The prompt displays
+native progress phases and both result words on failure.
+Add a leading `--progress` to `pkg-install`, `pkg-uninstall`, or
+`sd-install` to show native progress on stderr while keeping the
+completion report on stdout as JSON. For a quiet package uninstall,
+use `pkg-uninstall --progress --quiet TITLE_ID [DEVKIT ...]`.
+
 Use `tm_reports.py --socket "$SOCK" sd-install --plan LOCAL_SAVEDATA_DIR`
 to check the folder as served by the existing host. The JSON report gives
 the native path and request mode, plus sizes and SHA-256 fingerprints for
@@ -1050,14 +1154,50 @@ The interactive prompt reads commands with shell quoting and exits on EOF.
 Add `--sdk-quoting` before `interactive` for the stock Windows quoting
 rules. Use a separate quoted operand for a path with spaces, such as
 `/LS "ux0:/folder with spaces"`. Command names and stock aliases are
-case-insensitive. Live target commands use the given socket. The read-only
-`default` command shows the saved default hardware ID, name and host. Use
-`--registry FILE` to choose the database. `find HOST [HOST ...]` reports
-only the named SDK relay hosts over port 8540. For subnet discovery, use
-`tm_network.py find --sdk-table`.
-The process and thread reports also accept a trailing `DEVKIT` hardware
-ID or saved name. It must match the registered owner on `--socket`.
-Use the hardware ID when a saved name is shared by multiple DevKits.
+case-insensitive. Live commands use a supplied or prompt-owned socket.
+`connect [DEVKIT ...]` opens the selected saved registrations inside
+the prompt and keeps their debug hosts active for later commands.
+`disconnect [DEVKIT ...]` releases the selected sessions. EOF,
+hangup and SIGTERM close the hosts opened by the prompt. Provide
+`--host0 DIRECTORY` before `interactive` to serve that directory.
+Otherwise the prompt serves a
+private empty directory, which you can change with `fsroot`. To release
+a supplied host, start it with `--allow-control-release`.
+The bare `default` command shows the saved default hardware ID, name and host.
+`default DEVKIT` selects the default by hardware ID or registered name.
+`delete [DEVKIT ...]` removes matching registrations. With no operand
+it removes the default registration. A sole `@` selects the same
+registrations as `*`. Use `--registry FILE` to choose the database.
+`name NICKNAME [DEVKIT]` writes the native nickname and caches the
+confirmed readback under the same hardware ID. Select a target by hardware
+ID, local registration alias, or cached nickname.
+`resync-settings [DEVKIT ...]` requests the CP settings refresh for the
+next boot. Resync accepts target patterns and a sole `@`.
+`set-setting {string|integer} SETTING [VALUE] [DEVKIT]` selects one DevKit
+from the same roster. Use decimal or `0x` notation for an unsigned 32-bit
+integer. An omitted string value writes an empty string. Pass `""` before
+the selector to write an empty string to an explicitly selected DevKit.
+`set-battery-charge LEVEL [DEVKIT]` sets the emulated charge and prints
+all nine battery fields returned by the CP. Supply a decimal percentage
+from 0 to 100, with an optional trailing `%`.
+These commands use the saved default when given neither a socket nor a
+selector. Use `--socket` or repeated `--target-socket` to select from
+supplied owners.
+In the prompt or as
+`tm_reports.py find`, `find` with no arguments uses default broadcast
+discovery and prints the stock progress bar and target table.
+`find HOST [HOST ...]` queries the named SDK relay hosts over port 8540.
+`discover START END [SUBNET]` scans a selected IPv4 range with the
+stock progress and inventory output. With a subnet mask, an end of
+`0` allows replies across the subnet.
+In the same prompt, `add HARDWARE_ID ...` uses those discovery results
+and verifies the current unit for each new hardware ID. `pop [HOST ...]`
+queries the named SDK relay hosts, or the local relay when omitted, and
+prints `ADDED` or `SKIPPED` for each discovered unit.
+Commands that accept a trailing `DEVKIT` can select a prompt-owned
+session or an owner supplied with `--target-socket`. Hardware IDs take
+precedence over identical saved names, and cached nicknames also work.
+With a single `--socket`, the selector must identify that owner.
 The `devices`, `ls` and `stat` reports read native filesystem
 fields as JSON by default. Add `--sdk-fs-text` before `interactive` or an
 individual filesystem report for the stock layout with legacy en-US sizes
@@ -1068,6 +1208,10 @@ and power state. Text `ls` and `stat` use the existing RDRFP route. The text
 
 Use `mkdir PATH`, `mv SOURCE DESTINATION` and `rmdir PATH` for native
 directory creation, rename and matching empty-directory removal.
+`touch PATH` updates access and modification times using the host clock.
+It accepts a filename, a directory name or a case-sensitive basename
+pattern. Use the existing control socket or let the command open a
+temporary session on the powered-on default DevKit in the saved registry.
 `cp [-R] SOURCE DESTINATION` copies between one Linux path and one native
 Vita path. The recursive form preserves the source basename and empty
 directories. Quote paths containing spaces or wildcard patterns.
@@ -1101,6 +1245,14 @@ socket query the verified endpoint and unit for that owner. Repeat
 of owners. With no owner sockets, an explicit `--registry FILE` selects the
 saved roster. The stock selectors accept names, hardware IDs and wildcard
 patterns, with a sole `@` acting like `*`. The selected default comes last.
+
+The prompt also accepts `on`, `off`, `reboot`, `suspend`, `on-locked`
+and `reboot-locked` with the same target selectors. Run them directly
+with `tm_reports.py` or in the prompt. With no selector, the command
+chooses the default. Separate targets can progress concurrently, and
+the command reports a JSON result for each target in selection order.
+It verifies each board's hardware ID before sending a power request.
+Ctrl-C stops the host waits and cancels requests that have yet to be sent.
 
 Use `list` with no operands to print the saved registrations in registration
 order, with the stock default marker and columns. A supplied registered
@@ -1216,8 +1368,10 @@ process and restores its prior run state after the task finishes. Both
 `snapshot` and `pdump` accept `--directory host0:/DIRECTORY` to select an
 existing directory under `host0:`. Alternatively, use `--destination system`
 to let the DevKit choose, or `--destination media` to save to the
-memory card. The result reports the native output path. Use `--submit-only` with `snapshot` to
-start the task and query `status ID` for its native dump ID and progress.
+memory card. The result reports the native output path chosen by the
+firmware. With the system destination, a failed host file open can fall
+back to `ux0:data/`. Use `--submit-only` with `snapshot` to start the task
+and query `status ID` for its native dump ID and progress.
 `cancel-dump ID` sends a cancellation to the DevKit, and `status ID`
 reports the native cancellation result and completion. The firmware can
 leave a `.psp2dmp.tmp` file from the interrupted capture.
@@ -1320,6 +1474,15 @@ python3 devkit/pfs_mount.py "$SOCK" ./vita-data --root ux0:/data
 The command runs in the foreground. Use `fusermount3 -u ./vita-data` from
 another shell to unmount and release the RDRFP connection.
 
+Target Manager also accepts `map MOUNTPOINT [nopoweron]` and starts the
+host mount in the background. A map from the saved default enables
+wake-on-access unless `nopoweron` is supplied. With `--socket`, it uses the
+existing owner connection. Inside the prompt, `unmap` releases the current
+map and exiting the prompt releases its map. From another shell,
+`tm_reports.py unmap` releases the mapping owned by the background PFS
+process for the current user. Use `unmap MOUNTPOINT` to name a local mount
+explicitly.
+
 On **macOS**, the same command automatically uses the built-in NFSv3 client.
 It needs only Python and macOS's `mount_nfs`: there is no macFUSE/FUSE-T
 installation or kernel extension. A small server runs on a random TCP
@@ -1371,6 +1534,11 @@ they do not connect to a DevKit:
 PSP2_NFS_MOUNT_TEST=1 python3 -m unittest discover -s razor/tests -p test_pfs_nfs.py -v
 ```
 
+The macOS kernel client was also verified against a scratch directory on a
+remote DevKit. The check covered reads, writes, exclusive creation, rename,
+truncation, deletion and read-only access. An independent RDRFP read
+matched the data written through the mount. [Verification inventory](razor/parity/target.md)
+
 Use `--host HOST` or `--target NAME` to mount directly through an SDK TCP
 host. `--power-on` lets you mount while the DevKit is off. The first
 directory listing or file access wakes the kit. Root metadata and capacity
@@ -1395,6 +1563,61 @@ Use `devkit_console.py --power on-lock-screen` to start VitaOS with the
 SDK's power-key pulse. The `reboot-lock-screen` and
 `force-reboot-lock-screen` operations wait for the CP to report off before
 starting VitaOS. Stop the direct debug host before rebooting the kit.
+
+### CP firmware recovery
+
+`cp_firmware.py recover-cp` expects a support-supplied `cpupdater.bin`.
+`update-cp` locates the CP recovery segment in a matching SDK PUP and
+uses the segment's original bytes. Inspect either input locally.
+
+```sh
+python3 devkit/cp_firmware.py recover-cp cpupdater.bin --inspect
+python3 devkit/cp_firmware.py update-cp PSP2UPDAT.PUP --inspect
+```
+
+Use `--usb-path BUS-PORT[.PORT]` in place of `--inspect` to select the
+DevKit's local CP mini-USB interface. The command holds that interface
+through upload and native completion. Then it reopens the selected port,
+matches the original CPID, and waits for its reported package version to
+match the supplied file. The default reconnection window is 12 seconds.
+For same-version recovery it also checks that the USB device reappeared.
+The JSON report includes the CP versions before and after the operation.
+Genuine package acceptance still needs DevKit verification.
+
+### VitaOS system update
+
+Use the model-appropriate DevKit SDK PUP. `--inspect` reports the
+system version and the embedded `cpupd` worker extent locally.
+
+```sh
+python3 devkit/system_update.py PSP2UPDAT.PUP --inspect
+```
+
+`--host HOST --unit UNIT` selects a wired DevKit on the SDK TCP host or
+shared relay for the update. The command stages the unchanged PUP and
+worker in a private `host0:` directory, claims the update routes, and
+launches the worker after a power cycle. It serves the staged inputs across
+the two update phases, reacquires the same CPID after each reboot, and
+checks the system version at the end. Use `--stage-directory DIRECTORY`
+to choose where the temporary copies are kept. If the operation fails
+after staging, the host reports the retained directory.
+
+The original SDK launch and notice layouts, three genuine PUPs, and a
+simulated two-phase update were checked offline. Actual installation, both
+reboots, and firmware readback on the DevKit remain unverified.
+
+Target Manager accepts the same operations by registered DevKit name or
+hardware ID. Omit the selector to use the saved default.
+
+```sh
+python3 devkit/tm_reports.py update PSP2UPDAT.PUP "DevKit name"
+python3 devkit/tm_reports.py update-cp --usb-path BUS-PORT PSP2UPDAT.PUP "DevKit name"
+python3 devkit/tm_reports.py recover-cp --usb-path BUS-PORT cpupdater.bin "DevKit name"
+```
+
+The CP commands use the specified local mini-USB port. All three commands
+check the selected hardware ID before updating. Pass `--inspect` before
+the filename and omit the USB path and target to inspect the package locally.
 
 ### Battery Monitor
 
@@ -1447,6 +1670,10 @@ with stale note offsets, run `parse_core.py FILE --salvage-incomplete --json
 OUTPUT`. It keeps the notes before the first invalid offset, reports the
 discarded tail, and records the boundary in the JSON `salvage` field.
 
+Run `parse_core.py FILE --native-identity` to compare the native filename's
+PID and program against the saved process note. Renamed dumps still report
+the saved identity. Add `--salvage-incomplete` for a cancelled dump.
+
 For detailed dump analysis, install [psp2_core_parse](https://github.com/shoui520/psp2_core_parse)
 or [psp2_gpucrash_parse](https://github.com/shoui520/psp2_gpucrash_parse) in the
 same Python environment. `--details` selects the GPU parser for an ELF
@@ -1465,8 +1692,29 @@ python3 devkit/parse_core.py dump.psp2dmp --details --gpu-dump-dir capture-folde
 python3 devkit/psp2coreview.py -q --script commands.txt --elf APP.elf dump.psp2dmp
 ```
 
+For a saved DWARF 5 frame, supplying the exact packed VitaSDK ELF with
+`--elf` lets the private GDB core fill selected missing instruction bytes
+at captured or recovered PCs. The viewer checks the module fingerprint,
+load layout, relocation sites, and any captured bytes in the window.
+The ELF supplies missing bytes as linked. An omitted runtime patch
+cannot be recovered from the ELF.
+
 In Core View scripts, `corefile status --sdk-text` and
 `process status --sdk-text` print the stock status columns.
+`process stop-reason` and `thread stop-reason [SELECTOR]` give the saved
+raw reason, the SDK reason code and name, and any applicable stop ID.
+The stock saved reader supplies zero for stop attributes and the report
+marks them as unrecorded.
+`process waits` and `thread wait-info [SELECTOR]` show raw and typed
+saved wait details. Synchronization objects are joined through their
+recorded waiter rows.
+`process stack-usage` reports recorded peak and current stack usage,
+saved stack pointers, and available dump bytes for every thread.
+`thread save-stack [--replace] FILE [SELECTOR]` exports the active stack
+from the saved SP to the stack end when the dump contains that full range.
+`coredump device-owners` links saved device owners to the matching
+process, application, and budget records. It retains unresolved IDs
+and identifies the source notes that were readable.
 `coredump memory-coverage` reports declared and available ELF memory bytes.
 For dumps with version 17 `SUMMARY_INFO`, it also names the native mini
 and full memory counters. Use the `pt_load` totals to measure the saved
@@ -1537,10 +1785,14 @@ use their recorded call-site line when the ELF identifies it.
 prints its annotation. `stack frame LEVEL` uses GDB's frame level. Use
 `stack context` to read the selected frame's source document and line
 bounds. `stack source FIRST COUNT` also returns the requested lines.
-Add `--sdk-text` to either command to include the SDK filename and line
-in `sdk_source` when the matching ELF supplies them. `stack source
+Add `--sdk-text` to either command to include the SDK filename, line and
+source range in `sdk_source` when the matching ELF supplies them. `stack source
 --sdk-text` uses that line to choose the default source window. Explicit
 line windows and local source lookup still work with this option.
+Use `stack context --sdk-text sdk:INDEX` or
+`stack source --sdk-text sdk:INDEX [FIRST COUNT]` to browse a particular
+SDK frame, including an inline source-only frame. The evaluator keeps its
+current GDB frame.
 Use `process source ADDRESS` to look up a direct address in a matching
 linked ELF with `pyelftools` and DWARF line-table version 2–4. It reports
 the recorded filename and line, plus a local source file when available.
@@ -1554,12 +1806,19 @@ matching stock-linked ELF when GDB cannot read its linked debug sections.
 the current physical GDB frame for expression evaluation.
 
 `locals info` lists the selected frame's variables with their types,
-value previews and saved addresses where available. Use
+value previews and saved addresses where available. Add `--sdk-text`
+to `locals info` or `locals item` to use SDK Watch formatting. Use
 `locals item INDEX`, `var info EXPRESSION`, and
 `var children EXPRESSION FIRST COUNT` to inspect a variable or a page
 of its children. `var child EXPRESSION INDEX` selects one child by its
 zero-based position. Quote expressions that contain spaces when giving
-child indices. `stack evaluate --sdk-text EXPRESSION` prints an
+child indices. Both commands accept `--sdk-text` and `--radix 10|16`
+before the expression. For a typed expression, add
+`--sdk-text --path 18.0` before the expression to open child 18 and then
+child 0. The item or page indices apply to the resulting property.
+Append `, na` to the expression to omit address prefixes from the
+nested SDK-text values.
+`stack evaluate --sdk-text EXPRESSION` prints an
 unformatted value and all its immediate children in the SDK command's
 format. `stack evaluate "$sp"` and other ARM general-register expressions
 use the selected stack frame. `var $sp` and `registers core` show the
@@ -1598,15 +1857,26 @@ names that compose a mask. `--radix 16` shows the stock 32-bit hex form.
 The `, x`, `, i`, and `, u` suffixes preserve names in SDK-text mode.
 If the C ELF declares an enum tag without a typedef, use the `enum`
 keyword in a GDB cast, as in `var info --sdk-text "(enum SceIoMode)3"`.
+Add the SDK Watch suffix `, en` to omit the parenthesized numeric value.
+Named masks retain their component names and any unmatched bits.
 `var "EXPRESSION, b"`, `stack evaluate` and `var info` accept Vita Watch
 format suffixes. The local formats cover integers, half-precision display,
 saved memory views, and Shift-JIS or EUC-JP strings. For example,
 `var "0x12345678, b"` prints the 32-bit binary value.
+Append `, t` for the expression's declared type. For example,
+`var "seed, t"` reports `int` when `seed` has that type in the saved frame.
+Ordinary C arrays and data pointers use stock spacing such as
+`const unsigned int[2]` and `unsigned int(*)[4]`.
 Use `var "ADDRESS, m"` for up to 16 saved bytes with a CP1252 preview,
 or `ma` for up to 64 bytes of CP1252 text. The `mw`, `md`, and `mq`
 suffixes group up to 16 bytes into little-endian 16-, 32-, and 64-bit
 hexadecimal values. `mu` shows the 16-bit values alongside UTF-16 text.
 The view stops at the first missing saved byte and omits incomplete groups.
+In SDK-text mode, add `na` to any of these six formats to omit the
+address prefix. Both `na m` and `nam` spellings work.
+Bare `, na` omits the address in previews of saved narrow character
+arrays and pointers. Indexed and paged queries still expose their saved
+children.
 The `ssj` and `sej` suffixes decode saved string pointers. With an integer
 expression, they display its low byte in the SDK character format.
 `x` and `X` select lowercase and uppercase hexadecimal digits.
@@ -1621,16 +1891,50 @@ floating-point bit pattern.
 `c` displays the low byte as a number and its Windows CP1252 character.
 `s` and `s8` display UTF-8 C strings. Pointer text ends at a saved NUL.
 For an array, the declared extent bounds both the string and its children.
+An explicit `, s` or `, s8` preview in `--sdk-text` mode uses the SDK's type
+spelling and prints the captured text, including control bytes.
+Use `var child --sdk-text 'EXPR, s8' INDEX` or
+`var children --sdk-text 'EXPR, s8' FIRST COUNT` to read individual bytes
+or pages of up to 64 children. These commands read only the requested
+saved bytes.
+The same indexed and paged commands accept `, su` for saved 16-bit
+UTF-16 units. The explicit format also displays 16-bit scalar values
+and accepts signed or intrinsic `wchar_t` pointers and arrays.
+For an explicitly formatted array, `stack evaluate --sdk-text` prints its
+full saved child collection. It reads each page within the declared
+extent. Use `var children` to select a smaller range.
+In `--sdk-text` mode a narrow C string literal is displayed as `char *`
+with its decoded text. It has no saved address or child entries.
+The SDK view displays supported UTF-16 wide literals as `wchar *`.
+In SDK-aware expressions, `$tid` is the selected physical thread's saved
+32-bit Vita thread ID. `$tpid` is the saved Vita process ID and has SDK
+type `unsigned int`. Selecting another saved thread or frame keeps the
+same process ID. `$frame` is the selected SDK stack frame number as a
+32-bit `int`. Inline frames have their own numbers even when they
+share an instruction address with the caller.
+`$module_base_address` is the selected saved frame's lowest executable
+module address as a 32-bit `void *`. A mapped module without an executable
+segment yields a null pointer.
+In `--sdk-text` queries, these pseudo-registers also work inside supported
+numeric, memory and UTF-16 formats.
+In SDK-text arithmetic, `$pc` includes the selected frame's Thumb bit
+when GDB needs an integer value for the expression.
 `var "ADDRESS, stackTrace"` prints an address and its module and function
 when the saved ARM unwind tables identify them. With `pyelftools` and a
 matching local ELF, it can show a typed function declaration and the
 source line for an address inside the function.
-`--sdk-error-table FILE` reads the SDK's `error_table.csv` for `hr`
-formatting and exposes matching error symbols and display IDs.
+The `hr` format resolves values through bundled error aliases. With
+`--error-table FILE`, it also reads an existing headerless
+`error_table.csv` with `DISPLAY_ID,VALUE,NAME` columns. Custom tables
+can omit the display ID and use `VALUE,NAME`.
 `thread list --sdk-text` prints thread locations from local symbols,
 saved ARM unwind ranges or the saved PC.
 `module list --sdk-text` prints the SDK's decimal module IDs, load
 addresses, address spans and resolved symbol paths.
+`module unload-symbols SELECTOR` removes that module's local ELF from
+the saved session. Select by index, `id:ID`, or an unambiguous name.
+`coredump load-symbols` searches the same configured paths. With exact
+ELF matches it adds rediscovered providers after those already loaded.
 `registers system` and shortcuts such as `$TPIDRURO` read saved ARM
 control and fault registers. `module info SELECTOR` shows which local
 symbol candidates were tried and the result of each attempt.
@@ -1651,9 +1955,17 @@ buffered source-cursor events between 0 and 50, then reports the increasing
 program-header percentages for the SDK's ELF core layout. Use `--progress`
 for the viewer's byte-read updates and final load result.
 
-`psp2coreview.py --version --sdk-corefile-api DLL` adds the version of a
-local stock CoreFile API DLL to the viewer version output. It reads the
-DLL's version resource using the optional `pefile` Python package.
+Use `tm_reports.py coredump FILE` to print a saved core report directly
+or from the Target Manager prompt. It shows progress and the recorded
+process, stop, memory and system details.
+
+`psp2coreview.py --version` prints the local viewer version.
+For sources moved from their recorded build directory, pass
+`--source-map BUILD_PREFIX LOCAL_DIRECTORY`. Address and frame lookups
+use the mapping to read local source while reporting the recorded path.
+`process disassembly nop-plan ADDRESS [COUNT]` reports the NOP encoding
+and original bytes for each instruction in a saved selection. It uses
+the exact ELF mapping symbols across ARM, Thumb16 and Thumb32 ranges.
 
 `fiber list` lists the fibers saved in the dump. Select one by name,
 index, or `id:ADDRESS` with `fiber info`, `fiber registers`, or
@@ -1683,6 +1995,8 @@ accepts `--sdk-text [view|check|both]`. With the mode omitted, the text
 includes the state table, chunk list and check summary. For an incomplete
 saved heap, SDK text can report each unavailable region in segment order
 and retain the counts from regions cached before the first failed read.
+For a saved `view` of complete linear chunks, the free-list checker is
+optional. The `check` and `both` modes still validate the free-list graph.
 It also reports an unreadable next segment descriptor when the preceding
 layout is available. JSON leaves the total unavailable for these captures.
 For a complete heap with supported findings, check mode counts through
@@ -1808,6 +2122,18 @@ Use `record --sdk-filters` for the stock 32-count dead zone and zero
 noise threshold, or pass `--deadzone WIDTH` and `--filter THRESHOLD`.
 The filters also reduce repeated inactive touch samples.
 
+Target Manager accepts the stock `record`, `recordex`, and `playback`
+commands. The direct commands use binary stdout and stdin.
+
+```sh
+python3 devkit/tm_reports.py --socket "$SOCK" record controller filter=9 > clip.ctrl
+python3 devkit/tm_reports.py --socket "$SOCK" playback < clip.ctrl
+```
+
+Inside the interactive prompt, use `recordex --output clip.ctrl all`
+and `playback --input clip.ctrl`. An optional DevKit name or hardware ID
+selects one of the supplied registered owners. Press Ctrl-C to stop recording.
+
 Use `controller_capture.py ports --socket "$SOCK"` for the live port and
 device types. `panel-info --socket "$SOCK"` reports the front and rear
 active and display bounds as `min_x, min_y, max_x, max_y`, along with the
@@ -1829,6 +2155,11 @@ To pair a DualShock 3, connect it to the command host over USB and run
 The command registers the pad on that DevKit and verifies the address
 written to the controller. Relay packet capture and text logs obscure the
 Bluetooth link key in the registration response.
+The Target Manager prompt accepts `pair-ds3 [DEVKIT]` and its `pair`
+alias. The same prompt accepts `pair-ds4 [DEVKIT]` to run the native
+pairing tool and display its progress and completion. Use an active
+registered owner socket. DualShock 4 pairing requires PS TV Emulation
+with Bluetooth enabled before switching modes.
 
 `set-rapid-fire INDEX --mask MASK --trigger TRIGGER --target BUTTONS
 --delay N --make N --break N --socket "$SOCK"` sets a firmware rule on
@@ -1871,6 +2202,24 @@ python3 devkit/sulpha.py capture.sul --play --from-index 240 --play-control
 
 Playback emits JSON Lines at capture-time pace. With `--play-control`,
 send `pause`, `resume` or `quit` as individual lines on stdin.
+
+Use `--stock-event-range START:STOP` on a saved `.sulpha` archive to list
+events as the SDK's closed time query does. The endpoints are seconds
+relative to the first event. Local timestamps use the reader's timezone.
+Set `TZ` to the same IANA timezone used to open the capture in the SDK when
+comparing results across daylight saving transitions.
+The SDK range query omits the final stored event for positive seek ticks.
+Use `--from-time` for an ordinary listing through the end of the capture.
+
+`--save-as OUTPUT --capture-range START:STOP` supports chronological
+UTC and Unspecified timestamps in the same archive. It also supports
+chronological Local timestamps, including a forward offset change.
+Selection bounds use decoded wall time. The same clock support applies
+to `--trim OUTPUT` with `--capture-range` or `--retain-seconds`.
+Save Selection also handles a start in the repeated fall-back hour
+when the capture contains a single recorded occurrence of that hour.
+Trim retains its ambiguity check. Mixed Local kinds, backward wall
+times and unrepresentable Local starts fail before publication.
 
 Add `--format-calls` to `--call-log` to include the SDK's plain call signature
 and return text alongside the captured argument values.
@@ -1940,6 +2289,18 @@ sidecars.
 With `--host-events`, it also includes the local `_TMSERVER_` file-serving
 schema as `source=host`. That row describes the generated capture
 schema and has no native packet index or observation timestamp.
+
+Use `query-schemas` to read the current provider definitions without
+recording. Select the registered debug host with `--socket`, or
+supply `--host` and `--unit`. The command emits the local
+`_TMSERVER_` definition and the selected requester's CP definitions
+as JSON lines. A native refusal emits its raw result and exits with
+status 1. The output can feed Monitor through
+`--event-viewer-callbacks JSONL TARGET_ID`.
+
+```sh
+python3 devkit/event_capture.py query-schemas --socket "$SOCK" --target-id 41 > schemas.jsonl
+```
 
 To share an Event Viewer filter across commands, use the same local
 state file and target ID. Set replaces the ordered list. The watcher
@@ -2029,6 +2390,15 @@ raw recording's clock and preserves capture order for equal timestamps.
 python3 devkit/sulpha.py capture.sul --write-sulpha capture.sulpha
 ```
 
+Use `--schema-raw COMPANION.sul` when a filtered raw capture omits an
+agent profile. The companion should contain that agent's matching wire
+profile. The exporter uses the captured definitions for agents already
+described in the input and adds companion profiles only for events
+that need them. Raw inspection also uses the companion for events
+whose agent profile is absent from the input.
+The same companion option works with `--save-as OUTPUT --capture-range
+START:STOP` when selecting directly from a raw capture.
+
 Use `--ngs` on either capture format to inspect synthesizers, racks,
 voices, modules, patch connections and PCM sinks. To inspect an earlier
 state, pass `--at-event INDEX` using the zero-based `event_index` from the
@@ -2077,22 +2447,37 @@ stability and argument types.
 python3 profile/dtrace_script.py --socket "$SOCK" --list 'syscall::sceKernelDelayThread:*'
 ```
 
+Render an SDK-style table offline with `--read-probes probes.jsonl`. Add
+`-v` to show the stability attributes and argument types present in a
+listing captured with `--probe-info`.
+
 Use a Vita-compatible D compiler to turn a D script into an ILP32 DOF
 object. On Linux, the compile-only adapter builds with DIF/DOF-producing
 `libdtrace`, verified with Oracle DTrace 1.2.1 and its development headers.
-Link `profile/dtrace_compile.c` with `-ldtrace -ldl` on Linux, using the library's include
-and library paths. The adapter opens the compiler without a local DTrace
-device. For the SDK's 32-bit `libdtrace10.dll`, build it with MinGW-w64.
+The runner looks up named timers before enabling the compiled program.
+For example, `tick-17ms`, `profile:::tick-17ms` and `*:::tick-17ms`
+can all select the same timer. A provider pattern such as
+`prof*:::tick-31ms` also provisions an exact timer. Patterns in the
+timer name match already registered probes.
+Link `profile/dtrace_compile.c` with `-ldtrace -ldl` on Linux, using the
+classic DIF/DOF library's include and library paths. The adapter can
+compile locally without a DTrace device.
 
 ```sh
-i686-w64-mingw32-dlltool -d profile/libdtrace10.def -l libdtrace10.a
-i686-w64-mingw32-gcc -O2 profile/dtrace_compile.c libdtrace10.a -o dtrace-compile.exe
+cc -O2 profile/dtrace_compile.c -ldtrace -ldl -o dtrace-compile
 ```
 
-Keep the SDK's `libdtrace10.dll` and `pthreadVC210.dll` available to the
-adapter, with the x86 Visual C++ 2010 runtime. The adapter takes an input
-script and an output path. For example, this script counts delays of
-65,000 microseconds by process and thread.
+The adapter takes an input script and an output path. Its `-q` and
+`-F` flags set `-x quiet` and
+`-x flowindent` in the companion options DOF. Source directives such as
+`#pragma D option flowindent=unset` can clear these settings.
+The switches `-C -e -F -H -q -S -v -w -Z` can be grouped, as in
+`-eFqS`. End the group with `-s` or a probe selector to supply an
+operand in the same argument (`-eZstimer.d`) or the next one
+(`-eZs timer.d`). Pass model and artifact switches such as `-64`
+and `-G` as separate arguments.
+For example, this script counts delays of 65,000 microseconds by process
+and thread.
 
 ```d
 syscall::sceKernelDelayThread:entry
@@ -2106,7 +2491,7 @@ syscall::sceKernelDelayThread:entry
 ```
 
 ```sh
-dtrace-compile.exe delay.d delay.dof
+./dtrace-compile delay.d delay.dof
 python3 profile/dtrace_script.py --socket "$SOCK" --dof delay.dof --seconds 5 --out delay.jsonl
 ```
 
@@ -2176,8 +2561,12 @@ With `--compiler-options`, the runner forwards `-b` and numeric `-x`
 settings for `bufsize`, `dynvarsize`, `aggsize`, `strsize`, `specsize`,
 `nspec`, `cpu` and `ustackframes` before compiling the source. It forwards
 `cleanrate`, `aggrate`, `switchrate`, and `statusrate` as nanosecond intervals.
+During capture, `setopt()` can retime aggregation and principal-buffer
+polls through `aggrate` and `switchrate`, using the existing poll anchors.
+Rate values accept SDK spellings such as `+40Hz`. Set `statusrate` before
+capture starts.
 It also forwards `ring`, `fill`, and `switch` for `bufpolicy` and
-`auto` and `manual` for `bufresize`. The formatter options `stackindent`,
+`auto` and `manual` for `bufresize`. The presentation options `stackindent`,
 `aggsortkey`, `aggsortrev`, `aggsortpos` and `aggsortkeypos` follow the same
 source precedence, as do `quiet` (`-q`), `flowindent` (`-F`) and `rawbytes`.
 The companion DOF supplies the effective values after source pragma
@@ -2229,9 +2618,7 @@ image without requiring a target.
 `dtrace-compile -64` selects LP64 for offline D program and report
 generation. Use the default ILP32 model or `-32` for DevKit captures.
 `--provider-modules` lists local modules opened by the compiler library.
-Use `dtrace_script.py --list` for target probes. The SDK-linked compiler
-adapter's `--check-environment` checks `SCE_PSP2_SDK_DIR` and the SDK
-compiler and linker paths.
+Use `dtrace_script.py --list` for target probes.
 
 `dtrace_script.trace()` accepts `drop_handler`, `fault_handler`,
 `option_handler` and `buffered_handler` callbacks. With a `Formatter`,
@@ -2246,6 +2633,18 @@ the native formatter to get the SDK byte-dump layout.
 The capture command reports drops from its status and buffer samples to
 stderr, including in quiet mode.
 
+For a capture that uses `setopt("version", ...)`, pass
+`--initial-language-version VERSION` when the starting D language level
+is known. The runner can still reproduce an unconditional refusal or
+reduction to the minimum level without that information. If the initial
+level or a host-only setter outcome is unknown, the record carries
+`setopt_compatibility` and processing continues.
+
+Active wrapped negative `aggrate` and `switchrate` values retain their
+original signed values in option records. The runner spaces snapshot
+sweeps at least 100 ms apart during a negative interval and resumes the
+original polling phase when a positive interval arrives.
+
 `-b` and `-x` override file settings. Run the script with `--help` for
 the accepted option names. The runner supports `switch`, `fill`, `ring`
 and the native PAMP-backed `fill_hw` policy. Use `--hardware-trace PATH`
@@ -2259,12 +2658,24 @@ Trace events include the native probe name, record IDs and format strings.
 The client keeps aggregation IDs and reports buffer errors and drops.
 
 For a title's own USDT probes, generate the C header with
-`dtrace-compile -h providers.d probes.h`. Compile the title's ARM and
+`dtrace-compile -h providers.d probes.h`. Use
+`dtrace-compile --vita-header -h -s providers.d -o probes.h` for the Vita
+macro layout and its `NDTRACE` build switch. Compile the title's ARM and
 Thumb call sites, then generate the patched objects and registration ELF
 in a new directory:
 
 ```sh
 python3 profile/dtrace_link.py -G -s providers.d generated-probes arm.o thumb.o
+```
+
+For providers that use local includes or macros, give the header generator
+and the linker the same preprocessing options. The linker requires the native
+compiler and `cpp` for this mode. Quoted includes resolve relative to the
+provider file. `-D`, `-U`, `-I` and `-X` keep their command-line order.
+
+```sh
+python3 profile/dtrace_link.py -G -C --compiler dtrace-compile \
+    -I include -D ENABLE_PROBES=1 -s providers.d generated-probes arm.o thumb.o
 ```
 
 The native linker accepts multiple providers and up to ten supported 32-bit
@@ -2274,7 +2685,10 @@ argument declarations per probe. It accepts `short int` and
 canonical `char *` or `void *` spelling.
 
 Provider files can define local typedefs of supported single-word
-integer types and named enums with optional signed decimal values.
+integer types and named enums with integral constant expressions.
+Bounds also accept the verified CTF sizes and offsets of bit-fields and
+anonymous aggregates with named members. Arguments can use supported
+pointer and array forms for those declarations.
 Declare the types before the probes that use them. The generated
 registration stores the typedef name or `enum NAME` in the native and
 translated type lists. A separate D consumer supplies the CTF definitions
@@ -2283,6 +2697,17 @@ it needs for typed `args` expressions.
 A probe can use a second prototype to select or reorder named arguments.
 For example, `probe entry(unsigned int count, int state) : (int state);`
 exposes native slot 1. Each output parameter keeps its original type.
+The linker resolves pointer typedef chains while preserving the declared
+type names in the native argument report. Pointer views can reorder
+`float *` and `double **` and expose a compatible object pointer as
+`void *`. Each of those arguments uses one 32-bit slot on Vita.
+Pointer qualifiers, literal array bounds, array typedefs, and function-pointer
+declarations use the SDK's recorded type names. An omitted outer array bound
+appears as `[0]`. Function-pointer signatures use the stock canonical
+`int (*)()` spelling at the corresponding pointer depth.
+Array bounds may use supported integral constant expressions and `sizeof`
+on types with known Vita layouts. Nested callback and array declarators
+preserve their recorded dimensions and argument maps.
 
 Static scalar-to-struct translators can declare integer members and
 initialize them from the named input or the input plus a 32-bit decimal
@@ -2310,10 +2735,15 @@ python3 profile/dtrace_link.py -G --compiler dtrace-compile -x late=dynamic \
     -s providers.d generated-probes arm.o thumb.o
 ```
 
+If you already have the matching unlinked provider DOF from a successful
+compilation, pass it with `--translator-dof FILE`. The linker checks the
+member declarations and provider bindings against the source, then validates
+the saved member instructions. This path runs without a compiler.
+
 The linker imports the compiler's integer member DIF, including
 comparisons, tests, and forward branches within the same member.
 It also imports compiler-declared `this->` scalar integer locals with
-1-, 2-, or 4-byte CTF widths. Each member must assign a local on every
+1-, 2-, 4-, or 8-byte CTF widths. Each member must assign a local on every
 path before reading it.
 Division and remainder require a literal divisor on every path to the
 instruction. Unsigned divisors must be positive. Signed divisors must
@@ -2324,10 +2754,18 @@ external relocations fall outside this path. Use `--read-program` to
 inspect the export links, members and local slots in a raw DOF.
 
 The DevKit 3.65 USDT runtime supplies R0–R3 and reports zero for the
-remaining slots. The stock compiler accepts a by-value `uint64_t` probe
-declaration and emits an eight-byte `args[]` result. That DIF expression
+remaining slots. For an identity argument map, an undeclared raw `argN`
+inside those four registers can still expose the register's current
+value. Use the declared arguments for typed analysis. The stock compiler
+accepts a by-value `uint64_t` probe declaration and emits an eight-byte
+`args[]` result. That DIF expression
 reads a single slot, and Fasttrap supplies one 32-bit register word per
-slot. The native linker requires each declared value to fit in one word.
+slot. The native linker defaults to declarations that fit in one word.
+Use `dtrace_link.py -G --wide-arguments-as-raw-words` to preserve a 64-bit
+integer declaration with an implicit identity map and inspect the actual
+`arg0` through `arg3` register words. The formal types retain their order.
+A 64-bit value can occupy two registers, and its alignment can move a
+later formal to the stack, outside the firmware's four slots.
 Probe calls can be in global or local ARM/Thumb functions.
 Local functions keep their names in the trace and use hidden relocation aliases
 in the linked objects. The SDK and native linker handle `R_ARM_PC24`,
@@ -2340,25 +2778,36 @@ Use `--raw-dof` to write a provider DOF and patched objects. The raw DOF
 retains its function relocations. Use `--lazyload` for a relocatable ELF
 whose DOF is registered by your code.
 
-The SDK-backed adapter also accepts
-`dtrace-compile.exe -G providers.d generated-probes arm.o thumb.o`.
-The Sony toolchain fixture registered and fired probes in both ARM and Thumb
-functions on the DevKit. The native linker has been compared offline against
-those same stock patched objects and registration sections. A separate ARM
-comparison matched the stock native and translated type lists, argument
-maps, call-site patches, and probe-address relocations for typedefs,
-enums, and named argument selection and reordering.
+Use `dtrace_link.py -G` for registration objects. The native linker
+supports ARM and Thumb probe sites and emits type lists, argument maps,
+and registration relocations for typedefs, enums, and named argument
+selection and reordering.
 
 Build the Linux formatter with the same libdtrace development headers to
 render `printf()`, `printa()` and stack actions. Each rendered action adds a `text` field
 to its first record in the JSONL output. Like Sony's DTrace consumer, the
 runner collects the aggregation buffers before consuming the trace
-records for that pass. The formatter applies `clear()`, `trunc()`,
+records for that pass. JSONL preserves a `system()` action as inert data.
+Its first field includes `system.format_hex` and the recorded arguments.
+The formatter applies `clear()`, `trunc()`,
 `normalize()`, and `denormalize()` in record order. The final aggregation
 rows retain raw values and include the normalization factor when present.
-The formatter also applies `aggsortkey`, `aggsortkeypos`,
-`aggsortpos`, and `aggsortrev` to the applicable snapshot and
-`printa()` output.
+JSON-only output also applies these aggregate actions in record order.
+A single-variable `printa()` with verified ordering adds an
+`aggregations` snapshot. A join adds `joined_aggregations` when the
+column layouts and ordering are verified.
+Ranked `trunc()` supports counts, sums, minima, maxima, averages,
+standard deviations with valid moments, and `quantize()` or
+`lquantize()` histograms with exact native comparison
+weights. Compatible keys with different widths can use the same
+ordering when their native record extents are distinct. Use the
+formatter for ranked truncation of other layouts.
+Both the native formatter and structured JSON apply `aggsortkey`,
+`aggsortkeypos`, `aggsortpos` and `aggsortrev` to the applicable
+snapshots. In JSON, `setopt()` updates the order for subsequent
+`printa()` actions. If the final sort cannot be reproduced, the
+summary sets `aggregation_sort_unavailable` and the output retains
+the aggregate rows.
 
 Use `--stock-aggregation-refresh` to match the SDK's software consumer
 cadence. It refreshes aggregates before processing each CPU's principal

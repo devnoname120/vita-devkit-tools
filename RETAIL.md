@@ -1,4 +1,4 @@
-# psp2-tooling on a retail Vita
+# vita-devkit-tools on a retail Vita
 
 The DevKit tools also run on a retail Vita, with the DevKit's Target Manager modules ported to
 it. They were tested on a real PCH-2000, firmware 3.65 with Ensō and taiHEN; only 3.65 is

@@ -10,6 +10,8 @@ from pathlib import Path, PureWindowsPath
 import re
 import struct
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
+import zlib
 
 
 SDB_NAMESPACE = '{http://sce/sdb}'
@@ -30,12 +32,79 @@ def sdb_xml(data):
     if data.startswith(b'\x1f\x8b'):
         try:
             return gzip.decompress(data)
-        except (EOFError, OSError) as error:
+        except (EOFError, OSError, zlib.error) as error:
             raise ValueError(f'Invalid compressed Cg shader debug database: {error}') from error
     return data
 
 
-def read_sdb(data):
+def native_sdb_sources(data):
+    """Return the first CDATA source node from each native file entry."""
+    parser = expat.ParserCreate(namespace_separator='}')
+    file_path = ['sdb', 'allFiles', 'file']
+    source_path = [*file_path, 'fileSource']
+    path, sources = [], []
+    source_seen = eligible = False
+    cdata_start, text = None, []
+
+    def start(name, _):
+        nonlocal source_seen, eligible
+        path.append(name.removeprefix('http://sce/sdb}'))
+        if path == file_path:
+            sources.append(None)
+            source_seen = False
+        elif path == source_path:
+            eligible = not source_seen
+            source_seen = True
+        elif eligible:
+            eligible = False
+
+    def end(_):
+        nonlocal eligible
+        if path == source_path:
+            eligible = False
+        path.pop()
+
+    def characters(value):
+        nonlocal eligible
+        if cdata_start is not None:
+            text.append(value)
+        elif eligible and value.strip(' \t\r\n'):
+            eligible = False
+
+    def begin_cdata():
+        nonlocal cdata_start
+        if eligible:
+            cdata_start = parser.CurrentByteIndex
+
+    def end_cdata():
+        nonlocal cdata_start, eligible
+        if cdata_start is None:
+            return
+        parsed = ''.join(text)
+        marker = b'<![CDATA['
+        if data.startswith(marker, cdata_start):
+            raw = data[cdata_start + len(marker):parser.CurrentByteIndex].decode('utf-8', errors='replace')
+            # Expat normalizes XML line endings. The native listing uses
+            # the original CDATA bytes for text length and line trimming.
+            if raw.replace('\r\n', '\n').replace('\r', '\n') == parsed:
+                parsed = raw
+        sources[-1] = parsed
+        text.clear()
+        cdata_start, eligible = None, False
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.StartCdataSectionHandler = begin_cdata
+    parser.EndCdataSectionHandler = end_cdata
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as error:
+        raise ValueError(f'Invalid Cg shader debug XML: {error}') from error
+    return sources
+
+
+def read_sdb(data, *, source_schema=False):
     data = sdb_xml(data)
     try:
         root = ET.fromstring(data)
@@ -45,6 +114,8 @@ def read_sdb(data):
         element.tag = element.tag.removeprefix(SDB_NAMESPACE)
     if root.tag not in ('sdb', 'shaderDatabase'):
         raise ValueError(f'Unexpected Cg debug root element {root.tag!r}')
+    if source_schema and (root.tag != 'sdb' or root.find('allFiles') is None):
+        raise ValueError('SDB source locations require an sdb root with an allFiles element')
     raw_guid = root.find('guid')
     guids = {}
     if raw_guid is not None:
@@ -57,14 +128,23 @@ def read_sdb(data):
     output = dict(attributes=root.attrib, **guids)
     output['compile_options'] = [element.attrib for element in root.findall('compileOptions/option')]
     files = []
-    for item in root.findall('allFiles/file'):
+    file_entries = root.findall('allFiles/file')
+    if source_schema:
+        file_entries = root.find('allFiles').findall('file')
+        source_text = native_sdb_sources(data)
+    else:
+        source_text = None
+    for index, item in enumerate(file_entries):
         source = item.find('fileSource')
         info = item.find('fileInfo')
         entry = dict(attributes=item.attrib,
                      include_references=[row.attrib for row in item.findall('includeReference')])
         if info is not None:
             entry['file_info'] = info.attrib
-        if source is not None:
+        if source_text is not None:
+            if (native := source_text[index]) is not None:
+                entry['source'] = native
+        elif source is not None:
             entry['source'] = ''.join(source.itertext())
         files.append(entry)
     output['files'] = files
@@ -80,8 +160,10 @@ def disassembly_sources(database):
     files = {}
     for entry in database.get('files', ()):
         attrs = entry['attributes']
-        if attrs.get('fileID', '').isdecimal() and attrs.get('userSpecifiedFileName') and 'source' in entry:
-            files[int(attrs['fileID'])] = PureWindowsPath(attrs['userSpecifiedFileName']).name, entry['source'].split('\n')
+        file_id = attrs.get('fileID', '').strip()
+        if re.fullmatch(r'[+-]?[0-9]+', file_id) and 'userSpecifiedFileName' in attrs and 'source' in entry:
+            files[int(file_id) & 0xffffffff] = (
+                PureWindowsPath(attrs['userSpecifiedFileName']).name, entry['source'].split('\n'))
     sources = {}
     for entry in database.get('debuglocations', {}).get('children', ()):
         if entry['kind'] != 'debugloc':
@@ -90,12 +172,12 @@ def disassembly_sources(database):
         try:
             program, instruction = int(attrs['progid']), int(attrs['instrid'])
             file_id, line, _ = map(int, attrs['location'].split(':'))
-            filename, text = files[file_id]
+            filename, text = files[file_id & 0xffffffff]
         except (KeyError, ValueError):
             continue
-        if 1 <= line <= len(text):
-            content = text[line - 1].strip(' ')
-            sources[program, instruction] = f'{filename}:{line} ' + (content if len(content) > 1 else '')
+        line &= 0xffffffff
+        content = text[line - 1].strip(' ') if 1 <= line <= len(text) else ''
+        sources[program, instruction] = f'{filename}:{line} ' + (content if len(content.encode('utf-8')) > 1 else '')
     return sources
 
 
@@ -176,11 +258,15 @@ def rename_includes(sources):
     return {filename: ''.join(text) for filename, text in lines.items()}
 
 
-def sdb_candidate(file, expected=None):
+def sdb_candidate(file, expected=None, *, source_schema=False):
     row = dict(file=str(file))
+    failure_kind = 'sdb_load_failed'
     try:
-        xml = sdb_xml(file.read_bytes())
-        database = read_sdb(xml)
+        data = file.read_bytes()
+        failure_kind = 'sdb_parse_failed'
+        xml = sdb_xml(data)
+        database = read_sdb(xml, source_schema=source_schema)
+        failure_kind = None
         key = database.get('binary_guid'), database.get('source_guid')
         if None in key:
             raise ValueError('SDB does not contain both shader GUIDs')
@@ -188,11 +274,14 @@ def sdb_candidate(file, expected=None):
             raise ValueError('SDB source or binary GUID differs from the requested identity')
         row['sha256'] = sha256(xml).hexdigest()
     except (OSError, ValueError) as error:
-        return dict(row, error=str(error)), None, None
+        row['error'] = str(error)
+        if source_schema and failure_kind is not None:
+            row['diagnostic'] = failure_kind
+        return row, None, None
     return row, key, database
 
 
-def cached_sdb(directory, binary_guid, source_guid):
+def cached_sdb(directory, binary_guid, source_guid, *, source_schema=False):
     """Resolve the compiler's _<binary><source>.sdb cache suffix."""
     suffix = f'_{binary_guid:08x}{source_guid:08x}.sdb'
     expected = f'0x{binary_guid:08x}', f'0x{source_guid:08x}'
@@ -200,7 +289,7 @@ def cached_sdb(directory, binary_guid, source_guid):
     for file in sorted(directory.iterdir()):
         if not file.name.lower().endswith(suffix) or not file.is_file():
             continue
-        row, _, database = sdb_candidate(file, expected)
+        row, _, database = sdb_candidate(file, expected, source_schema=source_schema)
         candidates.append(row)
         if database is not None:
             matches.setdefault(row['sha256'], (file, database))
@@ -210,15 +299,16 @@ def cached_sdb(directory, binary_guid, source_guid):
     return dict(file=None, candidates=candidates, ambiguous=len(matches) > 1)
 
 
-def standalone_cached_sdb(program, directory, binary_guid, source_guid):
+def standalone_cached_sdb(program, directory, binary_guid, source_guid, *, source_schema=False):
     """Search the standalone SDK's cache, input directory and working directory in order."""
     searched = []
-    for path in (directory, program.parent, Path.cwd()):
-        if path is None or (path := path.resolve()) in searched:
+    for path in (directory, program.parent, Path('.') if source_schema else Path.cwd()):
+        if path is None or (root := path.resolve()) in searched:
             continue
-        searched.append(path)
-        if path.is_dir():
-            result = cached_sdb(path, binary_guid, source_guid)
+        searched.append(root)
+        if root.is_dir():
+            result = cached_sdb(path if source_schema else root, binary_guid, source_guid,
+                                source_schema=source_schema)
             if result['candidates']:
                 return dict(result, searched=[str(root) for root in searched])
     return dict(file=None, candidates=[], ambiguous=False, searched=[str(root) for root in searched])

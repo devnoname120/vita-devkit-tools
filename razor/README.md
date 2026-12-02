@@ -12,11 +12,10 @@ application must load `SceRazorHud` or `SceRazorCapture` before GXM
 initialization and call `sceGxmPadHeartbeat` each frame. The host can issue
 requests to the loaded Sony modules without linking the recorder in this repo.
 
-When building a Sony SDK `api_libgxm` sample, define
-`ENABLE_RAZOR_GPU_CAPTURE` for frame snapshots and `ENABLE_RAZOR_HUD` for
-performance tracing. Pass either or both as compiler definitions. The flags
-select the native module lifecycle in the sample. The capture flag also
-enables the sample's preset frame trigger.
+In a VitaSDK title, call `sceSysmoduleLoadModule` with
+`SCE_SYSMODULE_RAZOR_CAPTURE` for frame snapshots or
+`SCE_SYSMODULE_RAZOR_HUD` for performance tracing. Load the module before
+`sceGxmInitialize` and keep `sceGxmPadHeartbeat` in the render loop.
 
 ```sh
 python3 razor/target.py --socket "$SOCK" --pid "$PID" inspect
@@ -173,6 +172,14 @@ Sony's native salvage capture. The worker retains information about recent
 GXM jobs. A normal run produces no salvage file. When the firmware produces a
 salvage SGX, use `sgx_capture.py` to inspect it. Its memory can reflect writes
 after the recorded job.
+Salvage may omit a scene footer. If a job ends with a memory-end marker
+followed by another scene or the file footer, the inspector keeps the job
+and marks the missing footer in its report. Replay uses the captured scene
+boundaries and still requires complete VDM and the referenced resources.
+If a later retained job has no mapped command stream, the inspector lists
+its saved surface and memory records under `unattributed_jobs` in the JSON
+report. Replay continues with the surviving scenes and reports the missing
+scene header.
 
 The four existing `group=0..3` live configurations remain available. Use
 `trace-group=0..53` to select one of the full trace configurations:
@@ -473,7 +480,7 @@ comparing results. A stopped capture can still contain boundary-truncated jobs.
 Missing inputs leave a metric unavailable. With all its inputs present,
 the equation uses Razor's unsigned integer arithmetic. Subtraction saturates
 at zero, and division by zero returns zero. Cycle-range constants round to
-the nearest GPU cycle, as in `PSP2Razor.dll:0x101D60B0`.
+the nearest GPU cycle.
 When selector windows repeat a bit, the decoder uses the last recorded column.
 It also reconstructs sampled fields spanning multiple 16-bit columns.
 
@@ -528,23 +535,29 @@ originals. An include reference that disagrees with the source is rejected
 before extraction.
 Pass `--sdb FILE` to `shader_perf.py` to attach that metadata to a
 single GXP analysis. The source and binary GUIDs must both match. With
-the standalone analyzer and `--disasm`, captured SDB source locations
+`--disasm`, captured SDB source locations
 are shown beside the corresponding native instructions.
 
-Use the SDK's standalone GXP analyzer for its original disassembly,
-symbol listings and diagnostics.
+Use the native GXP analyzer for opcode listings, symbol bindings and
+instruction statistics.
 
 ```sh
-python3 razor/shader_perf.py shader.gxp --standalone-sdk /path/to/psp2shaderperf.dll \
+python3 razor/shader_perf.py shader.gxp --standalone \
     --language jp --disasm --symbols --stats
 ```
 
-This uses a caller-supplied 32-bit SDK 3.570 DLL and Unicorn. Choose
-`en` or `jp` for the SDK's text. `--stats` includes the native instruction
-counts and the localized `psp2shaderperf -stats` report. Use `--sdk RazorShaderPerf.dll`
-engine for compiled draw programs in a GPU capture.
-`shader_perf.py --version` reports the supported standalone SDK
-utility's build identifier.
+Choose `en` or `jp` for report headings, statistics labels, performance
+warning text and unsupported-version diagnostics. The structured warning
+and statistics fields keep their language-independent names.
+Plain `-lang` and `--lang` use the legacy one-input grammar and its
+argument precedence. Use `--language` for the extended command line,
+including multiple input files.
+`--standalone` selects the standalone register-accounting convention
+for GXP. `--version` reports the local analyzer version.
+For operand-level output, use `--disasm --disassembler FILE` with the
+Vita3K helper below. The report retains raw instructions when it cannot
+associate operand output with a unique position. For compiled draws,
+source annotations require a unique matching instruction span.
 
 For a whole SGX or GPU RZR, use `sgx_capture.py CAPTURE --cg-cache DIR
 --cg-associations FILE` to find compiler-cache names, or use `--cg-local DIR`
@@ -559,6 +572,25 @@ The standalone analyzer searches that directory first, then the GXP's
 directory, then the current directory.
 Distinct matching databases are reported as candidates. Select one
 with `--sdb FILE`.
+In legacy `-lang` mode the source label uses the native SDB's first
+CDATA source node. The listing includes one label for each matching
+stored instruction. The extended command line also accepts plain XML
+source text.
+
+Use `shader_perf.py CAPTURE.rzr --draws --disasm` to annotate compiled
+draws from embedded Cg sources. Indexed associations use the native
+stage, compiled program index, and default source slot in the first
+frame. Legacy associations use both shader GUIDs. Matching `--sdb` or
+cache entries take precedence when using the default slot. Path-only
+references require an explicit local source. Use `rzr.py --cg-sources`
+to inspect the records and extract sources. Select an embedded ordinal
+with `--cg-association STAGE PROGRAM ASSOCIATION`. Repeat the option to
+select sources for different compiled programs. An explicit selection
+applies to the named program ahead of local SDB matches.
+
+```sh
+python3 razor/shader_perf.py frame.rzr --draws --disasm --cg-association fragment 0 1
+```
 
 To embed a debug database in a GPU RZR, pass the native stage, program
 index and association index.
@@ -567,9 +599,25 @@ index and association index.
 python3 razor/gpu_rzr.py frame.sgx frame-source.rzr --cg-sdb vertex 1 0 shader.sdb
 ```
 
+Use `--cg-reference STAGE PROGRAM ASSOCIATION SOURCE_PATH` to store the
+native path-only form. The supplied path is written to the archive as text.
+For example, this adds a reference for the same program's next slot.
+
+```sh
+python3 razor/gpu_rzr.py frame-source.rzr frame-references.rzr \
+    --cg-reference vertex 1 1 shader.sdb
+```
+
+Appending to a legacy GPU RZR upgrades its Cg entries to indexed
+associations. The embedded source and binary GUIDs and shader stage
+identify the matching programs in the first captured frame. Each match
+receives the original filename and SDB at association index zero. Appending
+requires a complete frame and stops if an old entry has no match or two
+entries need the same slot.
+
 For an existing GPU RZR, `--clear-cg-sources` omits its Cg associations from
-the new archive. Combine it with `--cg-sdb` to publish a fresh set of
-associations.
+the new archive. Combine it with `--cg-sdb` or `--cg-reference` to write a
+fresh set of associations.
 
 Use `--texture-format bmp`, `gif` or `jpeg` with `--extract-resources` for
 alternate texture images. `--texture-flip-x` mirrors columns and
@@ -642,9 +690,7 @@ The auxiliary vertex output word reports its ten texcoord precision bits
 as `texcoord_half_mask` and retains the other bits as raw values. Replay
 vertex offsets come from the output-register layout.
 
-Use `--api-json FILE` for the SDK-style GXM API view. Razor's
-`PSP2Razor.dll` routine `10435140` walks captured commands and `10458870`
-constructs the API entries. This report similarly reconstructs supported
+Use `--api-json FILE` for the SDK-style GXM API view. It reconstructs supported
 GXM state setters, resource bindings, programs and draws from the SGX
 scene, VDM, PDS and MTE records and retains their source addresses.
 It reports decode issues per stream. Draw rows include `shader_variables`
@@ -675,10 +721,18 @@ Use `--vertex-mode standard` for unnormalized integer values or
 `--vertex-mode hex` for the original component bits. Hex mode also exposes
 captured fetch bytes for attributes with an unrecognized unpack format.
 
-Add `--api-sdk-texture-usage` for first-frame Set At Draw and Used At Draw
+For a multi-frame SGX or GPU RZR, use `sgx_capture.py CAPTURE --frame ID`
+to select one native stream frame for inspection and export. Scene and
+resource IDs are local to that frame. The report's `frame_selection`
+maps those scene indices back to the source capture, and byte offsets
+refer to the original SGX stream. The SDK-compatible resource views
+use the selected frame. Their default scope is the first stream frame.
+
+Add `--api-sdk-texture-usage` for Set At Draw and Used At Draw
 references. The report resolves dependent samples in secondary vertex programs
 when their PDS state is captured. Later draws can inherit that binding until a
-new state update replaces it.
+new state update replaces it. An ungrouped vertex-processing texture reference
+applies to its draw or scene-closing position only.
 
 Add `--api-sdk-pds-resources` to include first-frame stock PDS and compiled
 USSE resource IDs for state updates, vertex and fragment processing, and
@@ -764,30 +818,47 @@ cmake --build "$VITA3K_BUILD" --target gxp_disasm
 "$VITA3K_BUILD/gxp_disasm" programs/SHADER.gxp
 ```
 
-Use Sony's PSP2 SDK 3.60 shader cycle model with the optional Unicorn Python
-package and your SDK's `RazorShaderPerf.dll`. The model runs on the host
-without Windows or a DevKit.
+Use the native GXP and USSE model to estimate shader cost on the host.
 
 ```sh
-python3 razor/shader_perf.py programs/SHADER.gxp \
-    --sdk "$PSP2_SDK_HOST/RazorShaderPerf.dll"
-python3 razor/shader_perf.py frame.rzr --draws \
-    --sdk "$PSP2_SDK_HOST/RazorShaderPerf.dll" --json shader-timing.json
+python3 razor/shader_perf.py programs/SHADER.gxp
+python3 razor/shader_perf.py frame.rzr --draws --json shader-timing.json
 ```
 
-Reports include estimated cycles, alternate control-flow cycle counts,
-register usage, loop entry basic-block indices and cycle costs, texture
-query classes, the model's instruction counts and diagnostics. `--draws`
+Reports include available cycle estimates, register usage, loop entries
+and costs, texture query classes and instruction statistics. The model
+reports its coverage limits for unsupported instruction forms. `--draws`
 follows the recorded PDS state to analyze the actual compiled vertex and
 fragment programs selected by each draw. Each program's entry and code range
 are included. A draw stage with missing capture data or no recorded USSE
 launch reports the reason. The shader estimates are static. Replay and PMON
 provide measured GPU timings.
 
+`stock_texture_queries` carries the original SDK's static texture counts.
+It follows the stored instruction order past absolute BA and PHAS targets.
+`texture_queries` uses the known program addresses and reports unknown
+dependent counts when a target is unresolved. A captured stage can use a
+matching GXP to supply its address-aware nondependent count.
+`stock_path_estimates` uses the SDK's static graph for cycle totals, loop
+counts, loop starts and alternate costs. The address-aware timing fields
+remain available in the same report.
+`stock_performance_warnings` applies the original static graph and the
+metadata supplied by the source GXP or raw captured stage. Localized reports
+include its warning text alongside the address-aware warning text.
+
 For replay, prepare a native REP image from a supported SGX stream or GPU RZR.
 Recompile the source capture to apply the shader allocation fix to an
 existing REP. The compiler keeps each complete USSE program and its
 phase targets together across 16 KiB splits introduced during replay allocation.
+The compiler preserves explicit render-target macrotile grids and verifies
+the inferred grid for legacy snapshots without a target flag record. The
+saved MSAA sample locations stay in their own render-target field.
+Absolute branch targets use the same native relocation field. The destination
+can be in the saved shader or in another recorded launch on the same USSE
+page. When linked code starts in separate capture blocks, the compiler packs
+its instruction and trailer ranges into one replay allocation. The linked
+group must fit the native 16 KiB heap block, and each target must resolve to
+captured shader code.
 The compiler follows captured VDM, PDS and USSE references and writes the
 native relocation and draw tables. It requires complete VDM streams and
 captured data for the referenced resources. Multiple jobs can share scene
@@ -798,9 +869,18 @@ indirect buffer pointers stored in PDS DMA data. For replay snapshots,
 it relocates GXP pointers in the captured USSE trailers. Recompile older
 REP images from the source capture before triggering a replay snapshot.
 
+Indirect user-uniform bindings can declare more bytes than the GPU mapping
+contains. Replay uses the captured mapped portion while preserving the
+relocation bias. A zero-byte binding still needs backing data to relocate
+its address.
+
 ```sh
 python3 razor/rep.py frame.sgx --compile "$HOST0/frame.rep"
 ```
+
+When a bitmap or palette spans adjacent SGX memory sections, the compiler
+reads the full capture range before writing the REP allocation. The source
+mapping must cover the range and all of its bytes must be available.
 
 Build this project's replay SELF with CMake and a hard-float (hardfp) VitaSDK
 toolchain (`-mfloat-abi=hard`). Set `VITASDK` to the hardfp installation
@@ -818,13 +898,17 @@ cp build/replay-player/psp2_replay_player.self "$HOST0/replay.self"
 python3 devkit/psp2_input.py "$SOCK" launch host0:/replay.self -titleid NPRP00001
 ```
 
-The CLI can use either the project-built player or the SDK player after it
-announces protocol `0x2d000`. It loads native `.rep` files from `host0:`,
+The CLI connects to the project-built player when it announces protocol
+`0x2d000`. It loads native `.rep` files from `host0:`,
 switches slots, selects draws, and downloads allocations or rendered surfaces.
 Inspect a `.rep` with `rep.py` to find the allocation handle and byte extent.
+Replay paths are relative to `--host0` and support spaces and UTF-8 filenames.
+Quote paths with spaces in the shell. The native load limit is 259 bytes
+including the terminating NUL, the `host0:/` prefix, and the extension.
 
 Use `start` to launch a staged player and load its first slot in one
-command. Add `--capture` to compile a native SGX or GPU RZR first.
+command. Add `--capture` to compile a native SGX or GPU RZR first. The
+command creates any needed staging directories under `--host0`.
 The command reports the PID and waits for the native load completion.
 An existing replay service must be closed before starting another.
 Use `disconnect PID --player host0:/replay.self` with the PID and player
@@ -846,6 +930,18 @@ identifies the frame unambiguously. The compiler's JSON `source_scenes`
 maps local replay scene indices to capture scene indices and native frame
 IDs.
 
+Replay compilation relocates standalone vertex-processing state before an
+indexed draw, including captured USSE launches and texture bindings whose
+PDS programs use split or swapped constant pairs.
+Closing VDM records follow the exclusive draw range in stock replay files.
+The compiler omits them from the compact replay command table.
+
+If a saved SGX ends at a complete memory-end or scene-end record, the
+compiler can export the captured scenes and reports `source_warning` in
+its JSON output. The stock writer follows the same boundary rule. A
+missing memory-end record or an unterminated VDM stream still prevents
+replay compilation.
+
 ```sh
 python3 razor/replay.py --socket "$SOCK" info
 python3 razor/rep.py "$HOST0/frame.rep"
@@ -861,27 +957,38 @@ bus, 166 MHz GPU crossbar and 222 MHz GPU. If the firmware rejects the
 222 MHz GPU request for the process, it requests 166 MHz. The console logs
 the process's resulting clock requests. Use `set-power-mode 0`, `1` or
 `2` in an interactive session to apply SDK power mode A, B or C.
-The optional load progress goes to stderr. Both players report integer
-percentages. The VitaSDK player measures bytes finally copied into
-file-backed replay allocations and returns a separate load result.
+`load --progress` reports percentages for 2 MiB file windows to stderr,
+including the stock final 100% notification at EOF. The separate load
+completion confirms when the replay is available.
 `set-clear` replaces the slot's scene clear mask. The option `--none` clears
 the mask. During repeated rendering, `set-job-overlap off` waits for each
-scene to finish, and `set-job-overlap on` allows the scenes to overlap.
+scene to finish. Ordinary overlapping frames can submit their final scene
+and continue to the next frame. The player waits for outstanding work
+before CPU surface clears, result-buffer resets, and slot replacement.
+
+A complete frame with zero draws still compiles to REP with its scene,
+render target and captured surfaces. It has no draw index to step through.
+`set-draws --all` and `--none` send the SDK's empty bitmap for these frames.
+The stock player reads these files, and its render binding returns
+`0x1006` for the empty draw mask.
 
 Use `track-surface HANDLE OFFSET SIZE OUTPUT --image IMAGE.rep --draw DRAW
 --scene SCENE` to step at a global draw index while reading a surface in
 the same, earlier or later scene. It keeps all draws enabled in the other
 scenes. `--only-selected` clears the selected draw's scene and enables only
 that draw within it. These commands replace the draw and clear masks in
-the selected replay slot.
+the selected replay slot. Reading an earlier scene signals a heartbeat
+without queuing a display swap.
 `set-draws IMAGE.rep --scene N --all` enables a whole scene and `--none`
 disables it. Supply the previous bitmap in LSB-first hex with
 `--base-mask` to retain existing draw settings in the other scenes.
 
 Use `trigger-capture --host0 "$HOST0" replay.sgx` to arm a native SGX snapshot
 while the player is ready. Render the selected draw to advance the frame.
-The tested captures completed on the second frame boundary. The stock
-player's display-queue path requires a display-compatible surface.
+The retained captures completed on the second frame boundary. A full
+frame uses its last display-compatible surface for the normal queue.
+The VitaSDK player can also queue an explicitly triggered offscreen
+capture until it observes the native capture finish.
 
 For a single render without interactive control, pass the input REP path,
 output path, allocation handle, allocation offset, byte count, scene index,
@@ -895,7 +1002,8 @@ Use `target.py start` to arm the DevKit's Razor HUD trace for the replay
 process, then let several replay frames finish before calling
 `target.py stop`. The HUD applies the start on a frame boundary and can
 discard an early stop request while arming. Wait for the PMON write before
-`stop-trace`, which restores the preceding draw and clear settings.
+`stop-trace`, which waits for outstanding replay work and restores the
+preceding draw and clear settings.
 
 To prepare a shader comparison, use the `pds_doutu` relocation entries in
 the REP inspection to find a shader's allocation handle and byte offset.
@@ -912,13 +1020,38 @@ PDS and USSE programs and an output allocation. The JSON report's
 `vertex_output` object contains the allocation `handle`, its size in
 `bytes`, and the `scene`, `job` and `source_draw` identifiers.
 The selected draw requires captured GXP metadata for the input registers.
+Direct absolute branches within the copied shader are relocated with the
+shader. Branches to its original terminal instruction enter the output
+stores before reaching that instruction. Branch targets must stay within
+the copied instruction range. When PDS launches at an interior instruction,
+the copy retains the preceding instructions reached by relative branches and
+keeps the original entry offset.
 
-To keep the original and the experiment loaded together in Sony's player,
-compile the experiment with `--base-replay "$HOST0/frame.rep"`. The SDK uses
-one allocation table for both slots and takes its scene and draw ranges
-from the base capture. Load `frame.rep` into slot 0 and the experiment into
+To keep the original and the experiment loaded together in the project
+player, compile the experiment with `--base-replay "$HOST0/frame.rep"`.
+Both slots share one allocation table and use the base capture's scene and
+draw ranges. Load `frame.rep` into slot 0 and the experiment into
 slot 1 with `load --slot`. Run `select-slot --slot 1` before rendering and
 use the experiment's reported allocation handles for readback.
+
+Loading an alternate keeps the base selected when it is already active.
+Selecting a slot renders it with its saved draw mask before acknowledging
+the request. Slot selection requires ready mode. Selecting an empty
+alternate clears the playback binding and returns `0x40015`. A successful
+base replacement retires the alternate. The VitaSDK player stages each
+replay before replacing a slot, so a load error preserves the previous
+replays. After loading the base, you can use the base REP to set slot 1's
+draw and clear masks before loading a compatible alternate. The alternate
+inherits those masks when its layout matches. Replacing the base resets
+both masks to the new layout's defaults.
+Use `select-slot` before `draw --slot` to render that slot. The draw
+command changes the requested slot's mask and renders the active slot.
+A successful load keeps repeated trace rendering active. Use
+`stop-trace` before stepping or reading surfaces.
+When a file load fails, the CLI reports the native loader code and
+active slot. It distinguishes an incomplete read from limits on
+scenes, jobs, render targets, VDM commands, result buffers and
+relocations.
 
 After loading the image into the selected replay slot, render through that
 draw and retrieve the output allocation. `geometry.py` uses the original
@@ -936,6 +1069,16 @@ python3 razor/replay.py --socket "$SOCK" read-memory HANDLE 0 BYTE_COUNT vertice
 python3 razor/geometry.py frame.sgx vertices.bin --scene SCENE --job JOB --draw SOURCE_DRAW \
     --csv varyings.csv
 ```
+
+Use `read-memory HANDLE OFFSET SIZE OUTPUT --range HANDLE OFFSET SIZE`
+to download several allocation ranges in one request. Repeat `--range`
+to append more ranges. The output concatenates the bytes in request order
+and is published after every range succeeds. Select ready mode with
+`stop-trace` if replay profiling is running.
+Use `--keep-valid` to publish the successful ranges after a partial
+batch. The JSON report gives each requested extent, its native
+`result` and its `output_offset`. A refused range has a null output
+offset. A partial batch exits with status 1.
 
 Use `--primitives` to list the original index offsets and referenced
 vertices by instance. With a replay output buffer, `--pair-inputs` also
@@ -1066,9 +1209,13 @@ primary buffer. Use `--bytes N` for an exact native allocation, or
 `--event-buffer FILE --event-bytes N` for an exact secondary allocation.
 Both extents use whole 128-byte blocks. For a custom raw PFT or Function
 Sampling session, `--arm-config CONTROL:TIMESTAMP_PERIOD:COUNTER_PERIOD`
-overrides the mode's stock trace settings. Occam's archive workflow uses the
-stock settings. The default `--mode events` captures scheduling and syscalls
-without selecting a PTM process. `cpu_trace.py` also reads the official
+overrides the mode's stock trace settings. The `--runtime-maps` manifest
+records the settings alongside the raw capture hash. `rzr_write.py`
+preserves the periods from that manifest or a 2WAR footer with the
+supported ETMCR for each mode. For an older raw capture, pass the known
+settings to `rzr_write.py` with the same `--arm-config` option. The writer
+rejects conflicting settings. The default `--mode events` captures scheduling
+and syscalls without selecting a PTM process. `cpu_trace.py` also reads the official
 `2WAR` raw format. It preserves entries and exits as well as complete spans,
 decodes libperf marker boundaries and their captured PMU readings, and splits
 PTM streams at transport loss and formatter realignment. Use `--metadata`
@@ -1325,6 +1472,12 @@ cycle count requires known child timing and mapped active instructions
 outside the accounted children. The XML and SQLite call graphs export
 active time and observed syscall and interrupt counts.
 
+An interrupted call can have a measured prefix even when its return is
+unknown. With `--elapsed-cycles`, a complete mapped path to a witnessed
+IRQ adds `observed_active_prefix_cycles` and `observed_active_prefix_stop_offset`
+to the incomplete call record. These fields describe the prefix through
+IRQ entry. Whole-call timing remains unknown.
+
 For blocking syscalls, `--elapsed-cycles` can join active intervals across
 recorded scheduler slices, including a migration to another core. The
 capture needs a syscall record for that thread spanning the switch, a
@@ -1416,6 +1569,7 @@ python3 razor/pft.py capture.rzr --decoder ./ptm_decode --core 2 \
     --elf game.elf --recorded-code PA_Main_Trace_Buffer.raw --calls calls.jsonl
 python3 razor/pft.py capture.rzr --decoder ./ptm_decode --calls all-cores.jsonl
 python3 razor/pft.py capture.rzr --decoder ./ptm_decode --elapsed-cycles --calls elapsed.jsonl
+python3 razor/pft.py capture.rzr --decoder ./ptm_decode --elapsed-cycles --call-profile > profile.json
 python3 razor/pft.py capture.rzr --decoder ./ptm_decode --fiber-contexts \
     --runtime-code "fiber-text.bin=$FIBER_TEXT_BASE" --calls fibers.jsonl
 python3 razor/pft.py capture.rzr --decoder ./ptm_decode --ult-contexts \
@@ -1428,6 +1582,23 @@ PTM fix for waypoint addresses on either halfword of a 32-bit Thumb
 instruction. The bridge records an unresolved range as a boundary when
 the last decoded instruction does not contain the waypoint address.
 The same check keeps unresolved walks out of `--instruction-ranges`.
+Rebuilt bridges use a buffered binary stream for range, cycle and
+timestamp records. `pft.py` selects it automatically and supports the
+text stream used by older builds. Invocation JSONL and summary fields
+retain the same formats.
+
+Use `--call-profile` for aggregate costs without writing a per-invocation
+JSONL file. The JSON summary adds a table of functions and caller/call-site
+edges for each entry thread. Each row carries observed calls, paired
+returns, and separate counts and totals for measured inclusive and exclusive
+cycles. The timing totals include only measurements the decoder can prove.
+Calls with no verified return still contribute to the observed count.
+
+`--profile-tid TID` selects one entry thread. `--profile-call-site START:END`
+selects calls whose branch instruction lies in that address range, with an
+exclusive end. Use the call-site filter when control-flow gaps make parent
+attribution incomplete. Both filters affect only the profile. Add `--calls`
+if you also need the full invocation history.
 
 ## Import and convert CPU captures
 
@@ -1551,22 +1722,51 @@ report elapsed PA ticks for calls with independent entry and return
 anchors. The decoder starts with clean leading and trailing hardware
 stamps within a scheduled run. Continuously counted exception packets can
 contribute elapsed time inside a bracket with an established rate.
+At an unstamped slice edge, a verified native syscall arrival or exit
+can bound the nearby call endpoint together with a hardware stamp in
+the same recorded scheduler run. This produces an elapsed interval
+without inferring the CPU frequency in that prefix or tail.
+Use `--pa-raw CAPTURE.raw` with `--elapsed-cycles --elapsed-pa --infer-clock`
+to recover a missing leading timestamp from the original PAMP blocks.
+The decoder requires a unique packet match for the selected physical RZR
+slices, matching scheduler ownership, and a hardware timestamp bracket.
+It identifies recovered endpoints in `elapsed_pa_raw_companion_edges`.
+With `--ult-contexts`, exact raw endpoints can also measure elapsed time
+across a ULT carrier change. Each endpoint needs matching native ULT and
+scheduler ownership and two agreeing timestamp intervals. These elapsed
+results preserve the active-cycle measurements.
+Measured function plots and time charts use the two verified running
+spans when a ULT resumes on another carrier. This path keeps both physical
+thread identities and leaves self time unknown when a child is incomplete.
+Stock chart mode retains its physical-thread grouping.
+When the same companion also proves a counted IRQ return followed by a
+recorded blocking syscall, the decoder can recover on-core time for the
+affected calls. These rows carry `active_cycle_provenance=raw_irq_to_syscall`.
+Exclusive time still requires measured child durations.
+In Occam, add `--pft-pa-raw CAPTURE.raw` with `--pft-decoder` and
+`--pft-estimated-time`.
 For a declared rate, up to four nearby hardware stamps on each side of the
 initial bracket can tighten a bounded endpoint to one tick. Each extended
 bracket must stay inside the same recorded run and rate, with continuous
 packet counts.
 After a trace restart, a partial stamp can serve as an anchor when the
 owned scheduler run and adjacent full stamp determine one absolute value.
-That bracket uses only post-restart packets. With a declared stable clock,
+That bracket uses only post-restart packets. In inferred-clock mode, two
+subsequent complete intervals must corroborate the rate. With a declared stable clock,
 the OpenCSD bridge can also use one normal I-sync's recorded cycle count
 to place a later explicit branch. This requires both hardware stamps to
 belong to the recorded run and all packet counts to account exactly for
 their difference. The restart still terminates continuous cycle measurement.
+In inferred-clock mode, matching pairs of complete intervals on both
+sides can establish the rate for a counted normal I-sync. The count and
+adjacent flow must reconcile exactly with the hardware stamp bracket.
 Without a clock marker, the stamp interval
 around the endpoint and the interval on either side must agree on the
 rate, and all three must fall outside recorded clock requests. For an exact
 endpoint inside a slice's first complete interval, the two following
-intervals provide the additional rate checks. The decoder reports exact
+intervals provide the additional rate checks. For an endpoint inside the
+last complete interval, the two preceding intervals provide those checks.
+The decoder reports exact
 elapsed time when each endpoint resolves to one
 PA counter tick. When both endpoints are bounded and either spans
 multiple ticks, the return record includes `elapsed_pa_tick_range`
@@ -1588,7 +1788,9 @@ architecture, §4.4](https://documentation-service.arm.com/static/5f8ffd42f86e16
 For an unmarked capture, `pft.py --infer-clock` can estimate a call's clock
 when complete adjacent timestamp intervals agree inside and around the
 call. Clock calibration within one scheduled run can include complete
-handler counts. A normal restart outside the counted active intervals
+handler counts. At a PTM slice edge, a fully bracketed endpoint can use
+three agreeing intervals within the owned scheduler run, including
+fully counted exceptions. A normal restart outside the counted active intervals
 requires two agreeing timestamp intervals on each side. Function times
 use the counted active cycles. With `--elapsed-cycles`, the decoder also
 estimates each recovered scheduler fragment separately. At a slice edge,
@@ -1599,6 +1801,9 @@ unknown. Mixed-rate estimates retain quarter PA ticks until export.
 Use `occam.py --pft-estimated-time` to include these durations with a
 schema-8 warning. Calls with a fragment of unknown rate retain their call
 records with time unset.
+When the mapped self fragments are complete and each has an independently
+established rate, the inferred clock can convert self time even if an
+unmapped child leaves inclusive time unknown.
 
 Use `pft.py --elapsed-cycles --stock-pa-estimate --calls CALLS.jsonl` to
 compare a clean invocation within one scheduler slice or a proven
@@ -1819,12 +2024,22 @@ python3 razor/occam.py capture.rzr --summary
 python3 razor/occam.py capture.db --summary --range 0x100000:0x300000 --pid 0x10009 --thread-order context-switches
 ```
 
+Repeat `--include-thread PID:TID` or `--exclude-thread PID:TID` to limit
+thread and process totals, core utilization, and syscall rankings. An
+include list takes precedence for its process. Hidden threads still
+contribute to the observed core-time denominator. Frame statistics use the
+selected time range.
+
 Save the native CPU timeline to a Perfetto trace with `--timeline`.
 The file includes scheduler lanes, per-thread typed activity, marker
 scopes and frame sync. The selection clips bars and retains their
 original tick bounds and native fields. A physical `--tid` selection
 includes the portions of a fiber or ULT marker assigned exclusively to
 that thread by the recorded context runs.
+
+Saved ULT waits appear on the logical ULT lane. Add
+`--ult-wait-pa CAPTURE.raw` to split a wait into blocked and wake-to-resume
+intervals when the raw PAMP wake event agrees with the captured boundaries.
 
 ```sh
 python3 razor/occam.py capture.rzr --timeline cpu.json --range 0x100000:0x300000 --pid 0x10009
@@ -1917,13 +2132,19 @@ start on the time axis and the duration inside the selected range on the value
 axis, both in PA ticks. The report supplies the clock rate for unit conversion.
 Rows are ordered by duration by default. Add `--plot-order time` to sort by
 start, `--pid` or `--tid` to select an owner, and `--report FILE.csv` to save
-the points for plotting.
+the points for plotting. Repeat `--include-thread PID:TID` or
+`--exclude-thread PID:TID` for the stock per-process visibility rules.
+The JSON and CSV/TSV plot reports use that selection. XML and SQLite capture
+exports retain all captured syscall records.
 
 Use `--plot-thread --tid TID` for the equivalent running-duration graph of a
 thread. Its rows include the CPU core and the recorded incidents at both ends
 of each running interval. The same `--range`, `--pid`, `--plot-order`, and
 `--report` options apply. The incident labels describe how the interval began
 or ended. Gaps between slices have no inferred wait or ready duration.
+Use `--plot-thread` without `--tid` for all visible physical threads, or
+repeat `--include-thread PID:TID` and `--exclude-thread PID:TID` to select
+threads by process. An include list takes precedence for its process.
 Add `--thread-plot-core CORE` to select one of the thread's per-core views.
 This filters by the recorded core on each run and preserves the original start
 tick and range-clipped duration when the thread migrates.
@@ -1946,23 +2167,56 @@ exhausted, the display reuses the last core assigned to a priority tick for that
 thread, initially core 0. These points carry a `CorePlacement` reason in the
 trace. The original tick, priority values and scheduler intervals are preserved.
 
+Use `--find-function NAME_OR_ADDRESS` with a native CPU RZR and
+`--pft-calls` or `--pft-decoder` to find complete timed invocations.
+The name must identify one recorded address. `--range START:STOP`
+filters by elapsed overlap, including time off the CPU. The report ranks
+matches by full duration and includes both the full and selected
+intervals. Use the usual process and thread filters, `--limit`, and
+`--report FILE.csv` or `.tsv` for a narrower export. Stock clock options
+keep the measured bounds alongside adjusted coordinates. The finder
+reproduces the SDK lookup for recursion, so a late selection can omit
+an enclosing invocation after a same-address inner call returns.
+
 Use `--plot-function NAME_OR_ADDRESS --tid TID --range START:STOP` for measured
 PFT invocation points. Supply `--pft-calls` from the matching native RZR with
 exact PA endpoints, or use `--pft-decoder` with `--pft-clock-markers` or
 `--pft-estimated-time`. The graph accepts complete calls in one physical-thread
-slice and requires exact timing for every named child of a nested call. Its
-points preserve the original entry tick and use the duration inside the
-selected range. Add `--function-plot-metric exclusive-time` to subtract the
+slice and requires exact timing for every named child of a nested call. It also
+accepts a named Fiber or ULT leaf when both endpoints lie inside one verified
+activation on the same physical thread. Its points use the duration inside
+the selected range. Add `--function-plot-metric exclusive-time` to subtract the
 selected duration of each direct child. Use `--function-plot-metric duration`
 for the SDK's expanded Duration field. It uses the full clipped interval,
 including off-CPU gaps, and requires some running time in the selection.
 `--plot-order time` and `--report FILE.csv` apply to these points.
+Use repeatable `--include-thread PID:TID` or `--exclude-thread PID:TID` in
+place of `--tid` to plot visible physical threads within the recorded game
+process, as in the SDK's expanded function chart.
+
+Use `--function-chart [NAME_OR_ADDRESS]` or `--marker-chart [NAME]` to
+group matched invocations into bars. Use `--chart-metric` to select total,
+inclusive or exclusive time. Functions also expose calls, syscalls and
+interrupts. Markers expose calls and context switches. Time uses proved
+invocation bars. Selected function counters use a verified native
+`--stock-function-range` hierarchy. The collapsed chart includes verified
+Fiber and ULT owners alongside matching physical threads. Missing syscall
+and interrupt counters remain unknown.
 
 Use `--function-plot-stock-ties` with `--pft-decoder` and the archived code to
 match the SDK's one-tick entry shift on proved same-run leaf calls. It requires
 a preceding sibling return at the same tick and agreement between the measured
 and SDK clock coordinates. A shifted point includes `measured_start_ticks`
-and `start_source`. Other points use their measured coordinates.
+and `start_source`. The stock chart omits the point if the shift places
+entry at the return. Other points use their measured coordinates.
+For a verified logical activation, pass one saved `--pft-calls` history with
+`--pft-decoder` to match the stock clock. The stock plot omits calls before the
+SDK's common start. Measured points keep their captured coordinates.
+For a captured `sceUltUlthreadYield` through a direct archived VitaSDK
+import, the stock view can use the first exact mapped return in the
+original thread's next complete scheduler slice. The result identifies
+the return record that closed the bar. Missing resume evidence and open
+yields do not produce a stock bar.
 
 An exact interrupt-resume leaf can also span consecutive recorded runs on
 the same thread and core. Every intervening run requires a complete PTM slice
@@ -1971,6 +2225,13 @@ the portion of each running slice inside the selected range. This excludes
 off-CPU gaps and includes on-CPU handler time. The stock SDK can report a
 different entry tick and duration when its clock estimate differs from the
 recorded packet timing.
+An interrupted Fiber can also retain its elapsed and on-schedule durations
+across proved resume edges on the same carrier thread and core. The saved
+Fiber activation must cover the full invocation. Incomplete child endpoints
+leave exclusive time unavailable.
+Pass the original PAMP companion to `pft.py --pa-raw` with `--fiber-contexts`
+to recover child endpoints from matching raw timestamp intervals. Measured
+and stock clipping use their independently recorded coordinates.
 
 Use `--function-plot-stock-irq-clock` with `--pft-decoder` and the archived
 code to reproduce that entry coordinate for a fully witnessed same-core IRQ
@@ -2069,6 +2330,9 @@ exact user-marker name. The results include both the recorded and selected
 bounds. Add `--marker-order longest --limit 1` to find the longest full bar
 that intersects the range. `--pid` selects recorded process owners. `--tid`
 selects bars owned directly by that thread.
+Use `--include-thread PID:TID` or `--exclude-thread PID:TID` to search
+the visible physical threads. An include list takes precedence for its
+process. Searches without these flags also include saved logical markers.
 
 Add `--marker-view summary` to a `--rank-markers` command to use the
 Summary View's scope-sensitive accumulation. This model accepts
@@ -2122,18 +2386,34 @@ count in both columns. A rebuilt selection uses the model's separate
 exclusive count, which excludes switches charged to a child marker.
 
 Function-tree queries support whole-capture measurements and PID/TID
-selection when the saved records identify the owner. With the native RZR and
+selection when the saved records identify the owner. Repeat
+`--include-thread PID:TID` or `--exclude-thread PID:TID` to filter physical
+threads of the recorded game process in forward and reverse queries. The
+include list takes precedence over exclusions. Time percentages use the
+selected scopes' runtime. Whole-capture hierarchies use the physical
+threads represented in the function tree. With disjoint fiber or ULT bars
+and verified scheduler ownership, physical time excludes those bars and
+logical function scopes contribute their own runtime. Physical-thread
+visibility filters keep those verified logical scopes. With the native RZR and
 `--pft-calls` or `--pft-decoder`, a function range can select complete
 invocations whose membership is proved by scheduler slice bounds or PTM
 endpoint anchors. The report identifies incomplete source invocations.
+When physical thread filters are active, a native range retains complete
+fiber and ULT calls whose possible endpoints all fit in the range and
+agree with recorded scheduler ownership. Time percentages count the
+clipped logical runtime and the selected physical runtime separately.
 By default, ranges that require timing inside a call or have an unproven
 boundary raise an error. Aggregate XML and SQLite function rows support the
 whole-capture and owner queries.
 
 Use `--stock-function-range` with a named `--forward-function`, `--range`,
-`--tid` and `--pft-decoder` to apply the SDK's right-edge cutoff. The selection
-must contain the uniquely witnessed first entry of a named call in one
-physical thread's complete scheduler slice. It can begin in the gap between
+`--pft-decoder` and either `--tid` or the physical-thread visibility flags
+to apply the SDK's right-edge cutoff. With several visible threads, each
+overlapping thread needs a provable subtree and the report totals their
+clipped calls and runtime. Per-thread cutoff details appear in
+`stock_thread_ranges`. For each selected thread, the range must contain
+the uniquely witnessed first entry of a named call in a complete scheduler
+slice. It can begin in the gap between
 that entry and the preceding flow item. The hierarchy starts at the first
 entry, reported as `stock_first_entry_tick`, with no time charged before it.
 The selection ends within that first call and includes an unambiguous child
@@ -2159,6 +2439,27 @@ entry.
 The native RZR supplies matching code and the stock PA clock inputs.
 Invocation history and whole-capture XML or SQLite export retain their
 recorded timing semantics.
+
+For a stock right-edge cutoff inside a fiber or ULT function, use one matching
+`--pft-calls` history together with `--pft-decoder`, `--stock-function-range`,
+and the physical-thread visibility flags. This mode accepts a named Thumb
+leaf or a named parent with direct named Thumb leaf children. The selected
+events and cutoff must stay in one verified logical activation, with the
+root's return after the cutoff. The carrier may stay visible when the
+recorded context owns its entire selected span. A separately visible
+physical thread contributes runtime when its scope is independently
+shown to have no physical function event in the selection. This can
+include a verified loop whose branches stay within one function.
+The report lists these contributions in `stock_physical_runtime` and
+identifies the logical context and native run in `stock_logical_scope`.
+A verified open import on another physical thread can also contribute
+its clipped subtotal in `stock_physical_records`. This requires a
+recorded entry, syscall boundary and later return, with the cutoff
+before the next measured flow in that scope. With the original loaded
+import bytes archived, the projection can continue through a verified
+non-link jump and a pending SVC. The projected SVC tick bounds physical
+self time on the stock clock. The saved syscall bookmarks retain their
+measured ticks.
 
 Rank saved functions and inspect an address or symbol from the same data:
 
@@ -2208,20 +2509,8 @@ definitions and 587 metric equations. Five embedded equations have unmatched
 closing parentheses. Only those unmatched delimiters were removed; their
 original expressions and corrections are retained in the catalog.
 
-Relevant IDA locations:
-
-| Binary | Address | Meaning |
-|---|---|---|
-| librazorhud_es4 | `0x8100D7F0` | 54 trace group rows, 72 bytes each |
-| librazorhud_es4 | `0x8100D5B0` | Four live group rows, 80 bytes each |
-| librazorhud_es4 | `0x810065DC` | SGX group/bit-window configuration |
-| librazorhud_es4 | `0x81007D8C`, `0x81007EBC` | PA configuration defaults and selector packing |
-| PSP2Razor.dll | `0x1053D988` | Signal group/name/mask/shift table |
-| PSP2Razor.dll | `0x101BC930` | Bookmark wire layout |
-| PSP2Razor.dll | `0x101BCC30`, `0x101BCD90` | Counted and sampled packet assembly |
-| PSP2Razor.dll | `0x101CE4A0` | Per-core SGX selector layout |
-| PSP2Razor.dll | `0x101C6D70`, `0x101C7540` | Weighted multi-bit signal reconstruction |
-| PSP2Razor.dll | `0x10204DA0`, `0x10202000`, `0x102044A0` | Native job and scene correlation |
+The [GPU audit](parity/gpu-audio.md) records the comparison details and
+reference implementation addresses.
 
 `generate_groups.py` generates `recorder/gpu_groups.h` from this catalog. Run
 it after changing selector definitions. The host tests check the generated

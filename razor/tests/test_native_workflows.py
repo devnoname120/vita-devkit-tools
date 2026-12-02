@@ -25,15 +25,17 @@ from metrics import CATALOG
 import occam
 import pamp
 from pamp import HEADER, Pamp, STREAM
-from pft import (ActiveFragment, ArchivedCalls, Calls, ClockRequest, Invocation, ScheduledCalls, ScheduledInterruption,
-                 WaypointCycles,
-                 decode as decode_pft, decode_packets, image_symbols, timestamp_ticks, verify_ptm_source)
+from pft import (ASYNC, ActiveFragment, ArchivedCalls, CallProfile, Calls, ClockRequest, Invocation, PaEndpoint,
+                 ScheduledCalls, ScheduledInterruption, WaypointCycles, archived_irq_reentry_offsets, captured_thumb_tail_target,
+                 decode as decode_pft, decode_packets, image_symbols, packed_packet_elements, timestamp_ticks,
+                 verify_irq_reentry_ranges, verify_kernel_sync_aliases, verify_ptm_source, verify_raw_syscall_veneer)
 from pft_fiber import FiberRun, Fibers, SuspendedFiber, UltEntries
+from pft_raw_clock import RawPaCompanion
 from pft_stock_callgraph import Frame, StockCallgraph
 from pft_stock_clock import StockPaSlice
 from rep import NULL_ADDRESS, ReplayImage, read_rep, replace_usse
 from rep_compile import ReplayScene, compile_replay
-from replay import Replay, disconnect_replay, draw_selection, launch_replay, tracked_draw_mask
+from replay import Replay, disconnect_replay, draw_selection, launch_replay, main as replay_main, tracked_draw_mask
 from rzr import Document
 from rzr_write import (Executable, PftEpoch, PftSlice, archived_threads, cpu_document,
                        include_runtime_maps, index_runtime_instructions, rebase_slice_clock, thread_event, timeline)
@@ -378,6 +380,57 @@ class NativeWorkflows(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'load progress percentage'):
             Replay(invalid).load('host0:/frame.rep', 0)
 
+    def test_replay_exposes_the_nested_stock_loader_status(self):
+        pipe = QueuePipe([struct.pack('<6I', 1, 1, 0, 0, 0, 0),
+                          struct.pack('<6IIB3x', 0x80000000, 1, 8, 0x40005, 0, 0, 0x1007, 0xff)])
+        with self.assertRaisesRegex(ValueError, '0x40005.*loader result 0x1007, active slot none'):
+            Replay(pipe).load('host0:/alternate.rep', 1)
+        for header, inner, expected in (
+                (0x40005, 7, 'loader result 0x7, active slot 0.*too many replay scenes'),
+                (0, 2, r'failed \(0x2\).*could not read a complete replay record')):
+            with self.subTest(header=header, inner=inner):
+                pipe = QueuePipe([struct.pack('<6I', 1, 1, 0, 0, 0, 0),
+                                  struct.pack('<6IIB3x', 0x80000000, 1, 8, header, 0, 0, inner, 0)])
+                with self.assertRaisesRegex(ValueError, expected):
+                    Replay(pipe).load('host0:/invalid.rep', 0)
+
+    def test_replay_cli_preserves_utf8_filenames_in_native_requests(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            image = 'Replay Résumé 日本.rep'
+            capture = 'captures/Replay Résumé 日本.sgx'
+            (root / image).write_bytes(b'staged')
+            pipe = QueuePipe([struct.pack('<6I', 1, 1, 0, 0, 0, 0),
+                              struct.pack('<6IIB3x', 0x80000000, 1, 8, 0, 0, 0, 0, 0),
+                              struct.pack('<6I', 11, 1, 0, 0, 0, 0)])
+            with patch('replay.Pipe') as link, patch('builtins.print'):
+                link.return_value.__enter__.return_value = pipe
+                for operation, name in (('load', image), ('trigger-capture', capture)):
+                    argv = ['replay.py', '--socket', 'unused.sock', operation, name, '--host0', str(root)]
+                    with patch.object(sys, 'argv', argv):
+                        self.assertEqual(replay_main(), 0)
+                count = link.call_count
+                with patch.object(sys, 'argv', ['replay.py', '--socket', 'unused.sock', 'load',
+                                               '../Replay Résumé 日本.rep', '--host0', str(root)]):
+                    with self.assertRaisesRegex(ValueError, 'relative .rep path'):
+                        replay_main()
+                self.assertEqual(link.call_count, count)
+            self.assertEqual(pipe.sent[0][20:], b'\0' + f'host0:/{image}'.encode('utf-8') + b'\0')
+            self.assertEqual(pipe.sent[1][20:], f'host0:/{capture}'.encode('utf-8') + b'\0')
+            self.assertTrue((root / 'captures').is_dir())
+
+    def test_replay_checks_the_encoded_path_length_before_sending(self):
+        pipe = QueuePipe([struct.pack('<6I', 1, 1, 0, 0, 0, 0),
+                          struct.pack('<6IIB3x', 0x80000000, 1, 8, 0, 0, 0, 0, 0)])
+        replay = Replay(pipe)
+        with self.assertRaisesRegex(ValueError, 'too long'):
+            replay.load('host0:/' + 'é' * 124 + '.rep', 0)
+        with self.assertRaisesRegex(ValueError, 'Invalid Razor replay path'):
+            replay.trigger_capture('host0:/capture\0extra.sgx')
+        self.assertEqual(pipe.sent, [])
+        replay.load('host0:/' + 'é' * 123 + 'x.rep', 0)
+        self.assertEqual(len(pipe.sent[0][20:]), 260)  # Slot and 259 pathname bytes.
+
     def test_replay_start_cleans_up_its_process_when_loading_fails(self):
         with (patch('replay.Pipe') as pipe, patch('replay.Replay') as replay,
               patch('replay.command', side_effect=['launch-token', 'kill-token']) as control,
@@ -449,6 +502,14 @@ class NativeWorkflows(unittest.TestCase):
         self.assertEqual(pipe.sent[1], struct.pack('<5IBB', 5, 2, 2, 0, 0, 1, 1))
         self.assertEqual(pipe.sent[2], struct.pack('<5I', 6, 3, 0, 0, 0))
 
+    def test_replay_final_draw_mask_can_be_empty(self):
+        pipe = QueuePipe([struct.pack('<6I', 7, 1, 0, 0, 0, 0)])
+        replay = Replay(pipe)
+        with self.assertRaisesRegex(ValueError, 'Draw index 0 is outside the image'):
+            replay.set_draws(0, [0], 1)
+        self.assertEqual(replay.set_draws(0, (), 1)['opcode'], 7)
+        self.assertEqual(pipe.sent, [struct.pack('<5IBB', 7, 1, 2, 0, 0, 1, 1)])
+
     def test_sampled_tile_heatmap_joins_cores_within_one_native_scene(self):
         metric = next(i for i, row in enumerate(CATALOG['metrics']) if row['id'] == PDS_TILE)
         first = dict(kind='tile', metric=metric, tile_yx=True, tile_packed=0x0302, core=0,
@@ -477,6 +538,52 @@ class NativeWorkflows(unittest.TestCase):
                                 force_store=True, enable_through_draw=True)
         self.assertEqual(output.getvalue(), b'abcde')
         self.assertEqual(struct.unpack('<5IIIIBB2xII', pipe.sent[0]), (13, 1, 24, 0, 0, 10, 12, 5, 0, 1, 7, 2))
+
+    def test_replay_memory_batch_uses_one_request_and_a_final_flag_per_range(self):
+        packets = [(0, b'abc'), (1, b'de'), (1, b'fgh')]
+        pipe = QueuePipe([struct.pack('<7I', 0x80000002, 1, 4 + len(data), 0, 0, 0, last) + data
+                          for last, data in packets])
+        output = io.BytesIO()
+        Replay(pipe).read_memory_ranges([(10, 12, 5), (2, 4, 3)], output)
+        self.assertEqual(pipe.sent, [struct.pack('<11I', 9, 1, 24, 0, 0, 10, 12, 5, 2, 4, 3)])
+        self.assertEqual(output.getvalue(), b'abcdefgh')
+
+        pipe = QueuePipe([])
+        with self.assertRaisesRegex(ValueError, 'Invalid replay memory extent'):
+            Replay(pipe).read_memory_ranges([(10, 12, 5), (2, 0xffffffff, 1)], output)
+        self.assertEqual(pipe.sent, [])
+
+        pipe = QueuePipe([struct.pack('<7I', 0x80000002, 1, 9, 0, 0, 0, 0) + b'abcde'])
+        with self.assertRaisesRegex(ValueError, 'final-chunk flag'):
+            Replay(pipe).read_memory_ranges([(10, 12, 5), (2, 4, 3)], io.BytesIO())
+
+    def test_replay_memory_batch_drains_range_errors_and_can_publish_valid_ranges(self):
+        def packet(result=0, payload=b'', *, last=1):
+            return struct.pack('<7I', 0x80000002, 1, 4 + len(payload), result, 0, 0, last) + payload
+
+        ranges = [(10, 1, 3), (99, 0, 8), (10, 100, 2), (11, 0, 4)]
+        replies = [packet(payload=b'abc'), packet(0x40007), packet(0x40006), packet(payload=b'wxyz')]
+        pipe = QueuePipe(replies)
+        output = io.BytesIO()
+        with self.assertRaisesRegex(ValueError, r'failed \(0x40007\)'):
+            Replay(pipe).read_memory_ranges(ranges, output)
+        self.assertEqual(output.getvalue(), b'abc')
+        self.assertEqual(list(pipe.replies), [])
+
+        output = io.BytesIO()
+        replay = Replay(QueuePipe(replies))
+        self.assertEqual(replay.read_memory_ranges(ranges, output, keep_valid=True), [
+            dict(handle=10, offset=1, size=3, result=0, output_offset=0),
+            dict(handle=99, offset=0, size=8, result=0x40007, output_offset=None),
+            dict(handle=10, offset=100, size=2, result=0x40006, output_offset=None),
+            dict(handle=11, offset=0, size=4, result=0, output_offset=3),
+        ])
+        self.assertEqual(output.getvalue(), b'abcwxyz')
+
+        with self.assertRaisesRegex(ValueError, r'failed \(0x40009\)'):
+            Replay(QueuePipe([packet(0x40009)])).read_memory_ranges(ranges, output, keep_valid=True)
+        with self.assertRaisesRegex(ValueError, 'Invalid replay range error trailer'):
+            Replay(QueuePipe([packet(0x40007, last=0)])).read_memory_ranges(ranges, output, keep_valid=True)
 
     def test_replay_power_clear_overlap_and_capture_wire_payloads(self):
         payloads = [
@@ -1451,6 +1558,126 @@ class NativeWorkflows(unittest.TestCase):
                 expected = 333_000_000 if case == 'verified' else None
                 self.assertIsNone(clock.estimate_clock(40, 50))
                 self.assertEqual(calls.fragment_clock_rate(40, 50, (180, 230)), expected)
+                entry = Invocation(0x1010, 0x1004, 0, 0, 1, 40, calls.segment, thread=calls.thread)
+                self.assertIsNone(calls.requested_active_clock(entry, 50, 10))
+                calls.output = output = io.StringIO()
+                calls.stack = [entry]
+                calls.returned(51, 0x1004, 50, 9, 0)
+                result, = map(json.loads, output.getvalue().splitlines())
+                self.assertEqual(result['cycles'], 9)
+                self.assertEqual(result.get('estimated_cpu_clock_hz'), expected)
+                if expected is not None:
+                    self.assertEqual(result['clock_estimate_source'], 'ptm_and_clock_request')
+                    self.assertEqual(result['clock_estimate_pa_ticks'], [180, 250])
+                else:
+                    self.assertNotIn('clock_estimate_source', result)
+
+    def test_incomplete_call_retains_only_its_witnessed_interrupt_prefix(self):
+        for case in ('owned', 'disabled', 'unmapped_bytes', 'packet_loss', 'prior_exception', 'other_handler',
+                     'foreign_stamp', 'other_segment', 'unobserved_entry'):
+            with self.subTest(case=case):
+                output = io.StringIO()
+                calls = Calls(output, calls_only=True, recover_active_cycles=case != 'disabled')
+                calls.thread, calls.segment, calls.core = (1, 2), 0, 1
+                calls.cycle_scope = lambda a, b, owner: owner == calls.thread and 100 <= a <= b <= 160
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (4, 0, 0, -1))
+                clock.feed('cycle_stamp', (4, 100, 48))
+                clock.feed('cycle', (7, 1, 1, -1))
+                if case == 'packet_loss':
+                    clock.feed('cycle_gap', (8,))
+                if case == 'prior_exception':
+                    clock.feed('cycle_exception', (9, 1))
+                if case == 'unmapped_bytes':
+                    clock.unmapped.append(9)
+                clock.feed('cycle', (10, 4, 1, -1))
+                clock.feed('cycle_exception', (12, 3))
+                clock.feed('cycle', (16, 30, 0, -1))
+                clock.feed('cycle_stamp', (16, 161 if case == 'foreign_stamp' else 160, 48))
+                clock.handler_entry = 12, 10 if case == 'other_handler' else 14
+                entered = Invocation(0x1010, 0x1004, 0, 0, 1, 7, 1 if case == 'other_segment' else 0,
+                                     thread=calls.thread, interrupts=1,
+                                     active_start=None if case == 'unobserved_entry' else (0, 7, None))
+                calls.discard_entries([entered], 22, 'unmapped_control_flow', None)
+                event, = map(json.loads, output.getvalue().splitlines())
+                self.assertEqual(event['kind'], 'incomplete_call')
+                self.assertEqual(event['trace_offset'], 22)
+                self.assertNotIn('cycles', event)
+                self.assertEqual(event.get('observed_active_prefix_cycles'), 7 if case == 'owned' else None)
+                self.assertEqual(event.get('observed_active_prefix_stop_offset'), 12 if case == 'owned' else None)
+
+    def test_stock_syscall_timer_excludes_an_irq_inside_the_observed_handler_once(self):
+        for case in ('nested_irq', 'unknown_exception', 'irq_after_resume', 'multiple_syscalls'):
+            with self.subTest(case=case):
+                calls = Calls()
+                calls.segment, calls.schedule_bounds = 0, (100, 200)
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle_exception', (10, 2))
+                nested = 25 if case == 'irq_after_resume' else 15
+                clock.feed('cycle_exception', (nested, 3))
+                if case != 'unknown_exception':
+                    clock.nested_handler_irqs.add(nested)
+                clock.handlers[10] = 20
+                clock.syscall_handlers.add(10)
+                anchors = {4: 110, 10: 121, 20: 170, 30: 179}
+                calls.stock_pa_clock = Mock(endpoints=lambda start, stop, _: (anchors[start], anchors[stop]))
+                entered = Invocation(0x1010, 0x1004, 0, 0, 1, 4, 0,
+                                     syscalls=2 if case == 'multiple_syscalls' else 1)
+                expected = 20 if case == 'nested_irq' else None
+                self.assertEqual(calls.stock_exception_ticks(entered, 30), expected)
+
+    def test_stock_irq_endpoints_require_a_counted_restart_inside_the_handler(self):
+        for case in ('counted', 'no_count', 'wrong_count', 'packet_loss', 'outside_handler', 'rate_change'):
+            with self.subTest(case=case):
+                index = WaypointCycles('binary')
+                index.feed('cycle', (4, 0, 0, -1))
+                index.feed('cycle_stamp', (4, 100, 48))
+                index.feed('cycle', (8, 10, 1, 0x1010))
+                index.feed('cycle_exception', (12, 20))
+                if case == 'no_count':
+                    index.feed('cycle_restart', (14, 0x9000))
+                else:
+                    index.feed('cycle_restart', (14, 0x9000, 19 if case == 'wrong_count' else 20))
+                if case == 'packet_loss':
+                    index.feed('cycle_gap', (15,))
+                index.feed('cycle', (18, 20, 1, 0x1014))
+                index.feed('cycle', (22, 10, 1, 0x1002))
+                index.feed('cycle', (26, 20, 0, -1))
+                index.feed('cycle_stamp', (26, 200, 48, case == 'rate_change'))
+                resume = 13 if case == 'outside_handler' else 18
+                result = index.counted_handler_pa_endpoints(8, 12, resume, 22, 333_000_000)
+                self.assertEqual(result, (110, 180) if case == 'counted' else None)
+
+    def test_ptm_infers_active_syscall_fragment_rate_at_a_counted_slice_edge(self):
+        for case in ('counted', 'interrupt', 'packet_loss', 'foreign_clock', 'rate_change', 'other_rate'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, recover_active_cycles=True)
+                calls.thread, calls.segment, calls.core = (1, 2), 0, 0
+                calls.schedule_bounds = (90, 230)
+                calls.cycle_scope = lambda first, last, _: (101 if case == 'foreign_clock' else 90) <= first <= last <= 230
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for offset, cycles, tick in ((4, 0, 100), (10, 40, 140), (20, 40, 180)):
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, tick, 48))
+                clock.feed('cycle', (23, 10, 1, -1))
+                if case == 'packet_loss':
+                    clock.feed('cycle_gap', (25,))
+                clock.feed('cycle_exception', (27, 9))
+                clock.feed('cycle', (30, 21, 0, -1))
+                clock.feed('cycle_stamp', (30, 210 if case == 'other_rate' else 220, 48, case == 'rate_change'))
+                entry = Invocation(0x1010, 0x1004, 0, 0, 1, 23, 0, thread=calls.thread,
+                                   active_start=(0, 23, None))
+                trap = ScheduledInterruption(210, 300, 0, 0, interrupt=case == 'interrupt')
+                fragment = calls.active_fragment(entry, 27, trap=trap)
+                self.assertIsNone(clock.estimate_clock(23, 27))
+                if case == 'packet_loss':
+                    self.assertIsNone(fragment)
+                else:
+                    self.assertEqual(fragment.cycles, 9)
+                    if case == 'counted':
+                        self.assertEqual((fragment.cpu_hz, fragment.pa_quarter_ticks), (333_000_000, 36))
+                    else:
+                        self.assertIsNone(fragment.pa_quarter_ticks)
 
     def test_ptm_estimates_same_run_handlers_only_with_matching_clock_evidence(self):
         for case in ('counted_handler', 'restart_before_call', 'restart_in_handler', 'unmatched_restart',
@@ -1612,6 +1839,134 @@ class NativeWorkflows(unittest.TestCase):
                 clock.feed('cycle_stamp', (10, trailing, 48))
                 self.assertEqual(clock.anchored_pa_tick(7, 444_000_000), expected)
 
+    def test_inferred_cross_core_syscall_return_uses_native_resume_and_following_stamp(self):
+        for case in ('observed', 'interrupt', 'different_thread', 'wrong_segment', 'gap', 'outside_owner',
+                     'resume_outside_run', 'resume_after_return'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread, calls.segment, calls.core = (1, 2), 2, 1
+                calls.schedule_bounds = (140, 180)
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 140 <= a <= b <= (
+                    164 if case == 'outside_owner' else 180)
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (7, 1, 1, 0x2200))
+                clock.feed('cycle', (12, 4, 1, 0x1004))
+                if case == 'gap':
+                    clock.feed('cycle_gap', (17,))
+                clock.feed('cycle', (20, 9, 0, -1))
+                clock.feed('cycle_stamp', (20, 166, 48))
+                entry = Invocation(0x2200, 0x1004, 0, 0, 1, 5, 1,
+                                   thread=(1, 3) if case == 'different_thread' else calls.thread,
+                                   entry_pa=PaEndpoint((110, 110), 333_000_000, (90, 120)))
+                entry.handler_recovery = 'ptm_scheduled_interrupt' if case == 'interrupt' else 'ptm_scheduled_syscall'
+                entry.active_start = (1 if case == 'wrong_segment' else 2,
+                                      13 if case == 'resume_after_return' else 7,
+                                      139 if case == 'resume_outside_run' else 150)
+                result = calls.anchored_pa_elapsed(entry, 15, 0x1004, 12, False)
+                if case == 'observed':
+                    first, last, rate, offset = result
+                    self.assertEqual(first.ticks, (110, 110))
+                    self.assertEqual((last.ticks, last.cpu_hz, last.scheduler_bound), ((150, 166), None, True))
+                    self.assertIsNone(rate)
+                    self.assertEqual(offset, 12)
+                else:
+                    self.assertIsNone(result)
+
+    def test_inferred_syscall_entry_uses_prior_stamp_inside_the_trapping_run(self):
+        for case in ('observed', 'interrupt', 'gap_before_entry', 'unknown_entry', 'other_segment', 'outside_run'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True, recover_active_cycles=True)
+                calls.thread, calls.segment, calls.core = (1, 2), 1, 0
+                calls.interrupted_pc = 0x2204
+                calls.schedule_bounds = (100, 140)
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 100 <= a <= b <= 140
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (4, 0, 0, -1))
+                clock.feed('cycle_stamp', (4, 106 if case != 'outside_run' else 99, 48))
+                if case == 'gap_before_entry':
+                    clock.feed('cycle_gap', (6,))
+                clock.feed('cycle', (8, 7, 1, 0x2200))
+                clock.feed('cycle_exception', (12, 4))
+                clock.handler_entry = (12, 14 if case == 'interrupt' else 2)
+                entry = Invocation(0x2200, 0x1004, 0, 0, 1, 9 if case == 'unknown_entry' else 8,
+                                   2 if case == 'other_segment' else 1, thread=calls.thread,
+                                   active_start=(1, 8, None))
+                calls.stack.append(entry)
+                calls.suspend_in_handler(ScheduledInterruption(126, 155, 0, 1, interrupt=case == 'interrupt'))
+                if case == 'observed':
+                    self.assertEqual(entry.entry_pa, PaEndpoint((106, 126), None, (106, 126), scheduler_bound=True))
+                else:
+                    self.assertIsNone(entry.entry_pa)
+
+    def test_inferred_ult_elapsed_bounds_follow_the_saved_stack_between_runs(self):
+        for case in ('observed', 'counted_sync', 'packet_loss', 'outside_run', 'different_ult',
+                     'ambiguous_context', 'same_activation', 'unproved_return'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread, calls.segment, calls.core = (1, 2), 1, 0
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 100 <= a <= b <= 160
+                scope = calls.fibers = Fibers(0, (), calls.thread, {})
+                scope.active_run = FiberRun(105, 140, 9, 0, 'ult')
+                first = calls.cycle_index = WaypointCycles('binary')
+                first.feed('cycle_stamp', (4, 108, 48))
+                if case == 'counted_sync':
+                    first.feed('cycle_restart', (5, 0x1010, 14))
+                elif case == 'packet_loss':
+                    first.feed('cycle_gap', (5,))
+                first.feed('cycle', (7, 9, 1, -1))
+                first.feed('cycle_stamp', (15, 132, 48))
+                entry = Invocation(0x1010, 0x1004, 0, 0, 1, 7, 1, thread=calls.thread,
+                                   ult_entry_bracket=calls.ult_pa_bracket(7))
+
+                calls.thread, calls.segment, calls.core = (1, 3), 2, 1
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 200 <= a <= b <= 250
+                scope = calls.fibers = Fibers(0, (), calls.thread, {})
+                scope.active_run = FiberRun(202, 249, 10 if case == 'different_ult' else 9,
+                                            0 if case == 'same_activation' else 1, 'ult')
+                scope.known = case != 'ambiguous_context'
+                last = calls.cycle_index = WaypointCycles('binary')
+                last.feed('cycle_stamp', (8, 199 if case == 'outside_run' else 210, 48))
+                last.feed('cycle', (12, 5, 1, 0x1000 if case == 'unproved_return' else 0x1004))
+                last.feed('cycle_stamp', (21, 232, 48))
+                resolved = calls.anchored_pa_elapsed(entry, 17, 0x1004, 12, False)
+                if case in ('observed', 'counted_sync'):
+                    self.assertEqual(resolved, (PaEndpoint((108, 132), None, (108, 132), ult_bracket=True),
+                                                PaEndpoint((210, 232), None, (210, 232), ult_bracket=True),
+                                                None, 12))
+                else:
+                    self.assertIsNone(resolved)
+
+    def test_ult_elapsed_prefix_requires_native_schedule_in_and_continuous_branch_evidence(self):
+        cases = ('observed', 'missing_schedule_in', 'missing_sync', 'restart_before_branch',
+                 'loss_after_branch', 'non_flow_packet', 'foreign_stamp', 'fiber_owner')
+        for case in cases:
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                calls.schedule_bounds = (100, 150)
+                calls.cycle_scope = lambda a, b, owner: owner == calls.thread and 100 <= a <= b <= 150
+                calls.fibers = Fibers(0, (), calls.thread, {})
+                calls.fibers.active_run = FiberRun(106, 146, 9, 0, 'fiber' if case == 'fiber_owner' else 'ult')
+                clock = calls.cycle_index = WaypointCycles('binary')
+                if case != 'missing_schedule_in':
+                    clock.native_run_start = 100
+                if case != 'missing_sync':
+                    clock.feed('cycle_restart', (0, 0x1010))
+                if case == 'restart_before_branch':
+                    clock.feed('cycle_restart', (5, 0x1020, 1))
+                clock.feed('cycle', (8, 2, int(case != 'non_flow_packet'), -1))
+                if case == 'loss_after_branch':
+                    clock.feed('cycle_gap', (10,))
+                clock.feed('cycle', (20, 3, 0, -1))
+                clock.feed('cycle_stamp', (20, 151 if case == 'foreign_stamp' else 120, 48))
+                result = calls.ult_pa_bracket(8)
+                if case == 'observed':
+                    self.assertEqual(result, (calls.fibers.active_run,
+                                             PaEndpoint((100, 120), None, (100, 120), scheduler_bound=True,
+                                                        ult_bracket=True)))
+                else:
+                    self.assertIsNone(result)
+
     def test_ptm_elapsed_uses_one_adjacent_stamp_in_the_declared_owner_run(self):
         for case in ('later', 'earlier', 'gap', 'rate_notice', 'outside_marker',
                      'outside_owner', 'contradiction'):
@@ -1712,7 +2067,7 @@ class NativeWorkflows(unittest.TestCase):
                 bounds = ({'ambiguous': 160, 'wide_span': 0}.get(case, 208),
                           1 << 48 if case == 'possible_wrap' else 239)
                 self.assertIsNone(clock.anchored_pa_ticks(15, 333_000_000))
-                bracket = clock.restart_pa_bracket(15, bounds)
+                bracket = clock.partial_pa_bracket(15, bounds)
                 if case in ('unique', 'rate_notice'):
                     self.assertEqual(bracket, ((12, 212), (18, 222)))
                     expected = (216, 216) if case == 'unique' else None
@@ -1911,6 +2266,539 @@ class NativeWorkflows(unittest.TestCase):
                 else:
                     self.assertNotIn('elapsed_pa_ticks', event)
 
+    def test_ptm_inferred_endpoint_refinement_stays_within_the_observed_rate_window(self):
+        for case in ('inside', 'outside', 'unowned', 'clock_request'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                owner_stop = 289 if case == 'unowned' else 330
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 150 <= a <= b <= owner_stop
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(3, 280, 281, 333_000_000))
+
+                clock = calls.cycle_index = WaypointCycles('binary')
+                fourth_tick = 291 if case == 'outside' else 290
+                for offset, cycles, tick in ((2, 0, 170), (4, 40, 200), (7, 40, None),
+                                              (10, 37, 258), (14, 43, fourth_tick), (18, 40, 320)):
+                    clock.feed('cycle', (offset, cycles, int(tick is None), 0x1010 if tick is None else -1))
+                    if tick is not None:
+                        clock.feed('cycle_stamp', (offset, tick, 48))
+                self.assertEqual(clock.anchored_pa_ticks(7, 444_000_000), (230, 231))
+                if case == 'outside':
+                    self.assertEqual(clock.anchored_pa_ticks(7, 444_000_000, bracket=((4, 200), (18, 320))),
+                                     (230, 230))
+
+                endpoint = calls.pa_endpoint(7)
+                if case == 'inside':
+                    self.assertEqual((endpoint.ticks, endpoint.bounds), ((230, 230), (200, 290)))
+                elif case == 'outside':
+                    self.assertEqual((endpoint.ticks, endpoint.bounds), ((230, 231), (200, 258)))
+                else:
+                    self.assertIsNone(endpoint)
+
+    def test_ptm_inferred_endpoint_uses_only_continuously_counted_exception_flanks(self):
+        for case in ('continuous', 'gap', 'rate_notice', 'outside_owner'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                owner_stop = 155 if case == 'outside_owner' else 170
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 90 <= a <= b <= owner_stop
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for offset, cycles, tick in ((2, 0, 100), (4, 20, 120), (7, 6, None),
+                                              (10, 10, 140), (14, 20, 160)):
+                    if offset == 10:
+                        clock.feed('cycle_exception', (8, 4))
+                        if case == 'gap':
+                            clock.feed('cycle_gap', (9,))
+                    clock.feed('cycle', (offset, cycles, int(tick is None), 0x1010 if tick is None else -1))
+                    if tick is not None:
+                        clock.feed('cycle_stamp', (offset, tick, 48, offset == 10 and case == 'rate_notice'))
+                self.assertIsNone(clock.estimate_clock(7, 7))
+                endpoint = calls.pa_endpoint(7)
+                self.assertEqual(endpoint.ticks if endpoint else None, (126, 126) if case == 'continuous' else None)
+
+    def test_ptm_inferred_endpoint_recovers_a_unique_leading_partial_stamp(self):
+        for case in ('unique', 'ambiguous', 'gap', 'rate_notice', 'short_window', 'clock_request'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                start = 480 if case == 'ambiguous' else 1000
+                stop = 1070 if case == 'short_window' else 1300
+                calls.schedule_bounds = start, stop
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and start <= a <= b <= stop
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(3, 1028, 1030, 333_000_000))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (2, 0, 1, 0x1000))
+                clock.feed('cycle', (4, 10, 0, -1))
+                clock.feed('cycle_stamp', (4, 1010 & 0x1ff, 9))
+                clock.feed('cycle', (7, 14, 1, 0x1010))
+                if case == 'gap':
+                    clock.feed('cycle_gap', (8,))
+                for offset, cycles, tick in ((11, 16, 1040), (15, 20, 1060), (19, 20, 1080)):
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, tick, 48, offset == 11 and case == 'rate_notice'))
+                self.assertIsNone(calls.pa_endpoint(2))
+                endpoint = calls.pa_endpoint(7)
+                if case == 'unique':
+                    self.assertEqual((endpoint.ticks, endpoint.bounds), ((1024, 1024), (1010, 1040)))
+                    self.assertTrue(endpoint.scheduler_bound)
+                else:
+                    self.assertIsNone(endpoint)
+
+    def test_owned_phase_refinement_shares_stamp_limits_and_preserves_missing_scope(self):
+        clock = WaypointCycles('binary')
+        stops = [(10, 0, 100), (20, 121, 190), (30, 81, 281), (40, 121, 372), (50, 121, 463)]
+        for offset, cycles, tick in stops:
+            if offset == 30:
+                clock.feed('cycle', (25, 39, 1, 0x1010))
+                clock.feed('cycle', (26, 1, 1, 0x1014))
+            clock.feed('cycle', (offset, cycles, 0, -1))
+            clock.feed('cycle_stamp', (offset, tick, 48))
+
+        rate = 444_000_000
+        owned = lambda begin, end: 100 <= begin <= end <= 463
+        self.assertEqual(clock.anchored_pa_ticks(25, rate), (219, 220))
+        with patch.object(clock, 'index_owned_phase_brackets', wraps=clock.index_owned_phase_brackets) as build:
+            bracket = clock.owned_phase_bracket(25, rate, (100, 463), owned)
+            self.assertEqual(bracket, ((10, 100), (30, 281)))
+            self.assertEqual(clock.owned_phase_bracket(26, rate, (100, 463), owned), bracket)
+            build.assert_called_once()
+        self.assertEqual(clock.anchored_pa_ticks(25, rate, bracket=bracket), (220, 220))
+        earlier_not_owned = clock.owned_phase_bracket(25, rate, (190, 463), lambda begin, _: begin >= 190)
+        self.assertEqual(clock.anchored_pa_ticks(25, rate, bracket=earlier_not_owned), (219, 220))
+        clock.feed('cycle_gap', (26,))
+        self.assertIsNone(clock.owned_phase_bracket(25, rate, (100, 463), owned))
+
+    def test_inferred_endpoint_recovers_a_post_restart_stamp_from_its_own_clock_phase(self):
+        for case in ('continuous', 'gap', 'different_rate', 'rate_notice', 'clock_request', 'ambiguous'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                start = 0 if case == 'ambiguous' else 1000
+                calls.schedule_bounds = start, 1200
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and start <= a <= b <= 1200
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(1, 1082, 1084, 333_000_000))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (2, 0, 0, -1))
+                clock.feed('cycle_stamp', (2, 1000, 48))
+                clock.feed('cycle', (4, 20, 0, -1))
+                clock.feed('cycle_stamp', (4, 1020, 48))
+                if case == 'gap':
+                    clock.feed('cycle_gap', (6,))
+                else:
+                    clock.feed('cycle_restart', (6, 0x1000))
+                clock.feed('cycle', (8, 10, 0, -1))
+                clock.feed('cycle_stamp', (8, 1030 & 0x1ff, 9))
+                clock.feed('cycle', (10, 14, 1, 0x1010))
+                for offset, cycles, stamp in ((14, 16, 1060), (18, 20, 1080),
+                                               (22, 20, 1095 if case == 'different_rate' else 1100)):
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, stamp, 48, offset == 18 and case == 'rate_notice'))
+                endpoint = calls.pa_endpoint(10)
+                if case == 'continuous':
+                    self.assertEqual((endpoint.ticks, endpoint.bounds), ((1044, 1044), (1030, 1060)))
+                    self.assertTrue(endpoint.scheduler_bound)
+                else:
+                    self.assertIsNone(endpoint)
+
+    def test_inferred_counted_restart_requires_agreeing_flanks_and_exact_pa_reconciliation(self):
+        for case in ('matched', 'different_rate', 'missing_count', 'count_mismatch', 'clock_request',
+                     'extra_gap', 'outside_owner'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                calls.schedule_bounds = (900, 1100)
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 900 <= a <= b <= (
+                    1060 if case == 'outside_owner' else 1100)
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(3, 1001, 1002, 444_000_000))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for offset, cycles, tick in ((1, 0, 960), (4, 20, 980), (8, 20, 1000)):
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, tick, 48))
+                clock.feed('cycle_restart', (10, 0x1000) if case == 'missing_count' else (10, 0x1000, 16))
+                if case == 'extra_gap':
+                    clock.feed('cycle_gap', (11,))
+                clock.feed('cycle', (12, 4, 1, 0x1010))
+                first = 1029 if case == 'count_mismatch' else 1028
+                last = first + (35 if case == 'different_rate' else 40)
+                for offset, cycles, tick in ((16, 8, first), (20, 20, first + 20), (24, 20, last)):
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, tick, 48))
+                endpoint = calls.pa_endpoint(12)
+                if case == 'matched':
+                    self.assertEqual((endpoint.ticks, endpoint.cpu_hz, endpoint.bounds),
+                                     ((1020, 1020), 333_000_000, (1000, 1028)))
+                else:
+                    self.assertIsNone(endpoint)
+
+    def test_inferred_pa_endpoint_uses_three_agreeing_intervals_at_slice_end(self):
+        for case in ('complete', 'counted_exception', 'short', 'gap', 'rate_notice', 'outside_owner', 'clock_request'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.thread = (1, 2)
+                owner_stop = 159 if case == 'outside_owner' else 170
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and 90 <= a <= b <= owner_stop
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(3, 150, 151, 333_000_000))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for offset, cycles, tick in ((2, 0, 100), (4, 20, 120), (8, 20, 140), (14, 14, 160)):
+                    if offset == 2 and case == 'short':
+                        continue
+                    if offset == 14:
+                        if case == 'gap':
+                            clock.feed('cycle_gap', (9,))
+                        clock.feed('cycle', (10, 6, 1, 0x1000))
+                        if case != 'complete':
+                            clock.feed('cycle_exception', (11, 4))
+                            cycles -= 4
+                    clock.feed('cycle', (offset, cycles, 0, -1))
+                    clock.feed('cycle_stamp', (offset, tick, 48, offset == 14 and case == 'rate_notice'))
+                clock.feed('cycle', (16, 6, 1, 0x1000))
+                self.assertIsNone(clock.estimate_clock(10, 10))
+                if case == 'counted_exception':
+                    self.assertIsNone(clock.edge_clock_estimate(10, 10))
+                    self.assertEqual(clock.edge_clock_estimate(10, 10, across_handlers=True),
+                                     (333_000_000, (100, 160)))
+                self.assertIsNone(calls.pa_endpoint(16))
+                endpoint = calls.pa_endpoint(10)
+                expected = (146, 146) if case in ('complete', 'counted_exception') else None
+                self.assertEqual(endpoint.ticks if endpoint else None, expected)
+
+    def test_raw_pamp_companion_matches_the_full_slice_and_native_schedule(self):
+        owner = 1, 2, 3
+        info = dict(pid=1, tid=2, source=3, segment_flag=0, timebase_words=(100, 120))
+        suffix = bytes(range(32, 80))
+        body = bytes((8,)) + b'sync!' + suffix
+        document = SimpleNamespace(read=lambda _: body)
+
+        def schedule(end):
+            for tick, opcode in ((100, 2), (end, 3)):
+                for value in ((opcode << 24) | (12 << 16), 1, 2):
+                    yield dict(kind='bookmark', ticks=tick, fifo=1, register=6, master=4, value=value)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'pamp.raw'
+            source.write_bytes(bytes(128))
+            for case in ('match', 'clipped_prefix', 'before_owner', 'wrong_core', 'changed_suffix', 'wrong_run',
+                         'ambiguous'):
+                with self.subTest(case=case):
+                    payload = suffix[:-1] + b'!' if case == 'changed_suffix' else suffix
+                    lane = dict(kind='ptm', core=2 if case == 'wrong_core' else 3, payload=b'branch' + payload)
+                    packets = [lane, *schedule(199 if case == 'wrong_run' else 200)]
+                    if case == 'ambiguous':
+                        packets += [dict(kind='ptm_gap'), lane]
+                    with patch('pft_raw_clock.pa_records', return_value=iter(packets)), patch(
+                            'pft_raw_clock.slice_schedule', return_value={owner: ([(100, 200, 0)], [], [])}):
+                        begin = {'clipped_prefix': 110, 'before_owner': 99}.get(case, 100)
+                        candidate = dict(info, timebase_words=(begin, 120))
+                        if case in ('match', 'clipped_prefix'):
+                            raw = RawPaCompanion(source, document, [(4, candidate, None)], ASYNC)
+                            self.assertEqual(raw.slices[4], ((0, 3), 0, 120, (begin, 200)))
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'PAMP|RZR segment'):
+                                RawPaCompanion(source, document, [(4, candidate, None)], ASYNC)
+
+    def test_raw_pamp_prefix_requires_independent_branch_stamp_and_owner(self):
+        for case in ('match', 'wrong_branch', 'wrong_sync', 'changed_cycles', 'wrong_seed', 'gap', 'short_run'):
+            with self.subTest(case=case):
+                archived = WaypointCycles('binary')
+                archived.feed('cycle_sync', (0, 0x2000))
+                archived.feed('cycle', (10, 14, 1, 0x3000))
+                archived.feed('cycle', (20, 20 + (case == 'changed_cycles'), 0, -1))
+                archived.feed('cycle_stamp', (20, 160, 48))
+                original = WaypointCycles('binary')
+                for offset, cycles, stamp in ((80, 0, 100), (90, 20, 120), (126, 20, 160), (136, 20, 180)):
+                    if offset == 126:
+                        original.feed('cycle', (100, 6, 1, 0x2004 if case == 'wrong_sync' else 0x2000))
+                        original.feed('cycle', (116, 14, 1, 0x3004 if case == 'wrong_branch' else 0x3000))
+                        if case == 'gap':
+                            original.feed('cycle_gap', (122,))
+                    original.feed('cycle', (offset, cycles, 0, -1))
+                    original.feed('cycle_stamp', (offset, stamp, 48))
+
+                raw = RawPaCompanion.__new__(RawPaCompanion)
+                raw.async_packet = ASYNC
+                raw.lanes = {(0, 3): (b'', [105])}
+                raw.indexes = {}
+                raw.slices = {4: ((0, 3), 100, 121 if case == 'wrong_seed' else 120,
+                                  (90, 179 if case == 'short_run' else 200))}
+                result = raw.endpoint(4, archived, 10, 0x10001000, lambda _: original)
+                self.assertEqual(result, (140, 333_000_000, (120, 160), (100, 180)) if case == 'match' else None)
+
+    def test_raw_pamp_companion_verifies_unfinished_scheduler_runs(self):
+        owner = 1, 2, 3
+        info = dict(pid=1, tid=2, source=3, segment_flag=0, timebase_words=(100, 120))
+        suffix = bytes(range(32, 80))
+        document = SimpleNamespace(read=lambda _: b'\x08sync!' + suffix)
+
+        def switch(core, tick, opcode, pid, tid, complete=True):
+            values = ((opcode << 24) | (12 << 16), pid, tid)
+            return [dict(kind='bookmark', ticks=tick, fifo=1, register=6, master=core + 1, value=value)
+                    for value in (values if complete else values[:1])]
+
+        packets = [dict(kind='ptm', core=3, payload=b'branch' + suffix),
+                   *switch(3, 100, 2, 1, 2), *switch(1, 110, 2, 7, 8), *switch(1, 200, 3, 7, 8)]
+        clipped = [*packets, *switch(3, 170, 3, 1, 2, complete=False)]
+        migrated = [*packets, *switch(2, 185, 2, 1, 2)]
+        cases = [('open', packets, 200, 255, True), ('partial switch', clipped, 170, 255, True),
+                 ('before PA loss', [*packets, dict(kind='gap')], 200, 255, True),
+                 ('claimed closed', packets, 200, 1, False), ('unrecorded end', packets, 201, 255, False),
+                 ('crosses partial switch', clipped, 200, 255, False), ('migrated', migrated, 200, 255, False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'pamp.raw'
+            source.write_bytes(bytes(128))
+            for name, capture, end, incident, accepted in cases:
+                with self.subTest(case=name), patch('pft_raw_clock.pa_records', return_value=iter(capture)), patch(
+                        'pft_raw_clock.slice_schedule', return_value={owner: ([(100, end, incident)], [], [])}):
+                    if accepted:
+                        raw = RawPaCompanion(source, document, [(4, info, None)], ASYNC)
+                        self.assertEqual(raw.slices[4], ((0, 3), 0, 120, (100, end)))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'scheduler ownership disagrees'):
+                            RawPaCompanion(source, document, [(4, info, None)], ASYNC)
+
+    def test_raw_syscall_veneer_requires_the_exact_decoded_instructions_and_trap(self):
+        thumb, arm, pop = 0xe0014430, 0xe000fde4, 0xe0014436
+        ranges = [('range', [12, thumb, pop, 2, 1, 1, 4, 23, arm - 8]),
+                  ('range', [14, arm - 8, arm, 2, 0, 1, 4, -1, -1])]
+        good = ranges + [('boundary', [20, 9, arm, 10])]
+        self.assertEqual(verify_raw_syscall_veneer(iter(good), thumb, arm, pop, 10, 20), 12)
+        invalid = [ranges + [('boundary', [20, 9, arm, 14])],
+                   ranges + [('boundary', [20, 9, arm + 4, 10])],
+                   [*ranges, *good],
+                   [('range', [12, thumb, pop, 2, 1, 1, 4, 23, arm - 4]), *good[1:]]]
+        for flow in invalid:
+            with self.subTest(flow=flow):
+                self.assertFalse(verify_raw_syscall_veneer(iter(flow), thumb, arm, pop, 10, 20))
+
+    def test_irq_reentry_requires_the_syscall_alias_exit_and_explicit_matching_return(self):
+        trap = 'boundary', [10, 9, 0, 10]
+        alias = 'range', [20, 0x1800, 0x1814, 5, 0, 1, 4, 52, -1]
+        landing = 'range', [31, 0x10c0, 0x10c8, 2, 0, 1, 4, 2, -1]
+        returned = 'range', [40, 0x10cc, 0x10d0, 2, 4, 1, 2, 10, -1]
+        caller = 'range', [44, 0x1300, 0x1304, 2, 0, 1, 2, 1, -1]
+        cases = (
+            ('observed', (trap, alias, landing, returned, caller), 0xe0009000, 31),
+            ('unclassified alias', (alias, landing, returned, caller), 0xe0009000, None),
+            ('mapped alias successor', (trap, alias, landing, returned, caller), 0x1804, None),
+            ('unknown alias successor', (trap, alias, landing, returned, caller), None, None),
+            ('missing arrival', (trap, alias, returned, caller), 0xe0009000, None),
+            ('missing return', (trap, alias, landing, caller), 0xe0009000, None),
+            ('missing caller', (trap, alias, landing, returned), 0xe0009000, None),
+        )
+        for case, rows, successor, expected in cases:
+            with self.subTest(case=case):
+                target = lambda offset: successor if offset == 20 else None
+                result = verify_irq_reentry_ranges(iter(rows), (0x1000, 0x2000), (0x1080, 0x10e0),
+                                                   30, 0x10c0, 40, 0x1300, target)
+                self.assertEqual(result, expected)
+
+    def test_irq_reentry_can_pair_a_witnessed_thumb_tail_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = Path(directory) / 'thumb.bin'
+            region = (str(code), str(0xa45e4), '0', '10')
+            code.write_bytes(bytes.fromhex('0146bde88040fff727bf'))
+            def target(start, end):
+                return captured_thumb_tail_target(region, start, end)
+            self.assertEqual(target(0xa45e4, 0xa45ee), 0xa443c)
+            rows = (
+                ('range', [31, 0xa45e4, 0xa45ee, 3, 0, 1, 4, 100, -1]),
+                ('range', [40, 0xa443c, 0xa4440, 2, 4, 1, 2, 5, -1]),
+                ('range', [44, 0xa46c6, 0xa46ce, 3, 1, 1, 4, 27, -1]),
+            )
+            args = (0xa0000, 0xb0000), (0xa45dc, 0xa45f0), 30, 0xa45e4, 40, 0xa46c6
+            self.assertEqual(verify_irq_reentry_ranges(iter(rows), *args, lambda _: None, target), 31)
+            # Without the saved LR restore, this branch is insufficient.
+            code.write_bytes(bytes.fromhex('0146bde88000fff727bf'))
+            self.assertIsNone(verify_irq_reentry_ranges(iter(rows), *args, lambda _: None, target))
+
+    def test_archived_irq_reentry_requires_owned_slices_and_the_normal_restart(self):
+        for case in ('complete', 'overflow', 'wrong_owner_clock', 'extra_gap', 'lost_first_slice',
+                     'earlier_user_branch', 'wrong_resume', 'wrong_return', 'missing_syscall_exit'):
+            with self.subTest(case=case):
+                previous = WaypointCycles('binary')
+                previous.feed('cycle_stamp', (10, 110, 48))
+                previous.feed('cycle_exception', (20, 5))
+                previous.feed('cycle', (30, 7, 1, 0xe0001000))
+                if case == 'lost_first_slice':
+                    previous.feed('cycle_gap', (34,))
+                previous.feed('cycle_stamp', (40, 160, 48))
+                following = WaypointCycles('binary')
+                following.feed('cycle_restart', (0, 0xe0002000))
+                following.feed('cycle_stamp', (10, 280 if case == 'wrong_owner_clock' else 310, 48))
+                if case == 'earlier_user_branch':
+                    following.feed('cycle', (15, 1, 1, 0x1130))
+                following.feed('cycle', (20, 4, 1, 0x1114 if case == 'wrong_resume' else 0x1110))
+                if case == 'extra_gap':
+                    following.feed('cycle_gap', (24,))
+                following.feed('cycle', (30, 8, 1, 0x1224 if case == 'wrong_return' else 0x1220))
+                following.feed('cycle_stamp', (40, 360, 48))
+                prefix = bytes((8, 0, 0, 0, 0, 0x40 if case == 'overflow' else 0x20))
+                syscall = ScheduledInterruption(150, 500 if case == 'missing_syscall_exit' else 300, 2, 2)
+                result = archived_irq_reentry_offsets(previous, following, prefix, (100, 180), (220, 400),
+                                                       syscall, 20, 30, (0x1000, 0x2000), 0x1110, 0x1220)
+                self.assertEqual(result, (20, 30) if case == 'complete' else None)
+
+    def test_archived_kernel_sync_alias_requires_a_typed_svc_and_a_branch_outside_user_code(self):
+        for case in ('observed', 'untyped-trap', 'different-trap', 'game-target', 'absent-range'):
+            with self.subTest(case=case):
+                clock = WaypointCycles('binary')
+                clock.feed('cycle_exception', (10, 5))
+                clock.feed('cycle_sync', (20, 0x1800))
+                target = 0x1900 if case == 'game-target' else 0xe0001000
+                clock.feed('cycle', (25, 3, 1, target))
+                rows = []
+                if case != 'untyped-trap':
+                    rows.append(('boundary', [10, 9, 0xe0008000, 14 if case == 'different-trap' else 10]))
+                if case != 'absent-range':
+                    rows.append(('range', [25, 0x1800, 0x1804, 1, 0, 1, 4, 3, -1]))
+                self.assertEqual(verify_kernel_sync_aliases(iter(rows), clock, {20: 0x1800}, (0x1000, 0x2000)),
+                                 case == 'observed')
+
+    def test_irq_elapsed_refinement_requires_continuous_owned_same_rate_stamps(self):
+        uncertain = PaEndpoint((109, 110), 444_000_000, (100, 116))
+        for case in ('same_clock', 'loss', 'rate_notice', 'outside_owner', 'pending_clock_request'):
+            with self.subTest(case=case):
+                trace = WaypointCycles('binary')
+                trace.feed('cycle', (10, 0, 0, -1))
+                trace.feed('cycle_stamp', (10, 100, 48))
+                trace.feed('cycle', (20, 13, 1, 0x1800))
+                trace.feed('cycle', (30, 9, 0, -1))
+                trace.feed('cycle_stamp', (30, 116, 48))
+                if case == 'loss':
+                    trace.feed('cycle_gap', (35,))
+                trace.feed('cycle', (40, 11, 0, -1))
+                trace.feed('cycle_stamp', (40, 124, 48, case == 'rate_notice'))
+                calls = Calls(infer_clock=True, elapsed_pa=True)
+                calls.cycle_index = trace
+                calls.thread = (1, 2)
+                stop = 120 if case == 'outside_owner' else 130
+                calls.cycle_scope = lambda first, last, _: 90 <= first <= last <= stop
+                if case == 'pending_clock_request':
+                    calls.clock_requests = [ClockRequest(1, 119, 120, 333_000_000)]
+                refined = calls.refine_irq_pa_endpoint(20, uncertain)
+                expected = PaEndpoint((109, 109), 444_000_000, (100, 124)) if case == 'same_clock' else uncertain
+                self.assertEqual(refined, expected)
+
+    def test_raw_syscall_tail_requires_unique_counted_restart_and_native_owner(self):
+        for case in ('complete', 'unmeasured_link', 'wrong_number', 'duplicate_syscall', 'unmatched_restart', 'extra_gap',
+                     'rate_notice', 'outside_run', 'other_core', 'wrong_lane', 'unverified_instructions',
+                     'one_restarted_222_bracket'):
+            with self.subTest(case=case):
+                clock = WaypointCycles('binary')
+                clock.feed('cycle_exception', (30, 4))
+                clock.feed('cycle', (50, 0, 0, -1))
+                clock.feed('cycle_stamp', (50, 100, 48))
+                low_clock = case == 'one_restarted_222_bracket'
+                restart = (60, 0x8070) if case == 'unmatched_restart' else (60, 0x8070, 31 if low_clock else 30)
+                clock.feed('cycle_restart', restart)
+                clock.feed('cycle', (70, 5, 1, 0x2000))
+                clock.feed('cycle', (72, 7 if low_clock else 6, 1, -1))
+                if case == 'extra_gap':
+                    clock.feed('cycle_gap', (75,))
+                clock.feed('cycle_exception', (76, 3))
+                clock.feed('cycle', (80, 16, 0, -1))
+                clock.feed('cycle_stamp', (80, 193 if low_clock else 160, 48, case == 'rate_notice'))
+                if low_clock:
+                    self.assertEqual(clock.counted_restart_pa_tick(70, 222_000_000), 154)
+                raw = RawPaCompanion.__new__(RawPaCompanion)
+                raw.async_packet = ASYNC
+                raw.slices = {4: ((0, 0), 0, 100, (90, 180 if low_clock else 150))}
+                raw.lanes = {(0, 0): (bytes(128), [])}
+                raw.indexes = {}
+                start = 170 if low_clock else 143 if case == 'outside_run' else 146
+                entry_core = 1 if case == 'wrong_lane' else 0
+                exit_core = 1 if case in ('other_core', 'wrong_lane') else 0
+                record = ScheduledInterruption(start, 200, entry_core, exit_core)
+                numbers = [2] if case == 'wrong_number' else [1, 1] if case == 'duplicate_syscall' else [1]
+                raw.syscalls = {(1, 2, start, 200, entry_core, exit_core): numbers}
+                link = 13 if case == 'unmeasured_link' else 12
+                proof = raw.irq_syscall_tail(4, 60, 30, 0x2000, 1, (1, 2), record, 0x10001000,
+                                             lambda _: clock,
+                                             lambda _, a, b: link if (a, b) == (10, 16) and case != 'unverified_instructions'
+                                             else None)
+                expected = {'complete': (9, 333_000_000, 3), 'unmeasured_link': (9, 333_000_000, None)}
+                self.assertEqual(proof, expected.get(case))
+
+    def test_raw_syscall_wrapper_self_time_requires_the_completed_arm_child(self):
+        child = ActiveFragment(50, True, None, 169)
+        for completed, expected in ((child, 57), (None, None)):
+            with self.subTest(completed=completed is not None):
+                output = io.StringIO()
+                calls = Calls(output, calls_only=True, infer_clock=True)
+                calls.cycle_index = SimpleNamespace(return_branch=lambda *_: 12)
+                wrapper = Invocation(0x1010, 0x1004, 0, 0, 1, 4, 0,
+                                     active_prefix=ActiveFragment(51, True, 333_000_000, 204),
+                                     raw_veneer_child_prefix=ActiveFragment(19, True, 333_000_000, 76),
+                                     handler_recovery='raw_irq_to_syscall')
+                calls.stack.append(wrapper)
+                inclusive = ActiveFragment(107, True, None, 372)
+                with patch.object(calls, 'active_fragment', return_value=inclusive):
+                    calls.returned(13, 0x1004, 12, 0, 1, observed_resume=True,
+                                   verified_veneer=True, raw_veneer_child=completed)
+                record = json.loads(output.getvalue())
+                self.assertEqual(record['cycles'], 107)
+                self.assertEqual(record['exclusive_cycles'], expected)
+                self.assertEqual(record.get('estimated_exclusive_pa_quarter_ticks'), 203 if completed else None)
+
+    def test_raw_syscall_return_before_first_stamp_uses_owned_counted_prefix(self):
+        for case in ('complete', 'different_return', 'different_count', 'gap', 'outside_run', 'unproved_rate'):
+            with self.subTest(case=case):
+                archive = WaypointCycles('binary')
+                archive.native_run_start = 100
+                archive.feed('cycle_restart', (0, 0x1000))
+                archive.feed('cycle', (10, 1, 1, 0x2000))
+                archive.feed('cycle', (20, 8, 1, 0x3000))
+                archive.feed('cycle', (30, 12, 0, -1))
+                archive.feed('cycle_stamp', (30, 150, 48))
+                original = WaypointCycles('binary')
+                original.feed('cycle', (110, 1, 1, 0x2000))
+                if case == 'gap':
+                    original.feed('cycle_gap', (115,))
+                original.feed('cycle', (120, 8 + (case == 'different_count'), 1,
+                                        0x3004 if case == 'different_return' else 0x3000))
+                original.feed('cycle', (130, 12, 0, -1))
+                original.feed('cycle_stamp', (130, 150, 48))
+                raw = RawPaCompanion.__new__(RawPaCompanion)
+                raw.async_packet = ASYNC
+                raw.lanes = {(0, 0): (b'', [])}
+                raw.indexes = {}
+                raw.slices = {4: ((0, 0), 100, 150, (111 if case == 'outside_run' else 100, 200))}
+                archive.raw_resumed_prefix = lambda trace, first, last, exit_tick: raw.resumed_prefix(
+                    4, trace, first, last, exit_tick, 0x10001000, lambda _: original)
+                calls = Calls(infer_clock=True)
+                calls.segment = 4
+                calls.cycle_index = archive
+                rate = None if case == 'unproved_rate' else 444_000_000
+                with patch.object(calls, 'requested_clock_rate', return_value=rate):
+                    endpoint = calls.raw_veneer_pa_bound(20, (4, 10, 110))
+                expected = PaEndpoint((116, 141), rate, (110, 150), scheduler_bound=True, raw_companion=True)
+                self.assertEqual(endpoint, expected if case == 'complete' else None)
+
+    def test_ult_resume_clock_requires_two_exact_intervals_owned_by_the_carrier(self):
+        for mode in ('complete', 'short_owner', 'gap', 'clock_change', 'inexact_ratio', '222_exact', '222_quantized'):
+            with self.subTest(mode=mode):
+                raw = WaypointCycles('binary')
+                raw.feed('cycle', (10, 0, 0, -1))
+                raw.feed('cycle_stamp', (10, 100, 48))
+                raw.feed('cycle', (15, 50, 1, 0x2000))
+                first_stamp = {'222_exact': 250, '222_quantized': 251}.get(mode, 200)
+                raw.feed('cycle', (20, 51 if mode == '222_quantized' else 50, 0, -1))
+                raw.feed('cycle_stamp', (20, first_stamp, 48, mode == 'clock_change'))
+                if mode == 'gap':
+                    raw.feed('cycle_gap', (24,))
+                raw.feed('cycle', (30, 101 if mode == '222_quantized' else 100, 0, -1))
+                stop = {'222_exact': 400, '222_quantized': 403, 'inexact_ratio': 301}.get(mode, 300)
+                raw.feed('cycle_stamp', (30, stop, 48))
+                owner = (90, 299 if mode == 'short_owner' else stop + 10)
+                if mode == '222_quantized':
+                    self.assertEqual(raw.index_clock_intervals(), [(222_000_000, 0)] * 2)
+                expected = {'complete': (333_000_000, (100, 300)), '222_exact': (222_000_000, (100, 400))}.get(mode)
+                self.assertEqual(RawPaCompanion.ult_edge_clock(raw, 15, owner), expected)
+
     def test_archive_uses_the_slice_sync_time_for_its_initial_fiber_state(self):
         for sync, known in ((105, True), (125, False)):
             with self.subTest(sync=sync):
@@ -1923,9 +2811,35 @@ class NativeWorkflows(unittest.TestCase):
                 archive.start(0, dict(pid=1, tid=2, source=0, timebase_words=(100, sync), segment_flag=0))
                 self.assertEqual(calls.fibers.known, known)
 
+    def test_active_rate_at_slice_edge_uses_only_complete_same_rate_cycles(self):
+        for case in ('complete', 'wrong_cycles', 'rate_notice', 'gap', 'outside_run', 'clock_request', 'past_edge'):
+            with self.subTest(case=case):
+                calls = Calls(infer_clock=True)
+                calls.segment, calls.thread = 1, (2, 3)
+                owner_start = 141 if case == 'outside_run' else 100
+                calls.cycle_scope = lambda a, b, key: key == calls.thread and owner_start <= a <= b <= 250
+                if case == 'clock_request':
+                    calls.clock_requests.append(ClockRequest(4, 173, 178, 333_000_000))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for offset, count, ticks in ((0, 0, 100), (10, 40, 140), (20, 40, 170), (30, 40, 200), (40, 27, 230)):
+                    if offset == 40:
+                        clock.feed('cycle', (32, 6, 1, 0x1010))
+                        if case == 'gap':
+                            clock.feed('cycle_gap', (34,))
+                        clock.feed('cycle', (36, 7, 1, 0x1004))
+                    clock.feed('cycle', (offset, count, 0, -1))
+                    clock.feed('cycle_stamp', (offset, ticks, 48, offset == 40 and case == 'rate_notice'))
+                clock.feed('cycle', (44, 2, 1, 0x1004))
+                entry = Invocation(0x1010, 0x1004, 0, 0, 1, 32, calls.segment, thread=calls.thread)
+                end, cycles = (44, 36) if case == 'past_edge' else (36, 8 if case == 'wrong_cycles' else 7)
+                self.assertIsNone(clock.estimate_clock(32, end))
+                expect = (444_000_000, (140, 230)) if case == 'complete' else None
+                self.assertEqual(calls.estimated_clock(entry, end, cycles), expect)
+
     def test_ptm_estimates_clock_only_inside_agreeing_complete_stamp_intervals(self):
         for result in ('333', '444', 'rate_change', 'mixed_interval', 'change_in_flank', 'short_flank',
-                       'gap_in_flank', 'gap_inside_call', 'regressed_clock', 'missing_stamp', 'other_run',
+                       'gap_in_flank', 'gap_inside_call', 'regressed_clock', 'missing_outer_stamp',
+                       'missing_stamp', 'other_run',
                        'different_cycle_total', 'hardware_change'):
             with self.subTest(result=result):
                 out = io.StringIO()
@@ -1939,6 +2853,7 @@ class NativeWorkflows(unittest.TestCase):
                          'regressed_clock': [120, -20, 120, 120], 'short_flank': [6, 120, 120, 120]}
                 intervals = ticks.get(result, [120, 120, 120, 120])
                 clock = 1000
+                cutoff = {'missing_stamp': 40, 'missing_outer_stamp': 50}.get(result, 51)
                 index.feed('cycle', (10, 0, 0, -1))
                 index.feed('cycle_stamp', (10, clock, 48))
                 for offset, step in zip((20, 30, 40, 50), intervals):
@@ -1954,7 +2869,7 @@ class NativeWorkflows(unittest.TestCase):
                         index.feed('cycle_gap', (45,))
                     index.feed('cycle', (offset, delta, 0, -1))
                     clock += step
-                    if offset != 50 or result != 'missing_stamp':
+                    if offset < cutoff:
                         index.feed('cycle_stamp', (offset, clock, 48, offset == 30 and result == 'hardware_change'))
                 calls.stack = [Invocation(0x1010, 0x1004, 150, 0, 1, 25, 1, thread=calls.thread)]
                 calls.returned(36, 0x1004, 35, 269 if result == 'different_cycle_total' else 270, 0)
@@ -1963,6 +2878,9 @@ class NativeWorkflows(unittest.TestCase):
                 if result in ('333', '444'):
                     self.assertEqual(event['estimated_cpu_clock_hz'], int(result) * 1_000_000)
                     self.assertEqual(event['clock_estimate_pa_ticks'], [1000, 1000 + sum(intervals)])
+                elif result == 'missing_outer_stamp':
+                    self.assertEqual(event['estimated_cpu_clock_hz'], 333_000_000)
+                    self.assertEqual(event['clock_estimate_pa_ticks'], [1000, 1360])
                 else:
                     self.assertNotIn('estimated_cpu_clock_hz', event)
                 if result == 'hardware_change':
@@ -1974,6 +2892,92 @@ class NativeWorkflows(unittest.TestCase):
                     index.feed('cycle', (60, 120, 0, -1))
                     index.feed('cycle_stamp', (60, 1600, 48))
                     self.assertEqual(index.estimate_clock(45, 47), (333_000_000, (1240, 1600)))
+
+    def test_ptm_222_requires_coherent_complete_intervals_in_one_owned_run(self):
+        cases = (
+            ('exact', 12, (18, 18, 18, 18)),
+            ('quantized', 13, (19, 20, 19, 20)),
+            ('repeated_rounding', 13, (20, 20, 20, 20)),
+            ('incompatible_groups', 13, (20, 19, 19, 20)),
+            ('one_full_tick_error', 12, (19, 19, 19, 19)),
+            ('one_interval', 12, (12, 18, 12, 12)),
+            ('packet_loss', 12, (18, 18, 18, 18)),
+            ('rate_change', 12, (18, 18, 18, 18)),
+            ('other_owner', 12, (18, 18, 18, 18)),
+        )
+        for case, cycles, intervals in cases:
+            with self.subTest(case=case):
+                output = io.StringIO()
+                calls = Calls(output, calls_only=True, infer_clock=True)
+                calls.thread, calls.segment = (1, 2), 1
+                calls.cycle_scope = lambda begin, end, thread: (
+                    case != 'other_owner' and thread == calls.thread and 100 <= begin <= end <= 200)
+                index = calls.cycle_index = WaypointCycles('binary')
+                index.feed('cycle', (10, 0, 0, -1))
+                tick = 100
+                index.feed('cycle_stamp', (10, tick, 48))
+                for offset, elapsed in zip((20, 30, 40, 50), intervals):
+                    delta = cycles
+                    if offset in (30, 40):
+                        index.feed('cycle', (offset - 5, 4, 1, -1))
+                        delta -= 4
+                    if offset == 30 and case == 'packet_loss':
+                        index.feed('cycle_gap', (27,))
+                    index.feed('cycle', (offset, delta, 0, -1))
+                    tick += elapsed
+                    index.feed('cycle_stamp', (offset, tick, 48, case == 'rate_change' and offset == 30))
+                entry = Invocation(0x1010, 0x1004, 0, 0, 1, 25, 1, thread=calls.thread)
+                calls.stack = [entry]
+                calls.returned(36, 0x1004, 35, cycles, 0)
+                returned, = map(json.loads, output.getvalue().splitlines())
+                expected = 222_000_000 if case in ('exact', 'quantized') else None
+                self.assertEqual(returned.get('estimated_cpu_clock_hz'), expected)
+                self.assertNotIn('clock_estimate_source', returned)
+                if expected is not None:
+                    self.assertEqual(returned['clock_estimate_pa_ticks'], [100, 100 + sum(intervals)])
+                    self.assertEqual(index.anchored_pa_ticks(25, expected),
+                                     (124, 124) if case == 'exact' else (125, 126))
+                if case == 'incompatible_groups':
+                    self.assertEqual(index.index_clock_intervals(), [(222_000_000, 0)] * 2 +
+                                     [(222_000_000, 2)] * 2)
+
+    def test_ptm_222_partial_stamp_must_share_the_complete_intervals_phase(self):
+        for steps, expected in (((19, 20, 19), (222_000_000, (100, 158))), ((20, 20, 19), None)):
+            with self.subTest(steps=steps):
+                index = WaypointCycles('binary')
+                index.feed('cycle', (4, 0, 0, -1))
+                tick = 100
+                for offset, elapsed in zip((10, 20, 30), steps):
+                    index.feed('cycle', (offset, 13, 0, -1))
+                    tick += elapsed
+                    index.feed('cycle_stamp', (offset, tick, 48))
+                self.assertEqual(index.index_clock_intervals(), [(222_000_000, 0)] * 2)
+                self.assertEqual(index.partial_clock(((4, 100), (10, 100 + steps[0]))), expected)
+
+    def test_222_request_and_declaration_cannot_replace_physical_333_evidence(self):
+        owner = (1, 7)
+        for marker in ('pft-clock:222000000', 'pft-clock-process:222000000'):
+            with self.subTest(marker=marker):
+                events = [dict(kind='scheduled', pid=1, tid=7, start_ticks=95, stop_ticks=250, core=0),
+                          dict(kind='syscall', pid=1, tid=7, start_ticks=70, stop_ticks=80,
+                               nid=0x74DB5AE5, arguments=(222,), return_value=0),
+                          dict(kind='user_marker', pid=1, tid=7, start_ticks=95, stop_ticks=250, name=marker)]
+                document = SimpleNamespace(find=lambda tag, *_: tag, fields=lambda *_: (0, 0, 0, 0),
+                                           cpu_events=lambda: events)
+                calls = Calls(clock_markers=True, infer_clock=True)
+                ArchivedCalls(document, calls, bounded=False)
+                calls.thread, calls.schedule_bounds = owner, (95, 250)
+                calls.cycle_scope = lambda begin, end, thread: thread == owner and 95 <= begin <= end <= 250
+                self.assertEqual(len(calls.clock_requests), 1)
+                self.assertIsNone(calls.clock_requests[0].hz)
+                self.assertFalse(calls.clock_request_intervals)
+                self.assertIsNone(calls.marker_clock_rate((130, 190)))
+                clock = calls.cycle_index = WaypointCycles('binary')
+                for i in range(5):
+                    clock.feed('cycle', (10 * (i + 1), 0 if not i else 30, 0, -1))
+                    clock.feed('cycle_stamp', (10 * (i + 1), 100 + 30 * i, 48))
+                self.assertEqual(calls.scoped_clock_estimate(25, 35), (333_000_000, (100, 220)))
+                self.assertIsNone(clock.estimate_requested_clock(25, 35, 222_000_000, (95, 250)))
 
     def test_ptm_syscall_veneer_suffix_requires_both_owned_return_packets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2028,23 +3032,32 @@ class NativeWorkflows(unittest.TestCase):
                         self.assertEqual([entry.call_id for entry in calls.stack], [1, 2])
 
     def test_ptm_counts_only_observed_parent_self_spans_across_veneer_return(self):
-        for case in ('complete', 'missing_clock', 'unmatched_veneer', 'lost_packet', 'unmapped_self'):
+        for case in ('complete', 'missing_clock', 'infer_complete', 'infer_missing', 'unmatched_veneer',
+                     'lost_packet', 'unmapped_self'):
             with self.subTest(case=case):
                 output = io.StringIO()
+                inferred = case.startswith('infer_')
                 calls = Calls(output, calls_only=True, symbols={0x1010: ('parent', 'fixture')},
-                              recover_active_cycles=True, clock_markers=True)
+                              recover_active_cycles=True, clock_markers=not inferred, infer_clock=inferred)
                 calls.thread, calls.segment, calls.core = (1, 2), 5, 0
-                calls.clock_markers[calls.thread] = [(900, 1100, 333_000_000)]
-                if case != 'missing_clock':
-                    calls.clock_markers[calls.thread].append((1900, 2100, 444_000_000))
+                if not inferred:
+                    calls.clock_markers[calls.thread] = [(900, 1100, 333_000_000)]
+                    if case != 'missing_clock':
+                        calls.clock_markers[calls.thread].append((1900, 2100, 444_000_000))
                 calls.schedule_bounds = (900, 1100)
                 calls.cycle_scope = lambda a, b, key: key == calls.thread and (
                     calls.schedule_bounds[0] <= a <= b <= calls.schedule_bounds[1])
                 before = calls.cycle_index = WaypointCycles('binary')
+                before.feed('cycle', (1, 0, 0, -1))
+                before.feed('cycle_stamp', (1, 980, 48))
+                before.feed('cycle', (4, 20, 0, -1))
                 before.feed('cycle_stamp', (4, 1000, 48))
                 before.feed('cycle', (8, 2, 1, 0x1010))
                 before.feed('cycle', (12, 5, 1, 0x2000))
+                before.feed('cycle', (16, 13, 0, -1))
                 before.feed('cycle_stamp', (16, 1020, 48))
+                before.feed('cycle', (20, 20, 0, -1))
+                before.feed('cycle_stamp', (20, 1040, 48))
                 calls.pending = (1, 0x1004, 8, 0x1000, 5, 2, 0, 0x1010)
                 calls.transition(9, 0x1010)
                 calls.pending = (1, 0x1014, 12, 0x1010, 5, 7, 0, 0x2000)
@@ -2052,24 +3065,35 @@ class NativeWorkflows(unittest.TestCase):
 
                 calls.segment, calls.schedule_bounds = 6, (1900, 2100)
                 after = calls.cycle_index = WaypointCycles('binary')
-                after.feed('cycle_stamp', (4, 2000, 48))
+                if case != 'infer_missing':
+                    after.feed('cycle', (1, 0, 0, -1))
+                    after.feed('cycle_stamp', (1, 1980, 48))
+                after.feed('cycle', (4, 40, 0, -1))
+                after.feed('cycle_stamp', (4, 2010, 48))
                 after.feed('cycle', (24, 20, 1, 0x1014))
                 if case == 'lost_packet':
                     after.feed('cycle_gap', (28,))
                 if case == 'unmapped_self':
                     after.unmapped.append(28)
                 after.feed('cycle', (30, 3, 1, 0x1004))
+                after.feed('cycle', (40, 17, 0, -1))
                 after.feed('cycle_stamp', (40, 2040, 48))
+                if case != 'infer_missing':
+                    after.feed('cycle', (44, 40, 0, -1))
+                    after.feed('cycle_stamp', (44, 2070, 48))
                 calls.returned(26, 0x1014, 24, 91, 1, observed_resume=True, verified_veneer=case != 'unmatched_veneer')
                 calls.returned(32, 0x1004, 30, 94, 1)
                 child, parent = list(map(json.loads, output.getvalue().splitlines()))[-2:]
                 self.assertIsNone(child['cycles'])
                 self.assertIsNone(child['exclusive_cycles'])
                 self.assertIsNone(parent['cycles'])
-                if case in ('complete', 'missing_clock'):
+                if case in ('complete', 'missing_clock', 'infer_complete', 'infer_missing'):
                     self.assertEqual(parent['exclusive_cycles'], 8)
                     self.assertEqual(parent['exclusive_cycle_source'], 'ptm_veneer_parent_spans')
                     self.assertEqual(parent.get('exclusive_pa_quarter_ticks'), 29 if case == 'complete' else None)
+                    self.assertEqual(parent.get('estimated_exclusive_pa_quarter_ticks'),
+                                     29 if case == 'infer_complete' else None)
+                    self.assertNotIn('estimated_inclusive_pa_quarter_ticks', parent)
                 else:
                     self.assertIsNone(parent['exclusive_cycles'])
                     self.assertNotIn('exclusive_cycle_source', parent)
@@ -2343,6 +3367,52 @@ class NativeWorkflows(unittest.TestCase):
                 graph = StockCallgraph(Mock(cpu_executables=lambda: [(blob, executable)]), 'callee')
                 self.assertEqual(graph.edge(entry, 0x1010) is not None, expected)
                 self.assertIsNone(graph.edge(entry, 0x1012))
+
+    def test_call_profile_preserves_nested_timing_and_unreturned_calls_without_events(self):
+        symbols = {0x2000: ('child', 'fixture')}
+        profile = CallProfile(symbols, tid=2, site_range=(0x1000, 0x1010))
+        calls = Calls(symbols=symbols, profile=profile)
+        calls.thread = (1, 2)
+        calls.pending = (1, 0x804, 0, 0x800, None, 0, 0)
+        calls.transition(1, 0x1000)
+        calls.pending = (1, 0x1008, 3, 0x1004, None, 10, 0)
+        calls.transition(4, 0x2000)
+        calls.returned(5, 0x1008, 4, 25, 0)
+        calls.pending = (1, 0x1010, 6, 0x100c, None, 26, 0)
+        calls.transition(7, 0x2000)
+        calls.discard_calls(8, 'gap', keep=1)
+        calls.returned(9, 0x804, 8, 40, 0)
+        calls.thread = (1, 3)
+        calls.pending = (1, 0x1008, 10, 0x1004, None, 50, 0)
+        calls.transition(11, 0x2000)
+        row, = profile.report()['threads']
+        function, = row['functions']
+        self.assertEqual((row['pid'], row['tid']), (1, 2))
+        self.assertEqual(function, dict(address=0x2000, symbol='child', module='fixture', observed_calls=2,
+                                        paired_returns=1, inclusive_timed_returns=1, inclusive_cycles=15,
+                                        exclusive_timed_returns=1, exclusive_cycles=15))
+        self.assertEqual([(edge['caller'], edge['call_site'], edge['callee'], edge['paired_returns'])
+                          for edge in row['edges']], [(0x1000, 0x1004, 0x2000, 1), (0x1000, 0x100c, 0x2000, 0)])
+
+    def test_stock_callgraph_indexes_overlapping_ranges_without_losing_ambiguity(self):
+        main = dict(regions=[dict(address=0x1000, bytes=0x40, file_offset=12)],
+                    instruction_ranges=[(0x1000, 0x40, CODE_ARM), (0x1010, 0x04, CODE_ARM)],
+                    symbols=[(0x1000, 'outer', 0x40), (0x1010, 'inner', 4),
+                             (0x1010, 'alias', 4), (0x1014, 'next', 8)])
+        overlap = dict(regions=[dict(address=0x1020, bytes=8, file_offset=0)],
+                       instruction_ranges=[(0x1020, 8, CODE_THUMB)], symbols=[])
+        graph = StockCallgraph(Mock(cpu_executables=lambda: [(bytes(76), main), (bytes(8), overlap)]), 'outer')
+        self.assertEqual(graph.names(0x1010, 0x1014), {
+            (0, 0x1000, 'outer', 0x40), (0, 0x1010, 'inner', 4), (0, 0x1010, 'alias', 4)})
+        self.assertEqual(graph.names(0x103c, 0x1040), {(0, 0x1000, 'outer', 0x40)})
+        self.assertEqual(graph.names(0x1040, 0x1044), set())
+        self.assertEqual(graph.mapping(0x1012, 4), (0, 30))
+        self.assertIsNone(graph.mapping(0x1024, 4))
+        self.assertEqual(graph.mapping(0x1024, 8), (0, 48))
+        self.assertIsNone(graph.mapping(0x103e, 4))
+        self.assertTrue(graph.instruction_mode(0, 0x1012, 4, CODE_ARM))
+        self.assertFalse(graph.instruction_mode(0, 0x103e, 4, CODE_ARM))
+        self.assertFalse(graph.instruction_mode(0, 0x1024, 2, CODE_THUMB))
 
     def test_stock_veneer_return_subtracts_only_the_observed_scheduler_gap(self):
         owner = (1, 2)
@@ -2626,6 +3696,151 @@ class NativeWorkflows(unittest.TestCase):
         returned(graph, 1, 0x1000, 0x1010, 20, 1)
         self.assertEqual(graph.report()['unresolved'][0]['reason'], 'unaccounted_named_code')
 
+    def test_stock_callgraph_requires_a_native_target_for_a_thumb_register_link(self):
+        for case in ('observed', 'no_packet', 'foreign_target', 'wrong_successor', 'tail_branch', 'link_register',
+                     'overlapping_modes', 'split_source'):
+            with self.subTest(case=case):
+                instruction = {'tail_branch': 0x4728, 'link_register': 0x47f0}.get(case, 0x47a8)
+                blob = struct.pack('<H', instruction) + bytes(14) + b'\x70\x47' + bytes(14)
+                ranges = [(0x1000, 32, CODE_THUMB)]
+                if case == 'overlapping_modes':
+                    ranges.append((0x1010, 16, CODE_ARM))
+                document = Mock(cpu_executables=lambda: [(blob, dict(
+                    regions=[dict(address=0x1000, bytes=len(blob), file_offset=0)],
+                    instruction_ranges=ranges, symbols=[(0x1000, 'caller', 16), (0x1010, 'callee', 16)]))])
+                graph = StockCallgraph(document, 'callee')
+                entered = dict(call_site=0x1000, target=0x1010,
+                               return_address=0x1004 if case == 'wrong_successor' else 0x1002)
+                if case == 'split_source':
+                    entered['source_segment'] = 1
+                packet = {'no_packet': None, 'foreign_target': 0x1014}.get(case, 0x1010)
+                expected = (graph.selected, True) if case == 'observed' else None
+                self.assertEqual(graph.edge(entered, -1, packet_target=packet), expected)
+
+    def test_stock_callgraph_coalesces_complete_symbol_free_descendants(self):
+        def image(address, symbols):
+            blob = (bytes.fromhex('00f006f8') + bytes(12)) * 3
+            return blob, dict(regions=[dict(address=address, bytes=len(blob), file_offset=0)],
+                              instruction_ranges=[(address, len(blob), CODE_THUMB)], symbols=symbols)
+
+        owner = dict(pid=1, tid=2, core=3, context_id=None, segment=0)
+        schedule = (100, 150)
+        clock = Mock(endpoints=lambda first, last, _: (100 + first, 100 + last))
+        named = [(0x1000, 'caller', 16), (0x1010, 'wrapper', 16)]
+        document = Mock(cpu_executables=lambda: [image(0x1000, named), image(0x2000, [])])
+
+        def entered(call_id, parent, site, offset):
+            return dict(owner, kind='call', call_id=call_id, parent_call_id=parent, call_site=site,
+                        target=site + 16, return_address=site + 4, trace_offset=offset)
+
+        def returned(call_id, site, offset, cycles, own, pa):
+            return dict(owner, kind='return', call_id=call_id, trace_offset=offset, target=site + 4,
+                        function=site + 16, cycles=cycles, exclusive_cycles=own, stock_clock_inclusive_pa_ticks=pa)
+
+        for problem, index, change in (
+                (None, 0, {}),
+                ('incomplete nested call', 4, dict(kind='incomplete_call')),
+                ('different nested core', 4, dict(core=2)),
+                ('interrupted nested call', 4, dict(exclusive_interrupts=1)),
+                ('unmapped execution', 2, dict(start=0x3000, stop=0x3004)),
+                ('inconsistent measured cycles', 5, dict(exclusive_cycles=13)),
+                ('inconsistent projected ticks', 6, dict(stock_clock_inclusive_pa_ticks=31)),
+                ('missing named endpoint', 6, {})):
+            with self.subTest(problem=problem):
+                graph = StockCallgraph(document, 'wrapper')
+                events = [entered(1, None, 0x1000, 10), entered(2, 1, 0x2000, 15),
+                          dict(owner, kind='range', start=0x2010, stop=0x2014),
+                          entered(3, 2, 0x2010, 20), returned(3, 0x2010, 29, 12, 12, 9),
+                          returned(2, 0x2000, 33, 24, 12, 18), returned(1, 0x1000, 40, 40, 16, 30)]
+                events[index].update(change)
+                before = [event.copy() for event in events]
+                for i, event in enumerate(events):
+                    endpoint_clock = None if problem == 'missing named endpoint' and i == index else clock
+                    graph.observe(event, event.get('target'), clock=endpoint_clock, schedule=schedule)
+                result = graph.report()
+                self.assertEqual(events, before)
+                if problem is None:
+                    row, = result['invocations']
+                    self.assertEqual(result['unresolved'], [])
+                    self.assertEqual([row['inclusive_pa_ticks'], row['exclusive_pa_ticks']], [30, 30])
+                    self.assertEqual([row['inclusive_calls'], row['exclusive_calls']], [1, 1])
+                    self.assertEqual(row['children'], [])
+                    self.assertEqual(row['elided_call_ids'], [2, 3])
+                else:
+                    self.assertEqual(result['invocations'], [])
+                    self.assertEqual(result['unresolved'][0]['reason'], 'unsupported_subtree')
+
+    def test_stock_named_subtree_charges_each_native_syscall_and_scheduler_gap_once(self):
+        first_run, last_run = (100, 150, 0), (300, 400, 0)
+        owner = (1, 2)
+
+        def frame(call, name, begin, end, cycles, exclusive, *, first_segment=1, source='ptm_exception_boundaries',
+                  own_syscalls=0, projected=None):
+            address = 0x1000 + call * 16
+            start_run = first_run if first_segment == 0 else last_run
+            common = dict(call_id=call, pid=owner[0], tid=owner[1], core=0, context_id=None)
+            entered = dict(common, target=address, segment=first_segment, return_address=address + 6, trace_offset=begin)
+            returned = dict(common, function=address, target=address + 6, segment=1, trace_offset=end,
+                            cycles=cycles, exclusive_cycles=exclusive, cycle_source=source,
+                            exclusive_syscalls=own_syscalls)
+            if projected is not None:
+                returned['stock_clock_inclusive_pa_ticks'] = projected
+            return Frame(entered, (0, address, name, 16), name is not None, returned=returned,
+                         entry_point=(begin, start_run), return_point=(end, last_run))
+
+        document = Mock(cpu_executables=lambda: [(bytes(32), dict(symbols=[(0x1010, 'parent', 16)]))])
+        for case in ('witnessed', 'missing_hidden_timer', 'overlapping_timers', 'open_scheduler_gap', 'missing_active_cycles'):
+            with self.subTest(case=case):
+                graph = StockCallgraph(document, 'parent', scheduler_runs={owner: [first_run, last_run]})
+                graph.observe_run(owner, first_run)
+                graph.observe_run(owner, last_run)
+                root = frame(1, 'parent', 110, 340, 51 if case == 'missing_active_cycles' else 50, 20,
+                             first_segment=0, source='ptm_scheduled_syscall')
+                wait = frame(2, 'wait', 120, 310, 10, 10, first_segment=0, source='ptm_scheduled_syscall',
+                             own_syscalls=1, projected=10)
+                enclosed = frame(3, 'enclosed', 312, 330, 20, 11)
+                enclosed.children.extend((frame(4, None, 314, 317, 4, 4, own_syscalls=1),
+                                          frame(5, None, 320, 325, 5, 5, own_syscalls=1)))
+                root.children.extend((wait, enclosed))
+                graph.syscall_edges = {
+                    2: [(True, 125, 0), (False, 298 if case == 'open_scheduler_gap' else 305, 0)],
+                    4: [(True, 315, 1), (False, 321 if case == 'overlapping_timers' else 316, 1)],
+                    5: [(True, 320 if case == 'overlapping_timers' else 321, 2), (False, 323, 2)],
+                }
+                if case == 'missing_hidden_timer':
+                    del graph.syscall_edges[5]
+                result = graph.witnessed_syscall_subtree(root)
+                if case == 'witnessed':
+                    row, intervals = result
+                    self.assertEqual(intervals, [(125, 305), (315, 316), (321, 323)])
+                    self.assertEqual((row['inclusive_pa_ticks'], row['exclusive_pa_ticks']), (47, 22))
+                    self.assertEqual((row['inclusive_calls'], row['inclusive_syscalls']), (3, 3))
+                    self.assertEqual(row['children'][1]['elided_call_ids'], [4, 5])
+                else:
+                    self.assertIsNone(result)
+
+    def test_packed_ptm_records_preserve_signed_fields_and_split_streams(self):
+        class PartialReads(io.BytesIO):
+            def read(self, size):
+                return super().read(min(size, 7))
+
+        data = (struct.pack('<BQQQQqQQqq', 0x19, 4, 0x81000000, 0x81000004, 1, 4, 1, 4, -1, -1)
+                + struct.pack('<BQQq', 0x23, 9, (1 << 64) - 1, -1)
+                + struct.pack('<BQQQQ', 0xa4, 12, 4, 7, 1)
+                + struct.pack('<BQQQq', 0x84, 20, 123, 1, -1))
+        rows = list(packed_packet_elements(PartialReads(data), 6, None))
+        self.assertEqual(rows, [
+            ('range', [0, 0x81000000, 0x81000004, 1, 4, 1, 4, -1, -1]),
+            ('timestamp', [3, (1 << 64) - 1, -1]),
+            ('cycle_stamp', [6, 4, 7, 1]),
+            ('cycle', [14, 123, 1, -1]),
+        ])
+        self.assertEqual(list(packed_packet_elements(PartialReads(data), 6, {'cycle_stamp'})), rows[2:3])
+        with self.assertRaisesRegex(ValueError, 'Truncated packed'):
+            list(packed_packet_elements(PartialReads(data[:-1]), 0, None))
+        with self.assertRaisesRegex(ValueError, 'Malformed packed'):
+            list(packed_packet_elements(PartialReads(data + b'\xff'), 0, None))
+
     @unittest.skipUnless(os.environ.get('RAZOR_PTM_DECODER'), 'requires the optional OpenCSD bridge')
     def test_opencsd_indexes_a_waypoint_update_and_counted_exception(self):
         anchor = bytes.fromhex('00000000008008a6e007812984')
@@ -2761,6 +3976,40 @@ class NativeWorkflows(unittest.TestCase):
         self.assertIn((0x1010, 4, CODE_ARM), exe['instruction_ranges'])
         self.assertTrue(any(begin <= 0x1008 < begin + size and mode == CODE_DATA
                             for begin, size, mode in exe['instruction_ranges']))
+
+    def test_unmapped_return_before_irq_requires_original_branch_and_unique_owner(self):
+        for case in ('proved', 'wrong_target', 'packet_gap', 'duplicate_return', 'wrong_thread'):
+            with self.subTest(case=case):
+                output = io.StringIO()
+                calls = Calls(output, calls_only=True)
+                calls.thread, calls.segment, calls.core = (5, 6), 3, 1
+                calls.unmapped, calls.timing_generation = True, 1
+                entry_thread = (5, 7) if case == 'wrong_thread' else calls.thread
+                parent_return = 0x6110 if case == 'duplicate_return' else 0x5000
+                calls.stack = [
+                    Invocation(0x1000, parent_return, 0, 0, 1, 5, 3, thread=calls.thread),
+                    Invocation(0x2000, 0x6110, 10, 0, 2, 10, 3, thread=entry_thread, unmapped_entry=True),
+                ]
+                clock = calls.cycle_index = WaypointCycles('binary')
+                clock.feed('cycle', (18, 7, 1, 0x6114 if case == 'wrong_target' else 0x6110))
+                if case == 'packet_gap':
+                    clock.feed('cycle_gap', (19,))
+                clock.feed('cycle_exception', (20, 0))
+                if case == 'proved':
+                    self.assertEqual(calls.unmapped_return_offset(20, 0x6110), 18)
+                calls.feed('boundary', (20, 9, 0x6110, 14))
+                rows = [row for row in map(json.loads, output.getvalue().splitlines()) if row['kind'] == 'return']
+                if case == 'proved':
+                    returned, = rows
+                    self.assertEqual((returned['call_id'], returned['trace_offset'], returned['exception_offset']),
+                                     (2, 18, 20))
+                    self.assertTrue(returned['matched_resume_address'])
+                    self.assertIsNone(returned['exclusive_cycles'])
+                    self.assertEqual([frame.call_id for frame in calls.stack], [1])
+                    self.assertEqual(calls.stack[-1].interrupts, 1)
+                else:
+                    self.assertFalse(rows)
+                    self.assertEqual([frame.call_id for frame in calls.stack], [1, 2])
 
     @unittest.skipUnless(os.environ.get('RAZOR_PTM_DECODER'), 'requires the optional OpenCSD bridge')
     def test_opencsd_preserves_proven_calls_with_unmapped_callee_code(self):
@@ -3112,6 +4361,34 @@ class NativeWorkflows(unittest.TestCase):
         self.assertEqual(dict(state_calls(bias, effective))['sceGxmSetFrontVisibilityTestIndex'],
                          {'index': 0x1078})
 
+    def test_capture_frame_selection_reindexes_scenes_but_preserves_source_offsets(self):
+        def section(kind, payload=b''):
+            return struct.pack('<II', 0x801a2b00 | kind, 8 + len(payload)) + payload
+
+        def scene(frame, index):
+            return (section(1, struct.pack('<IBBH', 99, 0, index, 0)) +
+                    section(2, struct.pack('<6I', frame, index, 0x1000, 0, 0, 0)) +
+                    section(0x19) + section(0x0e, bytes(4)))
+
+        header, footer = section(0, struct.pack('<I', 2)), section(7)
+        first, second, third = scene(10, 0), scene(11, 1), scene(11, 2)
+        data = header + first + second + third + footer
+        original = Capture(data, vdm_limit=0)
+        selected = Capture(data, vdm_limit=0, frame=11)
+        self.assertEqual(selected.document['summary']['frame_selection'], {'frame': 11, 'capture_scenes': [1, 2]})
+        self.assertEqual(selected.document['sha256'], original.document['sha256'])
+        self.assertEqual([s['index'] for s in selected.document['scenes']], [0, 1])
+        self.assertEqual([s['streams'][0]['frame'] for s in selected.document['scenes']], [11, 11])
+        for scene_out, source in zip(selected.document['scenes'], original.document['scenes'][1:]):
+            rows = [selected.document['sections'][index] for index in scene_out['sections']]
+            self.assertTrue(all(row['scene'] == scene_out['index'] for row in rows))
+            self.assertEqual([row['offset'] for row in rows],
+                             [original.document['sections'][index]['offset'] for index in source['sections']])
+        with self.assertRaisesRegex(ValueError, 'available: 10, 11'):
+            Capture(data, vdm_limit=0, frame=12)
+        with self.assertRaisesRegex(ValueError, 'multiple frame groups'):
+            Capture(header + first + second + scene(10, 2) + footer, vdm_limit=0, frame=10)
+
     def test_gxm_marker_labels_resolve_in_each_scene_and_follow_deferred_draws(self):
         def section(kind, payload=b''):
             return struct.pack('<II', 0x801a2b00 | kind, 8 + len(payload)) + payload
@@ -3239,7 +4516,7 @@ class NativeWorkflows(unittest.TestCase):
             section(5, 0, base + 0x200, 0, 0, 0, 0x1001),
             section(0x0b, 0x3f800000, *([0] * 11)),
             section(0x0c, base + 0x100, *([0] * 15)),
-            section(0x15, 2, 2, 0x10001, *([0] * 7)),
+            section(0x15, 2, 2, 0x10001, 0, 0, 0, 0, 4, 0, 0),
             section(0x1a, 0, 0, 1, 1, 0, 0, 0, 0),
             section(0x1b, 1, *([0] * 7)),
             section(0x1d, 0x44000, 2, 2, 0x10001, base + 0x1000, 0, base + 0x1000, 0),
@@ -3550,6 +4827,43 @@ class NativeWorkflows(unittest.TestCase):
                         self.assertEqual(tables['CpuCapture'][0]['ExportSchemaVersion'], 8)
                         self.assertEqual(tables['WarningType'][0]['Name'], 'Estimated PFT clock')
 
+    def test_occam_converts_inferred_222_and_rejects_impossible_or_declared_quarters(self):
+        cases = (
+            ('single_rate', True, False, dict(cycles=1, exclusive_cycles=1, estimated_cpu_clock_hz=222_000_000), 3),
+            ('opt_out', False, False, dict(cycles=1, exclusive_cycles=1, estimated_cpu_clock_hz=222_000_000), None),
+            ('mixed_rates', True, False, dict(cycles=2, exclusive_cycles=2, estimated_inclusive_pa_quarter_ticks=10,
+                                             estimated_exclusive_pa_quarter_ticks=10), 5),
+            ('unattainable_mix', True, False, dict(cycles=2, exclusive_cycles=2,
+                                                 estimated_inclusive_pa_quarter_ticks=11), 'invalid inclusive'),
+            ('unattainable_self', True, False, dict(cycles=2, exclusive_cycles=1, estimated_inclusive_pa_quarter_ticks=10,
+                                                  estimated_exclusive_pa_quarter_ticks=5), 'invalid exclusive'),
+            ('declared_rate', False, True, dict(cycles=1, exclusive_cycles=1, cpu_clock_hz=222_000_000),
+             'unsupported CPU clock rate'),
+            ('declared_mix', False, True, dict(cycles=2, exclusive_cycles=2, inclusive_pa_quarter_ticks=10),
+             'invalid inclusive'),
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch, 'calls.jsonl')
+            for case, estimate_time, declared, timing, expected in cases:
+                with self.subTest(case=case):
+                    tables = dict(CpuCapture=[dict(ClockRate=333_000_000)], Process=[dict(ProcessId=1, ProcessName='Game')],
+                                  Thread=[dict(ProcessThreadId=(1 << 32) | 2, ThreadName='Main')])
+                    source = 'pa_markers' if declared else 'ptm_timestamp_estimate'
+                    rows = [dict(kind='pft_metadata', version=1, format='rzr', capture_sha256='fixture',
+                                 segments=[4], cpu_clock_source=source)]
+                    for call in (1, 2):
+                        rows.append(dict(kind='call', call_id=call, pid=1, tid=2, parent_call_id=None,
+                                         target=0x1100, segment=4))
+                        rows.append(dict(kind='return', call_id=call, function=0x1100, segment=4, **timing))
+                    path.write_text('\n'.join(map(json.dumps, rows)))
+                    if isinstance(expected, str):
+                        with self.assertRaisesRegex(ValueError, expected):
+                            occam.add_pft_records(tables, [path], 'fixture', None, {}, estimate_time=estimate_time)
+                    else:
+                        occam.add_pft_records(tables, [path], 'fixture', None, {}, estimate_time=estimate_time)
+                        leaf = tables['FunctionRecord'][-1]
+                        self.assertEqual((leaf.get('InclusiveTime'), leaf.get('ExclusiveTime')), (expected, expected))
+
     def test_occam_exports_independent_self_time_without_inclusive_time(self):
         header = dict(kind='pft_metadata', version=1, format='rzr', capture_sha256='fixture',
                       segments=[1, 2], cpu_clock_source='pa_markers')
@@ -3751,6 +5065,277 @@ class NativeWorkflows(unittest.TestCase):
             self.assertEqual(occam.read_xml(xml)['UserMarkerBar'], tables['UserMarkerBar'])
             occam.write_sqlite(tables, database)
             self.assertEqual(occam.read_sqlite(database)['SyscallBar'], [row])
+
+    def test_occam_defaults_native_exports_to_sony_stock_schema_projections(self):
+        # Sony Occam's SQLite and XML schemas require Sony's stock projections
+        # out of the box: omitting metadata-only physical threads (PSP2Razor
+        # 101A2420), mapping absent syscall NIDs to the catalog's NID-zero
+        # Unknown row (10124F20/102A3D00), preserving explicitly empty native
+        # fiber labels, and writing CPU XML with FiberBar nested under Fiber
+        # and UltBar omitted (102C8030) while keeping UltBar in SQLite.
+        from contextlib import redirect_stdout
+
+        pid, scheduled_tid, meta_only_tid = 0x10006, 0x40010001, 0x40010002
+        known_nid, missing_nid = 0xff082df0, 0x12345678
+        unknown_id = occam.syscall_schema_id(0)
+        known_id = occam.syscall_schema_id(known_nid)
+        fiber_id, ult_id = 0x20000001, 0x20000002
+        image = Executable('app', 'app', 1, 1, ((0x81000000, bytes(16)),), ())
+        config = dict(etmcr=0, mode=5, timestamp_period=0, counter_period=0)
+        scheduled = dict(kind='scheduled', start_ticks=100, stop_ticks=200, core=0, priority=64)
+        known_call = dict(kind='syscall', start_ticks=110, stop_ticks=120, entry_core=0, exit_core=0,
+                          nid=known_nid, args=[1, 2, 3, 4], return_registers=[0, 0])
+        missing_call = dict(kind='syscall', start_ticks=130, stop_ticks=140, entry_core=0, exit_core=0,
+                            nid=missing_nid, args=[5, 6, 7, 8], return_registers=[0, 0])
+        fiber_run = dict(kind='fiber', pid=pid, tid=scheduled_tid, object_id=fiber_id,
+                         start_ticks=150, stop_ticks=160, start_incident=2, stop_incident=3)
+        ult_run = dict(kind='ult', pid=pid, tid=scheduled_tid, object_id=ult_id,
+                       start_ticks=170, stop_ticks=180, start_incident=6, stop_incident=8)
+        raw_rzr = cpu_document(
+            pid, 'Game', 90, 200,
+            {scheduled_tid: {2: [scheduled], 3: [known_call, missing_call]}, meta_only_tid: {}},
+            config, image, 1,
+            contexts={fiber_id: ('', {10: [fiber_run]}), ult_id: ('WorkerUlt', {10: [ult_run]})},
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rzr = root / 'capture.rzr'
+            rzr.write_bytes(raw_rzr)
+            stock_catalog = root / 'stock-syscalls.db'
+            occam.write_sqlite(dict(
+                CpuCapture=[dict(CaptureId=1, ExportSchemaVersion=8)],
+                Syscall=[
+                    dict(SyscallId=unknown_id, SyscallName='Unknown', ArgCount=0),
+                    dict(SyscallId=known_id, SyscallName='sceTouchPeek', ArgCount=3),
+                    dict(SyscallId=occam.syscall_schema_id(0x99), SyscallName='UnusedStockCall', ArgCount=1),
+                ],
+            ), stock_catalog)
+
+            db_out, xml_out = root / 'default.db', root / 'default.xml'
+            db_stdout, xml_stdout = io.StringIO(), io.StringIO()
+            with redirect_stdout(db_stdout):
+                occam.main([str(rzr), '--syscall-catalog', str(stock_catalog), '--sqlite', str(db_out)])
+            with redirect_stdout(xml_stdout):
+                occam.main([str(rzr), '--syscall-catalog', str(stock_catalog), '--xml', str(xml_out)])
+
+            db_summary = json.loads(db_stdout.getvalue())
+            xml_summary = json.loads(xml_stdout.getvalue())
+            db_tables = occam.read_sqlite(db_out)
+            self.assertEqual([row['ThreadId'] for row in db_tables['Thread']], [scheduled_tid])
+            self.assertEqual(db_summary['stock_thread_rows'],
+                             dict(omitted_thread_rows=1, unscheduled_threads_with_records=0))
+            self.assertEqual({row['SyscallId'] for row in db_tables['Syscall']},
+                             {unknown_id, known_id, occam.syscall_schema_id(0x99)})
+            self.assertEqual([row['SyscallId'] for row in db_tables['SyscallBar']], [known_id, unknown_id])
+            self.assertEqual(db_summary['stock_syscall_ids'],
+                             dict(unknown_syscall_id=unknown_id, fallback_nids=[dict(nid=missing_nid, intervals=1)]))
+            self.assertEqual([row['FiberName'] for row in db_tables['Fiber']], [''])
+            fiber_obj, = [row for row in db_tables['ScheduledObject'] if row['ObjectTypeId'] == 4]
+            self.assertEqual(fiber_obj['ObjectName'], '')
+            self.assertEqual(len(db_tables['UltBar']), 1)
+
+            xml_root = ElementTree.parse(xml_out).getroot()
+            self.assertIsNotNone(xml_root.find('.//Fiber/FiberBars/FiberBar'))
+            self.assertIsNone(xml_root.find('.//Thread/FiberBars/FiberBar'))
+            self.assertIsNone(xml_root.find('.//UltBar'))
+            self.assertIsNotNone(xml_root.find('.//Ult'))
+            self.assertEqual([node.get('FiberName') for node in xml_root.iter('Fiber')], [''])
+            self.assertEqual(xml_summary['xml_stock_context_bars'], {'omitted_ult_bars': 1})
+            self.assertEqual(xml_summary['stock_thread_rows'], db_summary['stock_thread_rows'])
+            self.assertEqual(xml_summary['stock_syscall_ids'], db_summary['stock_syscall_ids'])
+
+            # Explicit legacy --stock-* / --xml-stock-* flags stay accepted as aliases.
+            alias_xml = root / 'alias.xml'
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--syscall-catalog', str(stock_catalog), '--stock-syscall-ids',
+                            '--stock-thread-rows', '--xml-stock-context-bars', '--xml', str(alias_xml)])
+            self.assertEqual(alias_xml.read_bytes(), xml_out.read_bytes())
+
+            # Partial catalogs without NID-zero Unknown still work by default,
+            # while explicit --stock-syscall-ids continues to reject them.
+            partial_catalog = root / 'partial-syscalls.db'
+            occam.write_sqlite(dict(
+                CpuCapture=[dict(CaptureId=1, ExportSchemaVersion=5)],
+                Syscall=[dict(SyscallId=known_id, SyscallName='sceTouchPeek', ArgCount=3)],
+            ), partial_catalog)
+            partial_db = root / 'partial.db'
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--syscall-catalog', str(partial_catalog), '--sqlite', str(partial_db)])
+            self.assertEqual([row['SyscallId'] for row in occam.read_sqlite(partial_db)['SyscallBar']],
+                             [known_id, occam.syscall_schema_id(missing_nid)])
+            with self.assertRaisesRegex(ValueError, 'NID-zero Unknown'), redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--syscall-catalog', str(partial_catalog), '--stock-syscall-ids',
+                            '--sqlite', str(root / 'bad.db')])
+
+    def test_occam_defaults_pft_timing_to_sony_compliant_scalars_and_keeps_pft_measured(self):
+        # Occam's SQLite/XML/CSV schemas store scalar integer clock ticks in
+        # FunctionRecord (InclusiveTime, ExclusiveTime) rather than uncertainty
+        # intervals. occam.py therefore defaults to estimated PFT clock
+        # conversion unless --pft-cpu-hz or --pft-clock-markers is supplied,
+        # never writes non-compliant interval ranges into Occam exports, and
+        # intentionally does not expose a --measured interval export option.
+        # Strict measured bounds remain the default in pft.py's JSON/JSONL.
+        from contextlib import redirect_stderr, redirect_stdout
+        import csv
+        import hashlib
+        import pft
+
+        pid, tid, base = 0x10009, 0x40010003, 0x81000000
+        image = Executable('app', 'app', 1, 1, ((base, bytes(16)),), ((base, 'work', 8),))
+        config = dict(etmcr=0x10001000, mode=5, timestamp_period=0xffff, counter_period=0)
+        scheduled = [dict(kind='scheduled', start_ticks=100, stop_ticks=200, core=0, priority=160)]
+        raw_rzr = cpu_document(pid, 'Game', 90, 200, {tid: {2: scheduled}}, config, image, 1)
+        digest = hashlib.sha256(raw_rzr).hexdigest()
+        call_rows = [
+            dict(kind='pft_metadata', version=1, format='rzr', capture_sha256=digest, segments=[0],
+                 cpu_clock_source='ptm_timestamp_estimate'),
+            dict(kind='call', call_id=1, pid=pid, tid=tid, parent_call_id=None, target=base, symbol='work', segment=0),
+            # Include a pft.py-style bounded interval alongside the estimated
+            # clock so we verify Occam emits scalar integer ticks and never
+            # leaks list/interval objects into SQLite, XML, or CSV exports.
+            dict(kind='return', call_id=1, function=base, cycles=12, exclusive_cycles=12, segment=0,
+                 estimated_cpu_clock_hz=444_000_000, elapsed_pa_source='ptm_endpoint_bounds',
+                 elapsed_pa_tick_range=[100, 120], elapsed_pa_entry_tick_range=[10, 20],
+                 elapsed_pa_return_tick_range=[110, 130]),
+        ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rzr = root / 'pft.rzr'
+            rzr.write_bytes(raw_rzr)
+            calls = root / 'calls.jsonl'
+            calls.write_text('\n'.join(map(json.dumps, call_rows)) + '\n', encoding='utf-8')
+
+            # Default occam.py SQLite, XML, and CSV exports all use estimated
+            # scalar PA ticks without needing --pft-estimated-time.
+            db_out, xml_out, csv_out = root / 'pft.db', root / 'pft.xml', root / 'rank.csv'
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--pft-calls', str(calls), '--sqlite', str(db_out)])
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--pft-calls', str(calls), '--xml', str(xml_out)])
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--pft-calls', str(calls), '--rank-functions', 'inclusive-time',
+                            '--report', str(csv_out)])
+
+            for restored in (occam.read_sqlite(db_out), occam.read_xml(xml_out)):
+                self.assertEqual(restored['CpuCapture'][0]['ExportSchemaVersion'], 8)
+                self.assertEqual(restored['WarningType'][0]['Name'], 'Estimated PFT clock')
+                leaf, = [row for row in restored['FunctionRecord'] if row['ObjectTypeId'] == 6]
+                self.assertEqual((leaf['InclusiveTime'], leaf['ExclusiveTime']), (9, 9))
+                self.assertIs(type(leaf['InclusiveTime']), int)
+                self.assertIs(type(leaf['ExclusiveTime']), int)
+            with csv_out.open(newline='', encoding='utf-8') as stream:
+                ranked = list(csv.DictReader(stream))
+            self.assertEqual([(row['FunctionName'], row['InclusiveTime'], row['ExclusiveTime']) for row in ranked],
+                             [('work', '9', '9')])
+
+            # occam.py --pft-decoder passes --infer-clock by default, and omits
+            # it when the caller selects --pft-cpu-hz or --pft-clock-markers.
+            commands = []
+
+            def fake_run(command, **_):
+                commands.append(command)
+                Path(command[command.index('--calls') + 1]).write_text(calls.read_text(encoding='utf-8'), encoding='utf-8')
+                return SimpleNamespace(returncode=0, stdout='{}')
+
+            with patch('occam.subprocess.run', side_effect=fake_run):
+                for suffix, extra in (('default', []), ('hz', ['--pft-cpu-hz', '333000000']),
+                                      ('markers', ['--pft-clock-markers'])):
+                    with redirect_stdout(io.StringIO()):
+                        occam.main([str(rzr), '--pft-decoder', str(root / 'ptm_decode'), *extra,
+                                    '--sqlite', str(root / f'{suffix}.db')])
+            self.assertIn('--infer-clock', commands[0])
+            self.assertNotIn('--infer-clock', commands[1])
+            self.assertNotIn('--infer-clock', commands[2])
+            self.assertIn('--clock-markers', commands[2])
+
+            # Non-schema-compliant --measured option must NOT exist in occam.py.
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as exited:
+                occam.main([str(rzr), '--measured'])
+            self.assertNotEqual(exited.exception.code, 0)
+            self.assertIn('--measured', stderr.getvalue())
+
+            # pft.py stays strictly measured by default (no implicit clock
+            # inference or stock PA heuristic unless opted in on pft.py).
+            measured_collector = Calls(io.StringIO())
+            self.assertFalse(measured_collector.infer_clock)
+            self.assertIsNone(measured_collector.stock_pa_clock)
+            self.assertFalse(measured_collector.write_stock_pa)
+            with patch.object(sys, 'argv', ['pft.py', str(rzr), '--decoder', str(root / 'ptm_decode')]), \
+                    patch.object(pft, 'decode', return_value=dict(elements={'range': 1})) as mock_decode, \
+                    redirect_stdout(io.StringIO()):
+                pft.main()
+            parsed_args = mock_decode.call_args.args[0]
+            self.assertFalse(parsed_args.infer_clock)
+            self.assertFalse(parsed_args.stock_pa_estimate)
+            self.assertIsNone(parsed_args.stock_callgraph)
+
+    def test_occam_defaults_static_exports_to_sony_stock_obj_addresses_and_dwarf_bounds(self):
+        # Sony Occam's static SQLite/XML exports write section-relative symbol
+        # addresses for relocatable ARM objects and min/max bounding sizes for
+        # split DWARF-only functions in linked ELF/SELF images, while keeping
+        # drilldown on exact file-declared addresses.
+        from contextlib import redirect_stdout
+        import importlib.util
+        from pft import ELF_SYMBOL
+
+        strings = b'\0first_arm\0later_thumb\0'
+        labels = b'\0.text.first\0.text.later\0.strtab\0.symtab\0.shstrtab\0'
+        elf_ident = b'\x7fELF\x01\x01\x01'.ljust(16, b'\0')
+        code = bytes.fromhex('1eff2fe100207047')
+        symbols = (bytes(ELF_SYMBOL.size)
+                   + ELF_SYMBOL.pack(strings.index(b'first_arm'), 0, 4, 0x12, 0, 1)
+                   + ELF_SYMBOL.pack(strings.index(b'later_thumb'), 1, 4, 0x12, 0, 2))
+        name_offset = 52 + len(code)
+        symbol_offset = name_offset + len(strings)
+        label_offset = symbol_offset + len(symbols)
+        section_offset = (label_offset + len(labels) + 3) & ~3
+        header = struct.pack('<16sHHIIIIIHHHHHH', elf_ident, 1, 40, 1, 0, 0, section_offset,
+                             0, 52, 0, 0, 40, 6, 5)
+        sections = b'\0' * 40 + b''.join(struct.pack('<10I', *row) for row in (
+            (labels.index(b'.text.first'), 1, 6, 0, 52, 4, 0, 0, 4, 0),
+            (labels.index(b'.text.later'), 1, 6, 0x40, 56, 4, 0, 0, 2, 0),
+            (labels.index(b'.strtab'), 3, 0, 0, name_offset, len(strings), 0, 0, 1, 0),
+            (labels.index(b'.symtab'), 2, 0, 0, symbol_offset, len(symbols), 3, 1, 4, ELF_SYMBOL.size),
+            (labels.index(b'.shstrtab'), 3, 0, 0, label_offset, len(labels), 0, 0, 1, 0),
+        ))
+        placed_obj = (header + code + strings + symbols + labels).ljust(section_offset, b'\0') + sections
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            obj_path, obj_db = root / 'placed.o', root / 'placed.db'
+            obj_path.write_bytes(placed_obj)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                occam.main([str(obj_path), '--sqlite', str(obj_db), '--drilldown', 'later_thumb'])
+            report = json.loads(out.getvalue())
+            self.assertTrue(report['static_stock_obj_addresses'])
+            self.assertEqual(report['function_drilldown']['function']['FunctionAddress'], 0x40)
+            exported_fn, = occam.read_sqlite(obj_db)['Function']
+            self.assertEqual((exported_fn['FunctionAddress'], exported_fn['FunctionName'], exported_fn['FunctionSize']),
+                             (0, 'later_thumb', 4))
+
+            if importlib.util.find_spec('elftools') is not None:
+                base = 0x81000000
+                elf_path, elf_db = root / 'split.elf', root / 'split.db'
+                elf_header = struct.pack('<16sHHIIIIIHHHHHH', elf_ident, 2, 40, 1, base, 0, 0, 0, 52, 32, 0, 40, 0, 0)
+                elf_path.write_bytes(elf_header)
+
+                def split_dwarf_source(_path, source):
+                    source.unbound[base] = {('split', ((base, base + 4), (base + 16, base + 20)))}
+                    source.statements.extend([(base, 1, 'split.c'), (base + 16, 2, 'split.c')])
+                    return []
+
+                elf_out = io.StringIO()
+                with patch('cpu_static.static_functions', side_effect=split_dwarf_source), redirect_stdout(elf_out):
+                    occam.main([str(elf_path), '--sqlite', str(elf_db)])
+                elf_report = json.loads(elf_out.getvalue())
+                self.assertTrue(elf_report['static_stock_bounds'])
+                bound_fn, = occam.read_sqlite(elf_db)['Function']
+                self.assertEqual((bound_fn['FunctionAddress'], bound_fn['FunctionName'], bound_fn['FunctionSize']),
+                                 (base, 'split', 20))
 
 
 if __name__ == '__main__':

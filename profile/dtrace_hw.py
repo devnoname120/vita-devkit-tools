@@ -71,7 +71,7 @@ def decode_hardware(data, max_run):
                 if packet_type != 0x7c:
                     bookmark(third, fourth)
             elif packet_type == 0x7f:
-                # Stock libdtrace10's fourth case reads compact payload
+                # The reference DTrace reader’s fourth case reads compact payload
                 # from this capture-relative word, not the counted pair.
                 at = 16 * (offset // BLOCK_BYTES) + 2 * slot + 28
                 packed = data[at:at + 4]

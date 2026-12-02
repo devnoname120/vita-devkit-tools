@@ -820,6 +820,57 @@ class LaunchConsoleTests(unittest.TestCase):
             self.assertTrue(packet.endswith(appmgr))
             self.assertFalse(host.errors)
 
+    def test_raw_device_keeps_a_title_shaped_self_and_host_relative_app_options(self):
+        with fixture() as (root, host, exe):
+            result = subprocess.run([
+                *exe, '--suspended', '--device', 'raw', '--priority', '123',
+                '--working-directory', 'work dir', '--mapping-file', '/launch/maps/test.psp2path',
+                'VSDK00007', 'app argument',
+            ], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            _, operation, *params, options = host.command_args
+            self.assertEqual(params, ['VSDK00007', 'app argument'])
+            self.assertTrue(options['raw_path'])
+            packet = loadp_command(operation, params, options=options)
+            self.assertEqual(struct.unpack_from('<BBH5I', packet), (3, 0, 0, 0x200, 0, 123, 0, 1))
+            appmgr = struct.pack('<I1024s1024s16x', 0x814, b'host0:/launch/maps/test.psp2path', b'host0:work dir')
+            self.assertTrue(packet.endswith(appmgr))
+            self.assertFalse(host.errors)
+
+    def test_load_process_ex_argument_string_keeps_windows_tokens_in_the_loadp_packet(self):
+        line = r'  --name "player name" "" "say \"hi\"" "C:\a b\\"' + ' 音\u3000'
+        expected = ['--name', 'player name', '', 'say "hi"', 'C:\\a b\\', '音\u3000']
+        for action, flags in (('--spawn', 2), ('--suspended', 3)):
+            with self.subTest(action=action), fixture() as (root, host, exe):
+                target = 'host0:/fixture.self'
+                result = subprocess.run([*exe, action, '--priority', '123', '--stack-size', '0x60000',
+                                         '--working-directory', 'work dir', '--mapping-file', 'fixture.psp2path',
+                                         '--sdk-args', line, target], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, operation, *params, options = host.command_args
+                self.assertEqual(params, [target, *expected])
+                encoded = bytearray(struct.pack('<BBH5I', flags, 0, 0, 0x600, 0, 123, 0x60000, len(expected)))
+                for value in (target, *expected):
+                    data = value.encode('utf-8') + b'\0'
+                    encoded += struct.pack('<I', len(data)) + data + bytes(-len(data) % 4)
+                encoded += struct.pack('<I1024s1024s16x', 0x814, b'host0:fixture.psp2path', b'host0:work dir')
+                self.assertEqual(loadp_command(operation, params, options=options), encoded)
+                self.assertFalse(host.errors)
+
+    def test_load_process_ex_empty_and_conflicting_argument_sources(self):
+        with fixture() as (root, host, exe):
+            target = 'host0:/fixture.self'
+            result = subprocess.run([*exe, '--spawn', '--sdk-args=', target], capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(host.command_args[1:], ['launch', target])
+            original = host.command_args
+            result = subprocess.run([*exe, '--spawn', '--sdk-args=', target, 'title argument'],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b'--sdk-args cannot be combined', result.stderr)
+            self.assertEqual(host.command_args, original)
+            self.assertFalse(host.errors)
+
     def test_rejects_invalid_thread_overrides_before_opening_the_owner(self):
         with TemporaryDirectory(dir='/tmp') as temp:
             exe = [sys.executable, '-B', str(RUNNER), str(Path(temp) / 'unused.sock')]

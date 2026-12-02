@@ -23,6 +23,27 @@ def is_phase(high):
     return (high & PHASE_MASK) == PHASE_OPCODE
 
 
+def is_absolute_branch(high):
+    # The flow-control branch encoding with the relative selector clear.
+    return high & 0xf87001c0 == 0xf8000000
+
+
+def is_direct_absolute_branch(low, high):
+    return high & 0xf87801c0 == 0xf8000000 and not low & ~0xfffff
+
+
+def is_link_save(low, high):
+    return high & ~0x07080803 == 0xf8000100 and not low & ~0x0fe00000
+
+
+def is_link_restore(low, high):
+    return high & ~0x07020800 == 0xf80000c0 and not low & ~0xc0003f80
+
+
+def is_extended_moe(high):
+    return high & 0xf8700000 == 0xf8500000
+
+
 def phase_target(low, high):
     if high & 0x40000 and ((high >> 8) & 7) != 7:
         return low & 0xfffff

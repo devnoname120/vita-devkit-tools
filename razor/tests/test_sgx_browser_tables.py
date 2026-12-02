@@ -231,6 +231,25 @@ class SgxBrowserTables(unittest.TestCase):
             (1, 0): {'set_at_draw': [1], 'used_at_draw': [1]},
         })
 
+    def test_ungrouped_texture_binding_applies_to_one_draw_or_the_terminal_slot(self):
+        setter = dict(kind='pds_state', mte_update={'front_isp': ['0x06000000']})
+        terminal = dict(kind='pds_state')
+        draws = [dict(kind='indexed_draw', draw_index=index) for index in range(2)]
+        scene = dict(index=0, frame=0, vdm=[dict(commands=[setter, *draws, terminal], draws=draws)])
+
+        def feed(capture, *, texture_binding_sink, first_frame_only):
+            texture_binding_sink(setter, 'other', ['resource'])
+            texture_binding_sink(terminal, 'other', ['resource'])
+            return [], [], {}
+
+        with (patch('sgx_texture_usage.memory_feed', side_effect=feed),
+              patch('sgx_texture_usage.capture_scenes', return_value=[scene]),
+              patch('sgx_texture_usage.native_texture_catalog', return_value=([], {'resource': 3}))):
+            report = native_texture_reference_report(None)
+        self.assertEqual(report['references'], [dict(scene=0, stream=0, kind=14, resource_id=3,
+                                                     set_at_draws=[0, 2], used_at_draws=[0, 2])])
+        self.assertEqual(report['draws'][0, 1], dict(set_at_draw=[], used_at_draw=[]))
+
     def test_color_resources_use_the_first_explicit_binding_and_keep_instance_order(self):
         raw = ['0x04000000', '0x70001000', '0x00000003', '0x00000000', '0x00000000', '0x00010007']
         legacy = dict(kind='color_surface', offset=8, raw_words=raw)

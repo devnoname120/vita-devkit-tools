@@ -97,9 +97,8 @@ def thread_ref(value):
 def fields(lines, row, definition, indent, *, item=False):
     for column in definition.split():
         name, key, *style = column.split(':')
-        if key not in row:
+        if (value := row.get(key)) is None:
             continue
-        value = row[key]
         if style:
             mode = style[0]
             if mode.startswith('x'):
@@ -134,12 +133,24 @@ def register_lines(lines, registers):
         lines.append(f'       NEON{index}:{" " * (3 - len(str(index)))}{text}')
 
 
+def stop_reason(lines, reason, indent):
+    prefix = ' ' * indent
+    code = reason['sdk_code']
+    reason_name = reason['sdk_name'] or code
+    if 0x80000 <= code <= 0x800ff:
+        reason_name = f'STOP_REASON_UNRECOVERABLE_ERROR (0x{code:x})'
+    lines.extend((f'{prefix}StopReason:', f'{prefix}  Code: {reason_name}'))
+    fields(lines, reason, 'BreakOrWatchId:break_or_watch_id:x PrxModuleId:prx_module_id:x', indent + 2)
+    lines.append(f"{prefix}  Attributes: {reason['sdk_attribute_name'] or reason['attributes']}")
+
+
 def threads(lines, entries):
     lines.append('Threads:')
     for thread in entries:
         fields(lines, thread, 'ThreadId:thread_id:x8 Name:name:yaml', 4, item=True)
         for name, key in THREAD_HEX:
-            value = thread[key]
+            if (value := thread.get(key)) is None:
+                continue
             if key == 'status':
                 signed = (value ^ 0x80000000) - 0x80000000
                 value = SDK_THREAD_STATUS.get(value, signed)
@@ -147,21 +158,16 @@ def threads(lines, entries):
                 value = hexword(value, 8)
             lines.append(f'    {name}: {value}')
         for name, key in THREAD_COUNTS:
-            lines.append(f'    {name}: {thread[key]}')
+            if key in thread:
+                lines.append(f'    {name}: {thread[key]}')
         fields(lines, thread, 'VectorFloatingPointMode:vector_floating_point_mode:x8 PC:pc:x8 WaitTimeout:wait_timeout:x8', 4)
         if wait := thread['extended_wait']:
             kind = wait['interface'].removeprefix('IWaitDetail')
             lines.append(f'    WaitDetail{kind}:')
             fields(lines, wait, WAIT_FIELDS[kind], 6)
-        reason = thread['stop_reason']
-        code = reason['sdk_code']
-        reason_name = reason['sdk_name'] or code
-        if 0x80000 <= code <= 0x800ff:
-            reason_name = f'STOP_REASON_UNRECOVERABLE_ERROR (0x{code:x})'
-        lines.extend(('    StopReason:', f'      Code: {reason_name}'))
-        fields(lines, reason, 'BreakOrWatchId:break_or_watch_id:x PrxModuleId:prx_module_id:x', 6)
-        lines.append(f"      Attributes: {reason['sdk_attribute_name'] or reason['attributes']}")
-        register_lines(lines, thread['registers'])
+        stop_reason(lines, thread['stop_reason'], 4)
+        if thread['registers'] is not None:
+            register_lines(lines, thread['registers'])
 
 
 def modules(lines, entries):
@@ -281,13 +287,10 @@ def app_objects(lines, report):
                     fields(lines, thread, 'AppObjectIndex:app_object_index FiberIndex:fiber_index', 16)
 
 
-def format_pobjects(report):
-    lines = []
+def process_resources(lines, report):
     collections = defaultdict(list)
     for row in report['objects']:
         collections[row['kind']].append(row)
-    threads(lines, report['threads'])
-    modules(lines, report['modules'])
     stack(lines, 'StackUse', 'thread_id', report['stack_usage']['threads'])
     objects(lines, collections, ULT_GROUPS, ult=True)
     libraries(lines, report['libraries'])
@@ -300,4 +303,11 @@ def format_pobjects(report):
     app_objects(lines, report['application_objects'])
     stack(lines, 'FiberStackInfo', 'fiber_id', report['stack_usage']['fibers'], missing=0)
     objects(lines, collections, KERNEL_GROUPS)
+
+
+def format_pobjects(report):
+    lines = []
+    threads(lines, report['threads'])
+    modules(lines, report['modules'])
+    process_resources(lines, report)
     return '\n'.join(lines) + '\n'

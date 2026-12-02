@@ -22,10 +22,11 @@ from dbgp import ATTACH_STOP_ON_APP_MGR_LOAD_EXEC, DBGP, KERNEL_PID, DbgpError, 
 from deci4p_client import Pipe, connect, control_reply, subscribe
 from loading_progress import ColdLoadingReport
 from managed_target import legacy_target, managed_target
+from psp2ctrl_args import split_load_process_args
 from process_snapshot import sdk_thread_registers, snapshot
 from psp2run_compat import compatibility_arguments
 from psp2run_help import HELP_ALIASES, MODES as HELP_MODES, SdkHelp
-from title_lifecycle import LOAD_DEVICE_PREFIX, TITLE_ID, command, validate_load_thread_overrides
+from title_lifecycle import LOAD_DEVICE_PREFIX, command, loadp_is_title, validate_load_thread_overrides
 
 
 MODES = {'none': 'None', 'user': 'User', 'process': 'Debug', 'stdonly': 'StdOnly', 'all': 'All'}
@@ -138,6 +139,8 @@ def managed_command(socket, events, operation, params, timeout, buffered=None, *
 def launch(args, events, buffered):
     options = {name: value for name in ('working_directory', 'mapping_file', 'priority', 'stack_size')
                if (value := getattr(args, name, None)) is not None}
+    if args.device == 'raw' and loadp_is_title(args.target):
+        options['raw_path'] = True
     operation = 'launch-suspended' if args.suspended or args.debug or args.prx else 'launch'
     params = [args.target, *args.arguments]
     if options:
@@ -709,6 +712,8 @@ def main(argv=None):
                         help='save the selected debugger stop with live thread registers when available')
     parser.add_argument('--working-directory', help='set the AppMgr app0 directory')
     parser.add_argument('--mapping-file', help='native .psp2path file on the DevKit')
+    parser.add_argument('--sdk-args', metavar='COMMAND_LINE',
+                        help='parse a single argument string as the SDK LoadProcessEx API does')
     parser.add_argument('--priority', type=lambda value: int(value, 0), metavar='VALUE',
                         help='override the SELF main thread priority (64..191)')
     parser.add_argument('--stack-size', type=lambda value: int(value, 0), metavar='BYTES',
@@ -727,6 +732,10 @@ def main(argv=None):
     parser.add_argument('target', help='DevKit SELF path or installed title ID')
     parser.add_argument('arguments', nargs=argparse.REMAINDER, help='arguments passed to the title')
     args = parser.parse_args(arguments)
+    if args.sdk_args is not None:
+        if args.arguments:
+            parser.error('--sdk-args cannot be combined with arguments after TARGET')
+        args.arguments = split_load_process_args(args.sdk_args)
     args.command_line = original_arguments
     args.managed = managed
     args.sdk_loading = None
@@ -761,8 +770,6 @@ def main(argv=None):
         parser.error('--exit-on-text requires a nonempty string')
     if args.host_path and args.device in ('sd0', 'raw'):
         parser.error('--host-path requires the host0 device')
-    if args.device == 'raw' and TITLE_ID.fullmatch(args.target):
-        parser.error('A raw SELF path shaped like a title ID needs a directory or device prefix')
     if args.device == 'sd0':
         prefix, colon, _ = args.target.partition(':')
         if colon and prefix.lower() != 'sd0':
@@ -775,7 +782,8 @@ def main(argv=None):
         validate_load_thread_overrides(args.priority, args.stack_size)
     except ValueError as error:
         parser.error(str(error))
-    if (args.priority is not None or args.stack_size is not None) and not args.host_path and TITLE_ID.fullmatch(args.target):
+    if ((args.priority is not None or args.stack_size is not None) and args.device != 'raw'
+            and not args.host_path and loadp_is_title(args.target)):
         parser.error('--priority and --stack-size require a SELF path')
     try:
         if args.input is not None and args.input != Path('-'):

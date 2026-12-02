@@ -216,7 +216,7 @@ def decode_capture(document, base_xml=None, ansi='cp1252'):
             schema = None
         timelines[title].append((first, schema))
     # The viewer looks backward for the title's latest schema whose first
-    # event index does not follow this event (PSP2EventViewer.exe 0x1400A9780).
+    # event index does not follow this event (the reference Event Viewer 0x1400A9780).
     by_title = {title: tuple(zip(*sorted(versions, key=lambda row: row[0])))
                 for title, versions in timelines.items()}
     events = []

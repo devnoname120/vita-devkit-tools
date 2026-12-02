@@ -23,11 +23,13 @@ from event_filters import FilterState
 from event_host import COMMON_FIELDS, FILE_EVENTS, HOST_CATEGORY, HOST_PROVIDER, host_schema
 from event_reports import DEFAULT_COLUMNS, report_rows, write_report
 from event_schema import CP_EVENT, cp_event_records, decode_capture
+from sdk_host_events import sdk_host_event_viewer
 from tm_network import (EVENT_NOTIFICATION_CODES, MANAGEMENT_NODE, PORT, POWER_COMPLETE, TSMP_HEADER,
-                        NetworkLink, event_schema_request, execute_power, power_notification, result, unit_packet)
+                        NetworkLink, event_schema_request, execute_power, power_notification, result,
+                        target_sessions, unit_packet)
 
 
-# StorageFileEvent in PSP2EventViewer.exe, SDK 3.60.
+# StorageFileEvent in the reference Event Viewer, SDK 3.60.
 HEADER = struct.Struct('<4sII')
 SECTION = struct.Struct('<IQ')
 INDEX = struct.Struct('<II')
@@ -109,16 +111,50 @@ def cp_events(body, target_id, clock_delta):
                    duration_ms=event['duration_ms'], payload_hex=payload.hex())
 
 
-def monitor_event_viewer(payload, unit):
-    """Project unsolicited Event Viewer packets from a selected relay unit."""
+class EventViewerSchemaRefresh:
+    """Assemble one ordered native response on an Event Viewer observer."""
+
+    def __init__(self, tag):
+        self.tag = tag
+        self.pending = bytearray()
+        self.revised_titles = set()
+        self.complete = False
+
+    def receive(self, unit, flags, body):
+        if self.complete:
+            return
+        self.pending.extend(body)
+        if flags & 1:
+            return
+        self.complete = True
+        if len(self.pending) < 8:
+            raise ValueError('Truncated CP Event Viewer schema reply header')
+        code, = struct.unpack_from('<I', self.pending)
+        if code:
+            yield dict(kind='event_query_error', source='query', query='schema', unit=unit,
+                       request_tag=self.tag, result=code)
+        else:
+            # An inline change observed during the query is the live
+            # definition. Publish the other providers only after validation.
+            for title, xml in list(cp_schemas(self.pending)):
+                if title not in self.revised_titles:
+                    yield dict(kind='event_viewer_schema', source='query', unit=unit, request_tag=self.tag,
+                               title_id=title, xml=xml)
+        self.pending.clear()
+
+
+def monitor_event_viewer(payload, unit, *, refresh=None):
+    """Project native Event Viewer packets for the selected relay unit."""
     if len(payload) < TSMP_HEADER.size:
         raise ValueError('Truncated CP Event Viewer notification')
-    kind, code, _, packet_unit, _ = TSMP_HEADER.unpack_from(payload)
+    kind, code, flags, packet_unit, tag = TSMP_HEADER.unpack_from(payload)
     if packet_unit != unit:
         return
     body = payload[TSMP_HEADER.size:]
     if (kind, code) == (6, 11):
         for title, xml in cp_schemas(body, notification=True):
+            if refresh is not None and not refresh.complete:
+                refresh.revised_titles.add(title)
             yield dict(kind='event_viewer_schema', unit=unit, title_id=title, xml=xml)
     elif (kind, code) == (6, 12):
         for event in cp_event_batch(body):
@@ -126,6 +162,37 @@ def monitor_event_viewer(payload, unit):
             del event['offset'], event['size']
             yield dict(kind='event_viewer_notification', unit=unit, **event,
                        payload_size=len(raw), payload_hex=raw.hex())
+    elif (kind, code) == (7, 5) and refresh is not None and tag == refresh.tag:
+        yield from refresh.receive(unit, flags, body)
+
+
+def iter_query_viewer_schemas(host, port, unit, timeout, target_id, *, hardware_id=None):
+    """Yield the host provider and one requester's ordered CP schema responses."""
+    with NetworkLink(host, port, timeout) as link:
+        link.connect_notifications(unit, 'Event Viewer schema query', protocols=(), hardware_id=hardware_id)
+        if hardware_id is not None and link.unit != unit:
+            raise ValueError('The registered DevKit unit changed since the debug host connected')
+        # The host provider remains available if the selected target's
+        # schema refresh later fails.
+        yield dict(kind='event_viewer_schema', source='host', title_id=HOST_PROVIDER, xml=host_schema(),
+                   target_id=target_id, unit=link.unit, packet_index=0, observed_us=None)
+        refresh = EventViewerSchemaRefresh(link.tag)
+        start = len(link.pending)
+        link.tsmp(7, 4, link.unit, data=SCHEMA_QUERY, keep_reply=True)
+        for index, frame in enumerate(link.pending[start:], start + 1):
+            for source, destination, protocol, payload in packets(bytearray(frame)):
+                if ((source, destination, protocol) != (0, MANAGEMENT_NODE, PROTOCOL_TSMP)
+                        or payload[:2] not in (b'\x06\x0b', b'\x07\x05')):
+                    continue
+                for notice in monitor_event_viewer(payload, link.unit, refresh=refresh):
+                    notice.setdefault('source', 'notification')
+                    yield dict(notice, target_id=target_id, packet_index=index, observed_us=None)
+        if not refresh.complete:
+            raise ValueError('The relay did not return a complete Event Viewer reply')
+
+
+def query_viewer_schemas(host, port, unit, timeout, target_id, *, hardware_id=None):
+    return list(iter_query_viewer_schemas(host, port, unit, timeout, target_id, hardware_id=hardware_id))
 
 
 def event_filter(value):
@@ -286,6 +353,19 @@ def capture_cp_frames(frames, target_id, filters=(), *, filter_at=None, on_query
         raise ValueError('Incomplete CP Event Viewer schema reply')
     ordered = [entry for _, entry in sorted(schemas, key=lambda revision: revision[0])]
     return dict(version=1, events=events, schemas=ordered)
+
+
+def capture_sdk_events(stream, target_id):
+    events, schemas = [], {}
+    for row in sdk_host_event_viewer(stream, target_id):
+        if row['kind'] == 'event_viewer_notification':
+            fields = ('title_id', 'category', 'type', 'timestamp_us', 'duration_ms', 'payload_hex')
+            events.append(dict(target_id=row['event_target_id'], **{key: row[key] for key in fields}))
+        elif row['kind'] == 'event_viewer_schema':
+            title, key = row['title_id'], len(events)
+            schemas[title_bytes(title), key] = dict(title_id=title, key=key, xml=row['xml'].partition('\0')[0])
+    # StorageFileEvent writes the provider map in title and revision order.
+    return dict(version=1, events=events, schemas=[schemas[key] for key in sorted(schemas)])
 
 
 def capture_host_events(lines, target_id, filters=(), *, filter_at=None):
@@ -673,6 +753,24 @@ def main():
     pack = commands.add_parser('pack', help='write native EVNT from inspected JSON')
     pack.add_argument('report', type=Path)
     pack.add_argument('output', type=Path)
+    for name, events in (('sdk-query-errors', 'query errors'), ('sdk-callbacks', 'events, schemas and query errors')):
+        ipc = commands.add_parser(name, help=f'read Event Viewer {events} from a saved SDK host IPC stream')
+        ipc.add_argument('stream', type=Path)
+        ipc.add_argument('--target-id', type=lambda text: int(text, 0), help='select an original SDK target ID')
+    sdk_import = commands.add_parser('sdk-import', help='write native EVNT from a saved SDK host IPC stream')
+    sdk_import.add_argument('stream', type=Path)
+    sdk_import.add_argument('output', type=Path)
+    sdk_import.add_argument('--target-id', type=lambda text: int(text, 0), required=True,
+                            help='select an original SDK target ID')
+    schema_query = commands.add_parser('query-schemas', help='read current Event Viewer definitions as JSON lines')
+    query_endpoint = schema_query.add_mutually_exclusive_group(required=True)
+    query_endpoint.add_argument('--host', help='use the specified SDK TCP host')
+    query_endpoint.add_argument('--socket', type=Path, help='use the registered target of this debug host')
+    schema_query.add_argument('--port', type=int, help='override the SDK TCP port for --host')
+    schema_query.add_argument('--unit', type=lambda text: int(text, 0), help='select an SDK unit for --host')
+    schema_query.add_argument('--target-id', type=lambda text: int(text, 0), default=1,
+                              help='assign this capture target ID to the JSON rows')
+    schema_query.add_argument('--timeout', type=float, default=5, help='timeout for each native request')
     filters = commands.add_parser('filter', help='get, replace or watch an Event Viewer host filter')
     actions = filters.add_subparsers(dest='action', required=True)
     for action in ('get', 'set', 'watch'):
@@ -706,6 +804,37 @@ def main():
                         help='stream CP schema definitions and requester refusals together in callback order')
     record.add_argument('output', type=Path)
     args = parser.parse_args()
+    if args.command == 'query-schemas':
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            parser.error('--timeout must be positive')
+        if not 0 <= args.target_id <= 0xffffffff:
+            parser.error('--target-id must be unsigned 32-bit')
+        identity = None
+        host, port, unit = args.host, args.port, args.unit
+        if args.socket is not None:
+            if port is not None or unit is not None:
+                parser.error('--port and --unit require --host')
+            sessions = target_sessions((args.socket,), args.timeout)
+            if not sessions:
+                raise ValueError('The control socket has no registered DevKit session')
+            identity, (session,) = next(iter(sessions.items()))
+            host, port, unit = (session.get(field) for field in ('host', 'port', 'unit'))
+            if (not isinstance(host, str) or not host or type(port) is not int or not 0 < port <= 65535
+                    or type(unit) is not int or not 0 <= unit <= 0xffffffff):
+                raise ValueError('The active DevKit session did not report a valid endpoint and unit')
+        elif port is None:
+            port = PORT
+        if not 0 < port <= 65535 or unit is not None and not 0 <= unit <= 0xffffffff:
+            parser.error('Specify a valid TCP port and an unsigned 32-bit unit')
+        refused = False
+        try:
+            for row in iter_query_viewer_schemas(host, port, unit, args.timeout, args.target_id, hardware_id=identity):
+                print(json.dumps(row, separators=(',', ':')), flush=True)
+                refused |= row['kind'] == 'event_query_error'
+        except (OSError, ValueError, ElementTree.ParseError) as error:
+            print(f'Event Viewer schema query failed: {error}', file=sys.stderr)
+            return 1
+        return int(refused)
     if args.command == 'inspect':
         document = read_capture(args.capture.read_bytes())
         if args.decode or args.schema:
@@ -758,6 +887,22 @@ def main():
         encoded = encode_capture(json.loads(args.report.read_text()))
         with args.output.open('xb') as stream:
             stream.write(encoded)
+    elif args.command in ('sdk-query-errors', 'sdk-callbacks', 'sdk-import'):
+        if args.target_id is not None and not 0 <= args.target_id <= 0xffffffff:
+            parser.error('--target-id must fit an unsigned 32-bit integer')
+        if not args.stream.is_file():
+            parser.error('Expected an existing SDK host IPC file')
+        if args.command == 'sdk-import' and args.output.exists():
+            parser.error(f'Capture already exists at {args.output}')
+        with args.stream.open('rb') as source:
+            if args.command == 'sdk-import':
+                encoded = encode_capture(capture_sdk_events(source, args.target_id))
+                with args.output.open('xb') as destination:
+                    destination.write(encoded)
+            else:
+                callbacks = args.command == 'sdk-callbacks'
+                for event in sdk_host_event_viewer(source, args.target_id, schemas=callbacks, events=callbacks):
+                    print(json.dumps(event, separators=(',', ':')))
     elif args.command == 'filter':
         if not 0 <= args.target_id <= 0xffffffff:
             parser.error('--target-id must fit an unsigned 32-bit integer')
@@ -823,7 +968,7 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
     except (ElementTree.ParseError, LinkLost, LookupError, OSError, ValueError, sqlite3.Error, struct.error) as error:

@@ -4,7 +4,7 @@ import struct
 from geometry import vertex_output_layout
 from rep import PATCHES
 from sgx_pds import read_program, vertex_id_outputs
-from usse import INSTRUCTION, is_phase, phase_target, vertex_output_stores
+from usse import INSTRUCTION, captured_program, is_absolute_branch, is_phase, phase_target, vertex_output_stores
 
 
 PROGRAM_TRAILER = 0xdeadc0de
@@ -17,15 +17,14 @@ def patches_in(image, handle, start, size):
             if dest == handle and start <= offset < start + size]
 
 
-def shader_program(data, start, programs):
-    for end in range(start + INSTRUCTION.size, len(data) - 15, INSTRUCTION.size):
+def shader_program(data, entry, programs):
+    start, end, trailer = captured_program(data, entry)
+    if trailer is not None:
         magic, source, program, kind = struct.unpack_from('<4I', data, end)
-        if magic != PROGRAM_TRAILER or kind != VERTEX_TRAILER or source != program:
-            continue
-        metadata = programs.get(program)
-        if metadata is None or metadata.get('gxp', {}).get('stage') != 'vertex':
-            break
-        return data[start:end], metadata
+        if magic == PROGRAM_TRAILER and kind == VERTEX_TRAILER and source == program:
+            metadata = programs.get(program)
+            if metadata is not None and metadata.get('gxp', {}).get('stage') == 'vertex':
+                return data[start:end], start, metadata
     raise ValueError('No compiled vertex shader trailer with matching GXP metadata')
 
 
@@ -34,11 +33,11 @@ def verify_control_flow(shader, patches):
     _, high = INSTRUCTION.unpack_from(shader, len(shader) - INSTRUCTION.size)
     if is_phase(high) or not high & 0x40000:
         raise ValueError('Vertex shader has no terminal instruction to follow the output stores')
-    phase_patches = {offset for offset, kind, _, _ in patches if kind == 'usse_phas'}
+    target_patches = {offset for offset, kind, _, _ in patches if kind == 'usse_phas'}
     for index, (low, high) in enumerate(INSTRUCTION.iter_unpack(shader)):
-        if is_phase(high) and phase_target(low, high) is not None:
-            if index * INSTRUCTION.size not in phase_patches:
-                raise ValueError('Vertex shader contains a phase without a verified relocation')
+        if is_absolute_branch(high) or (is_phase(high) and phase_target(low, high) is not None):
+            if index * INSTRUCTION.size not in target_patches:
+                raise ValueError('Vertex shader contains an absolute target without a verified relocation')
         elif high & 0xf8700000 == 0xf8000000:
             op = (high >> 6) & 7
             if op == 1:  # PC-relative USSE branch.
@@ -47,8 +46,8 @@ def verify_control_flow(shader, patches):
                     offset -= 0x100000
                 if not 0 <= index + offset < len(shader) // INSTRUCTION.size:
                     raise ValueError('Vertex shader branches outside its captured code')
-            elif op in (0, 2, 3, 4):
-                raise ValueError('Vertex shader contains an unresolved absolute or indirect branch')
+            elif op in (2, 3, 4):
+                raise ValueError('Vertex shader contains an unresolved indirect branch')
 
 
 def instrument_vertex_draw(image, memory, programs, draw, vdm, pds_handle, pds_offset):
@@ -63,8 +62,8 @@ def instrument_vertex_draw(image, memory, programs, draw, vdm, pds_handle, pds_o
     if len(launches) != 1:
         raise ValueError('Vertex output requires one resolved USSE launch')
     launch_offset, _, shader_handle, shader_offset = launches[0]
-    shader, metadata = shader_program(image.allocations[shader_handle].data, shader_offset, programs)
-    shader_patches = patches_in(image, shader_handle, shader_offset, len(shader))
+    shader, shader_start, metadata = shader_program(image.allocations[shader_handle].data, shader_offset, programs)
+    shader_patches = patches_in(image, shader_handle, shader_start, len(shader))
     verify_control_flow(shader, shader_patches)
 
     # SDK 10422310 reserves PA slots above the GXP inputs and updates DMS.
@@ -90,9 +89,9 @@ def instrument_vertex_draw(image, memory, programs, draw, vdm, pds_handle, pds_o
     code = image.allocation(shader[:terminal] + stores + shader[terminal:], 16, 2)
     for offset, kind, source, source_offset in shader_patches:
         if kind == 'usse_phas':
-            source_offset -= shader_offset
+            source_offset -= shader_start
             if source != shader_handle or not 0 <= source_offset <= terminal:
-                raise ValueError('Instrumented phase target lies outside the copied shader')
+                raise ValueError('Instrumented USSE target lies outside the copied shader')
             source = code
         if offset >= terminal:
             offset += len(stores)
@@ -103,7 +102,7 @@ def instrument_vertex_draw(image, memory, programs, draw, vdm, pds_handle, pds_o
     new_pds = image.allocation(pds, 16, 0)
     for offset, kind, source, source_offset in pds_patches:
         if kind == 'pds_doutu':
-            source, source_offset = code, 0
+            source, source_offset = code, shader_offset - shader_start
         image.fixup(new_pds, offset, kind, source, source_offset)
 
     # The Windows replay writer gives the experiment two instances per task

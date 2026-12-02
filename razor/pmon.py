@@ -1,6 +1,6 @@
 """Sony GPU trace container as emitted by SceRazorHud and SceGpuEs4CoreDump.
 
-PSP2Razor.dll 3.60.0.5: 101CEE80 validates PMON/QMON, 101CE460
+the reference GPU analyzer 3.60.0.5: 101CEE80 validates PMON/QMON, 101CE460
 selects the saved bytes, 101CE4A0 maps the eight SGX windows per core, and
 101CDDF0 reads the optional v3 footer. The SDK writes a wrapped buffer in
 chronological order, starting at the write pointer.
@@ -99,7 +99,7 @@ def capture_overview(config, metadata, *, source=None, archive=None, pids=()):
     size = metadata['trace_size']
     counted = metadata['counted_period']
     categories = ('Low', 'Medium', 'High')
-    # PSP2Razor.dll 101D4460 and 101D4420 use the raw PMON size
+    # the reference GPU analyzer 101D4460 and 101D4420 use the raw PMON size
     # word and counted period. The DevKit caption at 101EF6F0 uses QMON.
     sizes = (4, 16, 64) if sdk < 0x01500000 else (8, 32, 96)
     group, domain = config['group'], config['domain']
