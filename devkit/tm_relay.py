@@ -12,7 +12,8 @@ import select
 import signal
 import socket
 from socketserver import (BaseRequestHandler, DatagramRequestHandler, StreamRequestHandler,
-                          ThreadingTCPServer, ThreadingUnixStreamServer, UDPServer)
+                          ThreadingTCPServer, UDPServer)
+from host_compat import ThreadingUnixStreamServer
 import struct
 import sys
 import threading

@@ -7,9 +7,19 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import termios
 from time import monotonic
-import tty
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = None
+    tty = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 
 current_presentation = ContextVar('occam_presentation', default=None)
@@ -85,14 +95,22 @@ class Transcript:
 def pause_before_exit():
     if not sys.stdin.isatty():
         return
-    fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
+    if termios is not None and tty is not None:
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            print('Hit any key to exit...', file=sys.stderr, flush=True)
+            os.read(fd, 1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        return
+    if msvcrt is not None:
         print('Hit any key to exit...', file=sys.stderr, flush=True)
-        os.read(fd, 1)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        msvcrt.getwch()
+        return
+    print('Hit Enter to exit...', file=sys.stderr, flush=True)
+    sys.stdin.readline()
 
 
 @contextmanager

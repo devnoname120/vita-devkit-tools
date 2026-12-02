@@ -1,9 +1,18 @@
 """Persistent defaults for the Occam command-line capture and export workflows."""
-import fcntl
 import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 from cpu_summary import DEFAULT_UTILIZATION_THRESHOLD, WARNING_TYPES
 from pamp import BUFFER_PRESETS, MAX_DURATION_MS, MAX_DURATION_SECONDS
@@ -171,8 +180,12 @@ def write_settings(path, values):
 
 def change(path, name, value, reset):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with path.with_suffix('.lock').open('a+b') as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         values = load(path) if name is not None else {}
         if reset:
             values.pop(name, None)

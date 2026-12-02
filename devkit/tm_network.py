@@ -20,10 +20,10 @@ import socket
 import struct
 import sys
 import tempfile
-import termios
 from threading import Lock
 import time
-import tty
+
+from host_compat import cbreak_terminal, key_pressed, msvcrt, read_stop_signal, select_readable
 
 from dbgp import DBGP, PROCESS
 from app_data import MOUNT, PASSCODE_OFFSET, RDRFP
@@ -958,7 +958,8 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                             sdk_callbacks=None, passive_selectors=None, restrict_initial_owners=False,
                             connection_callbacks=False, power_events=None):
     passive = passive_selectors is not None
-    key = sys.stdin.fileno() if seconds is None and sys.stdin.isatty() else None
+    key_poll = seconds is None and sys.stdin.isatty() and msvcrt is not None
+    key = sys.stdin.fileno() if seconds is None and sys.stdin.isatty() and not key_poll else None
     if follow_registered and registry is None:
         raise ValueError('Registry following needs a target registry')
     after = registry.last_event_sequence() if registry is not None else None
@@ -1192,7 +1193,7 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                 if passive and open_passive(matches[0]) is not None:
                     start_observer(identity)
 
-            if key is not None:
+            if key is not None or key_poll:
                 print('Press any key to end...', file=sys.stderr, flush=True)
             try:
                 for identity in targets:
@@ -1202,9 +1203,13 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                     delay = .1 if deadline is None else min(.1, deadline - time.monotonic())
                     if delay <= 0:
                         return
+                    if key_poll and key_pressed():
+                        return
                     readers = list(pending_lines) if key is None else [*pending_lines, key]
-                    ready = select.select(readers, [], [], delay)[0]
-                    if key in ready:
+                    ready = select_readable(readers, delay)
+                    if key_poll and key_pressed():
+                        return
+                    if key is not None and key in ready:
                         os.read(key, 1)
                         return
                     for debug in ready:
@@ -1771,7 +1776,7 @@ class NetworkLink(CpQueries):
                 continue
             ready = select.select(readers, [], [], None if deadline is None else remaining)[0]
             if stop_fd is not None and stop_fd in ready:
-                os.read(stop_fd, 1)
+                read_stop_signal(stop_fd)
                 return
             if not ready:
                 return
@@ -2020,16 +2025,8 @@ def component_identity(component, entrypoint):
 
 @contextmanager
 def single_key_input():
-    if not sys.stdin.isatty():
+    with cbreak_terminal():
         yield
-        return
-    fd = sys.stdin.fileno()
-    settings = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd, termios.TCSANOW)
-        yield
-    finally:
-        termios.tcsetattr(fd, termios.TCSANOW, settings)
 
 
 def reconnect_link(management, hardware_id, preferred, timeout):

@@ -272,6 +272,7 @@ class FunctionReportTests(unittest.TestCase):
                     function_drilldown(read_static(path), 'work', elf_specs=[str(path)], decode=True)
             self.assertEqual(executable_code(path, base, base + 8), code)
 
+    @unittest.skipUnless(importlib.util.find_spec('capstone'), 'capstone is required to disassemble ARM/Thumb')
     def test_static_object_disassembles_section_relative_mixed_modes_and_data(self):
         names = b'\0$t\0$d\0$a\0thumb_sample\0arm_sample\0'
         symbols = ELF_SYMBOL.pack(0, 0, 0, 0, 0, 0) + b''.join(

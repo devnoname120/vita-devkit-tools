@@ -13,9 +13,13 @@ import signal
 import subprocess
 import sys
 from tempfile import SpooledTemporaryFile
-import termios
 import time
 from xml.etree import ElementTree
+
+try:
+    import termios
+except ImportError:
+    termios = None
 
 from console_output import ConsoleWriter
 from dbgp import ATTACH_STOP_ON_APP_MGR_LOAD_EXEC, DBGP, KERNEL_PID, DbgpError, DebugPort
@@ -310,7 +314,7 @@ def forward_input(args):
     entry = Path(__file__).with_name('console_input.py')
     cmd = [sys.executable, '-B', str(entry), '--socket', str(args.input_socket or args.socket)]
     cmd.extend(['--keys'] if args.keys else ['--file', str(args.input), '--lines'])
-    terminal = sys.stdin.fileno() if args.keys else None
+    terminal = sys.stdin.fileno() if args.keys and termios is not None else None
     saved = termios.tcgetattr(terminal) if terminal is not None else None
     child = subprocess.Popen(cmd)
     try:

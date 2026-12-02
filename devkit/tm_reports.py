@@ -442,7 +442,8 @@ def interactive(socket, *, sdk_quoting=False, sdk_fs_text=False, target_sockets=
 
     with ExitStack() as stack:
         if current_thread() is main_thread():
-            for signum in (signal.SIGHUP, signal.SIGTERM):
+            from host_compat import safe_signals
+            for signum in safe_signals('SIGHUP', 'SIGTERM'):
                 previous = signal.signal(signum, end_prompt)
                 stack.callback(signal.signal, signum, previous)
         connections = PromptConnections(stack, socket, target_sockets, registry, host0)

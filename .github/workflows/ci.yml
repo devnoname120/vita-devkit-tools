@@ -1,0 +1,57 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip capstone pyelftools pycryptodome pyusb
+
+      - name: Check CLI --help across all entrypoints
+        run: |
+          python -c "
+          import subprocess, sys
+          from pathlib import Path
+
+          scripts = sorted([
+              *Path('devkit').glob('*.py'),
+              *Path('profile').glob('*.py'),
+              *Path('razor').glob('*.py'),
+          ])
+          ok, fail = 0, []
+          for script in scripts:
+              text = script.read_text(encoding='utf-8', errors='replace')
+              if '__main__' not in text:
+                  continue
+              proc = subprocess.run([sys.executable, '-B', str(script), '--help'],
+                                    capture_output=True, text=True, timeout=20)
+              if proc.returncode == 0:
+                  ok += 1
+              else:
+                  fail.append((str(script), proc.returncode, (proc.stderr or proc.stdout).strip()[:240]))
+          print(f'CLI --help verified: {ok} OK, {len(fail)} FAIL')
+          for item in fail:
+              print('FAIL:', item)
+          sys.exit(1 if fail else 0)
+          "
+
+      - name: Run full host unit test suite
+        run: python -m unittest discover -s razor/tests

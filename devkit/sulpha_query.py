@@ -126,6 +126,24 @@ class PlaybackControl:
         self.fd = stream.fileno()
         self.buffer = bytearray()
         self.eof = False
+        self._queue = None
+        if os.name == 'nt':
+            import queue
+            import threading
+
+            self._queue = queue.Queue()
+
+            def reader():
+                while True:
+                    try:
+                        chunk = os.read(self.fd, 4096)
+                    except OSError:
+                        chunk = b''
+                    self._queue.put(chunk)
+                    if not chunk:
+                        return
+
+            threading.Thread(target=reader, daemon=True).start()
 
     def __call__(self, timeout):
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -138,9 +156,17 @@ class PlaybackControl:
             if len(self.buffer) > 4096:
                 raise ValueError('Playback control line exceeds 4096 bytes')
             wait = None if deadline is None else max(0, deadline - time.monotonic())
-            if not select([self.fd], [], [], wait)[0]:
-                return None
-            chunk = os.read(self.fd, 4096)
+            if self._queue is not None:
+                import queue
+
+                try:
+                    chunk = self._queue.get(timeout=wait)
+                except queue.Empty:
+                    return None
+            else:
+                if not select([self.fd], [], [], wait)[0]:
+                    return None
+                chunk = os.read(self.fd, 4096)
             self.eof = not chunk
             self.buffer.extend(chunk)
 

@@ -183,7 +183,7 @@ def save_memory(port, arguments):
     try:
         with tempfile.TemporaryDirectory(dir=output.parent, prefix='.psp2mem-') as directory:
             staged = Path(directory) / 'range.bin'
-            with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+            with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600), 'wb') as stream:
                 for address in range(begin, end, READ_SIZE):
                     stream.write(port.read(address, min(end - address, READ_SIZE)))
             if replace:
@@ -210,7 +210,7 @@ def load_memory(port, arguments):
             raise ValueError('Invalid load memory range')
     written = 0
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as source:
+        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)), 'rb') as source:
             metadata = os.fstat(source.fileno())
             if not stat.S_ISREG(metadata.st_mode) or not metadata.st_size:
                 raise ValueError('Expected a nonempty regular memory input file')

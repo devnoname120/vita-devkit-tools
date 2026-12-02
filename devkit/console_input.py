@@ -6,12 +6,11 @@ from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from secrets import randbits
 import sys
-import termios
 import time
-import tty
 
 from deci4p_client import MAX_PAYLOAD, Pipe
 from deci4p_host import PROTOCOL_TTYP, TTYP_ACK, TTYP_PACKET
+from host_compat import cbreak_terminal, msvcrt
 
 
 def u32(text):
@@ -28,13 +27,8 @@ def u32(text):
 def keyboard(source):
     if not source.isatty():
         raise ValueError('--keys requires a terminal on stdin')
-    fd = source.fileno()
-    saved = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd, termios.TCSANOW)
-        yield source
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    with cbreak_terminal(source) as terminal:
+        yield terminal
 
 
 def input_chunks(source, *, keys=False, lines=False):
@@ -53,6 +47,13 @@ def input_chunks(source, *, keys=False, lines=False):
         finally:
             decoded.detach()
         return
+    if keys and msvcrt is not None and source is sys.stdin.buffer:
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ('\x03', '\x1a'):
+                return
+            data = ('\r\n' if ch in ('\r', '\n') else '\x08' if ch == '\x7f' else ch).encode('utf-8')
+            yield data
     read = source.read1 if keys else source.readline
     while data := read(128 if keys else 256):
         if keys:

@@ -420,15 +420,20 @@ def serve_fiber(core, fiber, remote):
         remote.send(reply)
 
 
-def main():
+def main(argv=None):
+    import argparse
     from parse_core import Core, fiber_info
 
-    path, digest, selector = sys.argv[1:]
-    captured = Path(path).read_bytes()
-    if sha256(captured).hexdigest() != digest:
+    parser = argparse.ArgumentParser(description='Serve one saved Vita fiber to GDB over stdio.')
+    parser.add_argument('core', type=Path, help='saved .psp2dmp core dump')
+    parser.add_argument('sha256', help='expected SHA-256 hex digest of the core dump')
+    parser.add_argument('address', help='saved fiber address (hex or decimal)')
+    args = parser.parse_args(argv)
+    captured = args.core.read_bytes()
+    if sha256(captured).hexdigest() != args.sha256:
         raise ValueError('The saved dump changed after it was loaded')
     core = Core(captured)
-    address = int(selector, 0)
+    address = int(args.address, 0)
     rows = fiber_info(core.note('FIBER_INFO') or b'')
     fiber = next((row for row in rows if row['address'] == address), None)
     if fiber is None:

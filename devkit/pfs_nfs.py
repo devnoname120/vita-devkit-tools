@@ -238,8 +238,10 @@ class Export:
         permissions = stat.S_IMODE(mode) & (0o555 if self.read_only else 0o777)
         size = max(0, attrs.get('st_size', 0))
         identity = struct.unpack('>Q', handle[8:])[0]
+        uid = getattr(os, 'getuid', lambda: 0)()
+        gid = getattr(os, 'getgid', lambda: 0)()
         result = words(kind, permissions, attrs.get('st_nlink', 1),
-                       attrs.get('st_uid', os.getuid()), attrs.get('st_gid', os.getgid()))
+                       attrs.get('st_uid', uid), attrs.get('st_gid', gid))
         result += struct.pack('>QQIIQQ', size, attrs.get('st_blocks', (size + 511) // 512) * 512,
                               0, 0, 1, identity)
         for name in ('st_atime', 'st_mtime', 'st_ctime'):
@@ -283,7 +285,9 @@ class Export:
         return directory.rstrip('/') + '/' + name
 
     def setattrs(self, path, attrs):
-        if attrs.get('uid', os.getuid()) != os.getuid() or attrs.get('gid', os.getgid()) != os.getgid():
+        uid = getattr(os, 'getuid', lambda: 0)()
+        gid = getattr(os, 'getgid', lambda: 0)()
+        if attrs.get('uid', uid) != uid or attrs.get('gid', gid) != gid:
             raise OSError(errno.EPERM, 'RDRFP does not support changing ownership')
         if 'size' in attrs:
             if attrs['size'] > 0x7fffffffffffffff:
@@ -548,7 +552,7 @@ class Export:
                 auth.done()
             except InvalidXdr:
                 return words(xid, 1, 1, 1, 1)
-            if uid not in (0, os.getuid()):
+            if uid not in (0, getattr(os, 'getuid', lambda: 0)()):
                 return words(xid, 1, 1, 1, 2)
         elif flavor != 0 or (program == NFS and procedure != 0):
             return words(xid, 1, 1, 1, 5)

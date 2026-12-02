@@ -1,21 +1,24 @@
 """Track the Target Manager PFS mapping across local invocations."""
 from contextlib import contextmanager, suppress
-import fcntl
 import json
 import os
 from pathlib import Path
 import stat
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 
+from host_compat import current_uid, lock_file
 from pfs_mount import start_mount, unmount
 
 
 def runtime_directory():
-    uid = os.getuid()
-    path = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp') / f'psp2-pfs-{uid}'
+    uid = current_uid()
+    base = os.environ.get('XDG_RUNTIME_DIR') or (gettempdir() if os.name == 'nt' else '/tmp')
+    path = Path(base) / f'psp2-pfs-{uid}'
     path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+    if os.name != 'nt' and (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077):
+        raise ValueError(f'Expected a private PFS runtime directory at {path}')
+    if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f'Expected a private PFS runtime directory at {path}')
     return path
 
@@ -24,14 +27,14 @@ def runtime_directory():
 def map_state():
     directory = runtime_directory()
     with (directory / 'command.lock').open('a+b') as command:
-        fcntl.flock(command, fcntl.LOCK_EX)
+        lock_file(command)
         with (directory / 'mount.lock').open('a+b') as lease:
             yield directory / 'mount.json', lease
 
 
 def try_lease(lease):
     try:
-        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(lease, nonblocking=True)
     except BlockingIOError:
         return False
     return True

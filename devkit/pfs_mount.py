@@ -288,7 +288,8 @@ class Filesystem:
             mode |= stat.S_IXUSR
         return dict(st_mode=mode, st_size=info['size'], st_nlink=2 if is_directory else 1,
                     st_ino=info.get('file_id', 0), st_dev=info.get('device', 0),
-                    st_uid=os.getuid(), st_gid=os.getgid(), st_blksize=4096,
+                    st_uid=getattr(os, 'getuid', lambda: 0)(), st_gid=getattr(os, 'getgid', lambda: 0)(),
+                    st_blksize=4096,
                     st_blocks=(info['size'] + 511) // 512,
                     st_atime=unix_time(info['atime_us']), st_mtime=unix_time(info['mtime_us']),
                     st_ctime=unix_time(info['ctime_us']))
@@ -301,7 +302,7 @@ class Filesystem:
         if path == '/' and (self.root is None or self._device is None):
             mode = 0o500 if self.root is None else 0o700
             return dict(st_mode=stat.S_IFDIR | mode, st_size=0, st_nlink=2,
-                        st_uid=os.getuid(), st_gid=os.getgid())
+                        st_uid=getattr(os, 'getuid', lambda: 0)(), st_gid=getattr(os, 'getgid', lambda: 0)())
         native = self.remote(path)
         return self.attributes(self.request(self.device.stat, native))
 
@@ -497,6 +498,8 @@ def mount_fuse(filesystem, mountpoint, read_only):
 
 def mount(filesystem, mountpoint, read_only, backend='auto'):
     if backend == 'auto':
+        if sys.platform == 'win32':
+            raise ValueError('PFS filesystem mounting requires Linux (FUSE) or macOS (NFSv3)')
         backend = 'nfs' if sys.platform == 'darwin' else 'fuse'
     if backend == 'nfs':
         from pfs_nfs import mount_nfs

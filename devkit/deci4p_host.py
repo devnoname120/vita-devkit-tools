@@ -533,7 +533,7 @@ class DrfpServer:
         if flags & DRFP_O_WRITE and os.path.isdir(path):
             raise DrfpError(DRFP_ERROR_BASE | errno.EISDIR)
         host_mode = 0o666 if mode & 0x80 or not mode else 0o444
-        fd = os.open(path, os_flags, host_mode)
+        fd = os.open(path, os_flags | getattr(os, 'O_BINARY', 0), host_mode)
         handle = self.new_handle(self.files)
         self.files[handle] = (fd, bool(flags & DRFP_O_APPEND))
         return (f'{text!r} flags {flags:#x} = {handle}', 0,
@@ -683,7 +683,7 @@ class DrfpServer:
         path = self.host_path(text)
         # The request carries no exclusive or truncate bit: create the file if it
         # is missing and leave an existing one as it is.
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o666))
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o666))
         return f'{text!r}', 0, struct.pack('<I', 0) + drfp_stat(os.stat(path))
 
     @staticmethod
@@ -2933,7 +2933,10 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
             clients[client] = b''
         if sock in readable:
             readable.remove(sock)
-            data = sock.recv(0x10000)
+            try:
+                data = sock.recv(0x10000)
+            except ConnectionResetError:
+                data = b''
             if not data:
                 for client in clients:
                     client.close()
@@ -2972,7 +2975,8 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                         del clients[client]
                         return client  # The caller answers after the two native release ACKs.
                 elif words == ['prepare-session-release']:
-                    if data or not allow_control_release or local_peer_uid(client) != os.geteuid():
+                    from host_compat import same_local_user
+                    if data or not allow_control_release or not same_local_user(client, local_peer_uid):
                         reply = 'error session release requires an opted-in local registered host owned by this user'
                     elif release_busy():
                         reply = 'error the registered host still has another client or a pending operation'
@@ -3135,7 +3139,7 @@ def serve(args):
     event_path = getattr(args, 'events', None)
     event_output = event_path.open('x') if event_path else nullcontext()
     with (control or nullcontext()), event_output as events, open(args.log_dir / args.log_name, 'w') as log, \
-            open(args.log_dir / args.log_name.replace('deci4p', 'tty'), 'w') as tty_log:
+            open(args.log_dir / args.log_name.replace('deci4p', 'tty'), 'w', encoding='utf-8') as tty_log:
         args.tty_log = tty_log
         args.events_file = events
         if args.socket:

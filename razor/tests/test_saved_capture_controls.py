@@ -3981,7 +3981,10 @@ class SavedCaptureControlTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('elftools'), 'DWARF parsing requires pyelftools')
     def test_saved_wrapped_array_static_paths_follow_bounded_by_value_members(self):
-        from elftools.dwarf.structs import DWARFStructs
+        try:
+            from elftools.dwarf.structs import DWARFStructs
+        except ImportError:
+            self.skipTest('pyelftools is required for DWARF 5 struct test')
 
         structs = DWARFStructs(little_endian=True, dwarf_format=32, address_size=4, dwarf_version=4)
         unit = SimpleNamespace(header=SimpleNamespace(version=4), cu_offset=0, structs=structs)
@@ -7536,7 +7539,10 @@ class SavedCaptureControlTests(unittest.TestCase):
             def get_DIE_from_attribute(self, name):
                 return self._refs[name]
 
-        from elftools.dwarf.structs import DWARFStructs
+        try:
+            from elftools.dwarf.structs import DWARFStructs
+        except ImportError:
+            self.skipTest('pyelftools is required for DWARF 5 struct test')
         unit = SimpleNamespace(cu_offset=0, header=SimpleNamespace(version=5),
                                structs=DWARFStructs(little_endian=True, dwarf_format=32, address_size=4, dwarf_version=5))
         top = Die(0, 'DW_TAG_compile_unit', {'DW_AT_language': attr(0x002a)}, cu=unit)  # C++17

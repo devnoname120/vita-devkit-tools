@@ -18,8 +18,8 @@ import struct
 import subprocess
 import tempfile
 import sys
-import termios
-import tty
+
+from host_compat import O_BINARY, read_single_key
 
 from parse_core import (Core, Elf, SAVED_OBJECT_COLLECTIONS, THREAD_STATUS, Symbols,
                         decode, load_command, object_summary, saved_deadlocks, saved_device_owners,
@@ -1527,7 +1527,7 @@ class DumpView:
         at = start
         with tempfile.TemporaryDirectory(dir=output.parent, prefix='.psp2mem-') as scratch:
             staged = Path(scratch) / 'range.bin'
-            with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+            with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600), 'wb') as stream:
                 for segment in sorted(self.core.segments, key=lambda entry: entry.address):
                     stop = min(end, segment.address + len(segment.data))
                     if segment.address <= at < stop:
@@ -2314,14 +2314,7 @@ class DumpView:
             if rest:
                 raise ValueError('.pause takes no arguments')
             if sys.stdin.isatty():
-                fd = sys.stdin.fileno()
-                saved = termios.tcgetattr(fd)
-                try:
-                    tty.setcbreak(fd, termios.TCSANOW)
-                    self.show('Press a key to continue.', flush=True)
-                    reply = sys.stdin.read(1)
-                finally:
-                    termios.tcsetattr(fd, termios.TCSANOW, saved)
+                reply = read_single_key('Press a key to continue.', sys.stdout)
             else:
                 self.show('Press Enter to continue.', flush=True)
                 reply = sys.stdin.readline()
