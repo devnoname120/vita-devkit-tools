@@ -5067,8 +5067,10 @@ class DtraceRuntimeTests(unittest.TestCase):
             display_path = root / 'display.txt'
             snapshot_path = root / 'snapshot.txt'
             untouched_path = root / 'untouched.txt'
-            capture_cmd = f'cat {shlex.quote(str(display_path))} > {shlex.quote(str(snapshot_path))}'
-            touch_cmd = f'echo ran > {shlex.quote(str(untouched_path))}'
+            capture_cmd = (f'"{sys.executable}" -c "import shutil,sys;shutil.copyfile(sys.argv[1],sys.argv[2])"'
+                           f' "{display_path}" "{snapshot_path}" 0')
+            touch_cmd = (f'"{sys.executable}" -c "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text(\'ran\')"'
+                         f' "{untouched_path}" 0')
             formats = {1: b'before %d|', 2: capture_cmd.encode(), 3: b'exit 7', 4: b'|after'}
 
             def make_dt(override_formats=None):
@@ -5269,10 +5271,10 @@ class DtraceRuntimeTests(unittest.TestCase):
                                 (str(first_path), None),
                                 (str(second_path), None),
                                 (str(missing_path), os.strerror(errno.ENOENT)),
-                                (str(existing_dir), os.strerror(errno.EISDIR)),
+                                (str(existing_dir), os.strerror(errno.EACCES if os.name == 'nt' else errno.EISDIR)),
                                 ('', os.strerror(errno.ENOENT)),
                             ]
-                            if os.geteuid() != 0:
+                            if getattr(os, 'geteuid', lambda: 1)() != 0:
                                 steps.append((str(readonly_file), os.strerror(errno.EACCES)))
 
                             ctf = ActiveCtfFiles()

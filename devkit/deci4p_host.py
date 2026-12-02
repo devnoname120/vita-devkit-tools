@@ -62,6 +62,7 @@ from deci4p_wire import (CTRLP_BT_LINK_KEY_OFFSET, HEADER, HEADER_MAGIC, PACKET_
                          encode_packet)
 from error_names import describe, name as error_name
 from event_host import HostFileEvents
+from host_compat import local_socket, pread, pwrite
 from pamp_wire import PROTOCOL as PROTOCOL_PAMP, trace_notice, unpack_packet as unpack_pamp_packet
 from process_snapshot import PROCESS_LIST_REQUEST, parse_processes
 from title_lifecycle import (INSTALLED_APP_OPCODES, LIVE_AREA, MODULE_COMMANDS, SAVE_DATA, TITLE_ID, TOOLS,
@@ -551,7 +552,7 @@ class DrfpServer:
         handle, _, offset, length = struct.unpack_from('<IIQI', payload, 0x08)
         try:
             fd, _ = self.file(handle)
-            data = os.pread(fd, min(length, DRFP_READ_MAX), offset)
+            data = pread(fd, min(length, DRFP_READ_MAX), offset)
             result = 0
         except DrfpError as error:
             data, result = b'', error.code
@@ -579,7 +580,7 @@ class DrfpServer:
             if append:
                 written = os.write(fd, data)
             else:
-                written = os.pwrite(fd, data, offset)
+                written = pwrite(fd, data, offset)
             if written != len(data):
                 raise DrfpError(DRFP_ERROR_BASE | errno.ENOSPC)
         except DrfpError as error:
@@ -3084,7 +3085,7 @@ def listener_socket(path, backlog):
         os.unlink(path)
     except FileNotFoundError:
         pass
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock = local_socket()
     sock.bind(str(path))
     sock.listen(backlog)
     return sock

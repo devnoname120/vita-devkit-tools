@@ -71,6 +71,8 @@ import socket
 import sys
 from pathlib import Path
 
+from host_compat import local_socket
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0],
@@ -101,7 +103,7 @@ def main():
         return 0
 
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = local_socket()
         sock.connect(str(args.socket))
     except OSError as error:
         print(f'{args.socket}: {error}', file=sys.stderr)

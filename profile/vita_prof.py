@@ -37,6 +37,7 @@ from typing import NamedTuple
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'devkit'))
 from error_names import describe  # noqa: E402
+from host_compat import local_socket  # noqa: E402
 
 PROTOCOL_DTRACEP0 = 0x29000
 PIPE_FRAME = struct.Struct('<I')
@@ -366,7 +367,7 @@ class Dtracep:
     """One DTRACEP port through deci4p_host's pipe."""
 
     def __init__(self, path, protocol=PROTOCOL_DTRACEP0, verbose=False, on_notification=None):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock = local_socket()
         self.sock.connect(str(path))
         self.sock.sendall(f'pipe {protocol:#x}\n'.encode())
         line = b''

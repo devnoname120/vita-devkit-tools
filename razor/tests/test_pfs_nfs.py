@@ -5,7 +5,10 @@ enables the actual macOS kernel-client test. It never opens a DevKit link.
 """
 from contextlib import contextmanager
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 from pathlib import Path
 import socket
@@ -22,6 +25,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
 from app_data import RdrfpError, VITA_UNIX_EPOCH_US
+from host_compat import O_BINARY, current_gid, current_uid, pread, pwrite
 from pfs_mount import Filesystem, mount
 from pfs_nfs import (Export, InvalidXdr, MAX_RECORD, MOUNT, NFS, NfsServer, Xdr,
                      mount_command, mount_nfs, opaque, receive_record, words)
@@ -70,7 +74,7 @@ class LocalDevice:
         for bit, host in ((0x100, os.O_APPEND), (0x200, os.O_CREAT), (0x400, os.O_TRUNC), (0x800, os.O_EXCL)):
             if flags & bit:
                 access |= host
-        descriptor = os.open(self.path(native), access, mode)
+        descriptor = os.open(self.path(native), access | O_BINARY, mode)
         handle = self.next_handle
         self.next_handle += 1
         self.handles[handle] = descriptor
@@ -80,11 +84,11 @@ class LocalDevice:
         os.close(self.handles.pop(handle))
 
     def read(self, handle, offset, size):
-        return os.pread(self.handles[handle], size, offset)
+        return pread(self.handles[handle], size, offset)
 
     def write(self, handle, offset, data):
         self.write_calls += 1
-        return os.pwrite(self.handles[handle], data, offset)
+        return pwrite(self.handles[handle], data, offset)
 
     def truncate(self, native, size):
         os.truncate(self.path(native), size)
@@ -164,7 +168,7 @@ def running_server(filesystem, read_only=False):
 
 
 def call_packet(procedure, arguments=b'', *, xid=1, program=NFS, version=3):
-    credential = words(1) + opaque('localhost') + words(os.getuid(), os.getgid(), 0)
+    credential = words(1) + opaque('localhost') + words(current_uid(), current_gid(), 0)
     return words(xid, 0, 2, program, version, procedure, 1) + opaque(credential) + words(0, 0) + arguments
 
 
@@ -318,7 +322,7 @@ class NfsTests(unittest.TestCase):
             self.assertEqual(result(export, 2, opaque(child) + sattr(size=2) + words(1) + guard).uint(), 0)
             self.assertEqual(result(export, 2, opaque(child) + sattr(size=7) + words(1, 0, 0)).uint(), 10002)
             self.assertEqual((root / 'new').stat().st_size, 2)
-            self.assertEqual(result(export, 2, opaque(child) + sattr(uid=os.getuid() + 1) + words(0)).uint(), 1)
+            self.assertEqual(result(export, 2, opaque(child) + sattr(uid=current_uid() + 1) + words(0)).uint(), 1)
             self.assertEqual(result(export, 12, opaque(parent) + opaque('new')).uint(), 0)
             self.assertEqual(result(export, 1, opaque(child)).uint(), 70)
             self.assertEqual(result(export, 9, opaque(parent) + opaque('dir') + sattr(mode=0o700)).uint(), 0)
@@ -410,9 +414,10 @@ class NfsTests(unittest.TestCase):
         with patch('pfs_mount.sys.platform', 'darwin'), patch('pfs_nfs.mount_nfs') as native:
             mount(filesystem, '/tmp/mount', True)
             native.assert_called_once_with(filesystem, '/tmp/mount', True)
-        command = mount_command(30000, Path('/tmp/a b'), True, 'darwin')
+        target = Path('/tmp/a b')
+        command = mount_command(30000, target, True, 'darwin')
         self.assertEqual(command[0], '/sbin/mount_nfs')
-        self.assertEqual(command[-2:], ['127.0.0.1:/', '/tmp/a b'])
+        self.assertEqual(command[-2:], ['127.0.0.1:/', str(target)])
         self.assertIn('mountport=30000', command[2])
         self.assertIn('locallocks', command[2])
         self.assertTrue(command[2].endswith(',ro'))

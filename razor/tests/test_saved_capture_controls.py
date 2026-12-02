@@ -1888,11 +1888,14 @@ class SavedCaptureControlTests(unittest.TestCase):
             make_carrier.assert_called_once_with(view.core, saved_module, carrier)
             for call in gdb.call_args_list:
                 commands = call.args[0][4::2]
-                peer, = [command for command in commands if f'"{peer_elf}"' in command]
-                self.assertTrue(peer.startswith(f'add-symbol-file "{peer_elf}" -s .text {mapped:#x}'), peer)
-                self.assertLess(commands.index(f'file "{user_elf}"'),
-                                commands.index(f'add-symbol-file "{carrier}"'))
-                self.assertLess(commands.index(f'add-symbol-file "{carrier}"'),
+                quoted_peer = json.dumps(str(peer_elf), ensure_ascii=False)
+                quoted_user = json.dumps(str(user_elf), ensure_ascii=False)
+                quoted_carrier = json.dumps(str(carrier), ensure_ascii=False)
+                peer, = [command for command in commands if quoted_peer in command]
+                self.assertTrue(peer.startswith(f'add-symbol-file {quoted_peer} -s .text {mapped:#x}'), peer)
+                self.assertLess(commands.index(f'file {quoted_user}'),
+                                commands.index(f'add-symbol-file {quoted_carrier}'))
+                self.assertLess(commands.index(f'add-symbol-file {quoted_carrier}'),
                                 commands.index(f'core-file {view.gdb_path}'))
 
     @unittest.skipUnless(find_spec('capstone'), 'structured disassembly uses Capstone')
@@ -3781,7 +3784,7 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertIsNone(state['sdk_bind_anonymous_static']())
 
     def test_saved_static_pointer_query_requires_slot_and_complete_referent(self):
-        elf = Path('/symbols/loaded.elf')
+        elf = Path('/symbols/loaded.elf').resolve()
         slot, base = 0x81002000, 0x89003000
         leaf = ('struct', 4, (('word', 0),))
         fields = {('->', 'item'): (12, leaf, 'scope::__unnamed_type_2', ())}
@@ -4323,13 +4326,14 @@ class SavedCaptureControlTests(unittest.TestCase):
             dict(uid=0xfffffff0, name='α🎮', load_address=0x81000004, span_size=0x70),
             dict(uid=10, name='empty', load_address=0xffffffffffffffff, span_size=1),
         ]}
-        view.module_symbols[0xfffffff0] = Path('/tmp/fixture.elf')
+        fixture_elf = Path('/tmp/fixture.elf')
+        view.module_symbols[0xfffffff0] = fixture_elf
         view.run('module list --sdk-text', Path('.'))
         view.run('module list', Path('.'))
         self.assertEqual(output.getvalue(),
                          'No core file loaded.\n'
                          '# ID         Name  Load Address       Size       Symbols\n'
-                         '0 4294967280 α🎮   0x0000000081000004 0x00000070 /tmp/fixture.elf\n'
+                         f'0 4294967280 α🎮   0x0000000081000004 0x00000070 {fixture_elf}\n'
                          '1 10         empty 0xFFFFFFFFFFFFFFFF 0x00000001 \n'
                          '0: 0xfffffff0 α🎮 0x81000004\n'
                          '1: 0x0000000a empty 0xffffffffffffffff\n')

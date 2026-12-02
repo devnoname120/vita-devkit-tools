@@ -107,7 +107,8 @@ def launch_only(args):
             try:
                 # Finish the managed launch reply before honoring Ctrl+C so
                 # cancellation can identify and stop only this title.
-                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                blocked = (signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                           if hasattr(signal, 'pthread_sigmask') else None)
                 try:
                     report = target_request(socket, *launch_arguments(args))
                     launched_pid = report.get('pid')
@@ -115,7 +116,8 @@ def launch_only(args):
                         raise ValueError('LOADP did not report a valid user process ID')
                     pid = launched_pid
                 finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                    if blocked is not None:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
                 print(f'Loaded PID {pid:#x} from {args.program}', flush=True)
                 for line in events:
                     event = json.loads(line)

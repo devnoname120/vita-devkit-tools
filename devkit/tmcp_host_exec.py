@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shlex
 import struct
@@ -135,9 +136,13 @@ def resolve_tmcp_path(raw_path: str, host0_root: Path, *, allow_root: bool = Fal
     root = Path(host0_root).resolve()
     normalized = raw_path.replace('\\', '/')
     relative = False
+    abs_root = Path('/')
     if normalized[:6].lower() == 'host0:':
         relative = True
         remainder = normalized[6:].lstrip('/')
+    elif len(normalized) >= 3 and normalized[0].isalpha() and normalized[1:3] == ':/':
+        abs_root = Path(normalized[:3])
+        remainder = normalized[3:].lstrip('/')
     elif not normalized.startswith('/'):
         relative = True
         remainder = normalized
@@ -176,11 +181,11 @@ def resolve_tmcp_path(raw_path: str, host0_root: Path, *, allow_root: bool = Fal
             parts.pop()
         else:
             parts.append(part)
-            if not entered_root and Path('/').joinpath(*parts).resolve(strict=False).is_relative_to(root):
+            if not entered_root and abs_root.joinpath(*parts).resolve(strict=False).is_relative_to(root):
                 entered_root = True
     if not parts and not allow_root:
         raise ValueError('TMCP executable path cannot be the filesystem root')
-    resolved = Path('/').joinpath(*parts).resolve(strict=False)
+    resolved = abs_root.joinpath(*parts).resolve(strict=False)
     if has_parent and entered_root and not resolved.is_relative_to(root):
         raise ValueError('TMCP path traversal escapes above host0: root')
     return resolved
@@ -267,15 +272,23 @@ class TmcpServer:
             self.send(encode_create_reply(tag, TMCP_ERR_DISABLED, 0, 0))
             return
 
+        popen_kwargs = dict(
+            cwd=str(resolved_cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if flags & TMCP_FLAG_DETACHED:
+            if os.name == 'nt':
+                popen_kwargs['creationflags'] = (
+                    getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                    | getattr(subprocess, 'DETACHED_PROCESS', 0)
+                )
+            else:
+                popen_kwargs['start_new_session'] = True
+
         try:
-            proc = subprocess.Popen(
-                [str(resolved_exe), *argv],
-                cwd=str(resolved_cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=bool(flags & TMCP_FLAG_DETACHED),
-            )
+            proc = subprocess.Popen([str(resolved_exe), *argv], **popen_kwargs)
         except OSError as error:
             host_error = (error.errno or 1) & 0xFFFFFFFF
             self.note(f'TMCP tag {tag:#06x} spawn failed for {resolved_exe}: {error}')

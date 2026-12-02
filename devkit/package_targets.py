@@ -12,7 +12,12 @@ from tm_targets import TargetRegistry, select_target_list
 
 def map_package(operand, host0):
     root = Path(host0).expanduser().resolve(strict=True)
-    source = Path(operand).expanduser().resolve(strict=True)
+    try:
+        source = Path(operand).expanduser().resolve(strict=True)
+    except OSError as error:
+        if getattr(error, 'winerror', None) == 123:
+            raise FileNotFoundError(operand) from error
+        raise
     if not root.is_dir() or not source.is_file() or not source.is_relative_to(root):
         raise ValueError(f'Expected one package file under the served host0 root {root}')
     return root, source, 'host0:/' + source.relative_to(root).as_posix()

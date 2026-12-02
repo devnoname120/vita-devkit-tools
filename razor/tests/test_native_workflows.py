@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -286,12 +287,12 @@ class NativeWorkflows(unittest.TestCase):
 
             def __enter__(self):
                 # Only the manual stop socket should become readable while waiting.
-                self.sock, self.write_fd = os.pipe()
+                self.sock, self.write_sock = socket.socketpair()
                 return self
 
             def __exit__(self, *_args):
-                os.close(self.sock)
-                os.close(self.write_fd)
+                self.sock.close()
+                self.write_sock.close()
 
             def send(self, payload):
                 self.command, self.sequence, _, _ = HEADER.unpack_from(payload)

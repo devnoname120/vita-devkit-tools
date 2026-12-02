@@ -22,6 +22,7 @@ from pathlib import Path
 from devkit_console import HEADER, HEADER_MAGIC, UsbLink, dcmp, packets, png_bytes
 from deci4p_wire import PACKET_MAX
 from error_names import describe
+from host_compat import local_socket
 
 PROTOCOL_VCP = 0x2B000
 NODE_PC = 0x4000
@@ -85,7 +86,7 @@ class SocketVcp:
     """VCP through deci4p_host.py's control socket: length-prefixed frames over a pipe."""
 
     def __init__(self, path, timeout):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock = local_socket()
         self.sock.settimeout(timeout)
         self.sock.connect(str(path))
         self.sock.sendall(b'pipe 0x2b000\n')

@@ -3,11 +3,17 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import socket
-from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
+from socketserver import StreamRequestHandler
 from tempfile import TemporaryDirectory
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 from threading import Event, Thread
 import subprocess
 import struct
@@ -22,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
 from dbgp import DBGP, PROCESS, PROCESS_SUSPENDED, REPLY, REQUEST, SDK_REGISTER_NAMES, SYSTEM, THREAD, lifecycle_notice
 from dbgp_objects import PROCESS_INFO, STOP_THREAD_INFO, STOP_THREADS
 from deci4p_host import PROTOCOL_TTYP, TTYP_ACK, TTYP_PACKET, loadp_command
+from host_compat import ThreadingUnixStreamServer, runtime_temp_dir
 from launch_console import OwnedProcess, RunEvents, main as launch_main, managed_command
 from loading_progress import ColdLoadingReport
 from managed_target import legacy_target, managed_target
@@ -242,7 +249,7 @@ class Handler(StreamRequestHandler):
 
 @contextmanager
 def fixture(expected_input=None, after=AFTER, *, disconnect=False, debug=None, release=False):
-    with TemporaryDirectory(dir='/tmp') as directory:
+    with TemporaryDirectory(dir=runtime_temp_dir()) as directory:
         root = Path(directory)
         sock = root / 'sock'
         with RunHost(sock, expected_input, after, disconnect=disconnect, debug=debug, release=release) as host:
@@ -872,7 +879,7 @@ class LaunchConsoleTests(unittest.TestCase):
             self.assertFalse(host.errors)
 
     def test_rejects_invalid_thread_overrides_before_opening_the_owner(self):
-        with TemporaryDirectory(dir='/tmp') as temp:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp:
             exe = [sys.executable, '-B', str(RUNNER), str(Path(temp) / 'unused.sock')]
             cases = [('--priority', '63', 'host0:/fixture.self', b'priority must be in 64..191'),
                      ('--stack-size', '0x100001', 'host0:/fixture.self', b'stack size must be in'),
@@ -896,7 +903,7 @@ class LaunchConsoleTests(unittest.TestCase):
             self.assertIn(b'under the active host0 root', result.stderr)
             self.assertIsNone(host.command_args)
 
-            selected = root / 'new root '
+            selected = root / ('new root' if os.name == 'nt' else 'new root ')
             executable = selected / 'app' / 'some game.self'
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b'fixture')
@@ -1125,6 +1132,7 @@ if Path(sys.argv[0]).name == 'console_input.py':
             self.assertFalse(host.input_pipe.is_set())
             self.assertFalse(host.errors)
 
+    @unittest.skipIf(pty is None or termios is None, 'requires POSIX pty and termios')
     def test_key_input_arrives_before_exit_and_restores_terminal(self):
         expected = b'x\x08\r\n'
         with fixture(expected) as (_, host, exe):

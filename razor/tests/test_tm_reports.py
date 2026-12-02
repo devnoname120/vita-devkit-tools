@@ -24,6 +24,7 @@ from test_process_snapshot import STOCK_REPLY
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
 from app_data import (CLOSEDIR, DEVICE, DEVICES, FILE_STAT, OPENDIR, RDRFP, READDIR, REQUEST, STAT,
                       RdrfpError, VITA_UNIX_EPOCH_US)
+from host_compat import local_socket, runtime_temp_dir
 from psp2ctrl_args import split_sdk_args
 from process_snapshot import PROCESS_LIST_REQUEST, format_process_table, parse_processes
 from psp2ctrl_fs_text import byte_size
@@ -145,7 +146,7 @@ class TargetReportsTests(unittest.TestCase):
     def test_pfs_prompt_retries_unmount_and_releases_before_closing(self):
         with TemporaryDirectory() as folder:
             mountpoint = Path(folder).resolve()
-            socket = '/tmp/pfs-owner.sock'
+            socket = str(Path('/tmp/pfs-owner.sock'))
             process = Mock()
             process.poll.return_value = None
             commands = f'map "{mountpoint}"\nunmap\nunmap\nmap "{mountpoint}"\n'
@@ -162,7 +163,7 @@ class TargetReportsTests(unittest.TestCase):
                 self.assertIn('mount busy', errors.getvalue())
 
     def test_controller_stream_routes_stock_filters_and_keeps_binary_out_of_the_prompt(self):
-        socket_path = '/tmp/controller-owner.sock'
+        socket_path = str(Path('/tmp/controller-owner.sock'))
         with (patch('controller_capture.main') as controller, redirect_stderr(StringIO()) as errors,
               redirect_stdout(StringIO()) as output):
             self.assertEqual(main(['--socket', socket_path, 'recordex', 'TOUCH', 'filter=19', 'FILTER=999']), 0)
@@ -278,7 +279,7 @@ class TargetReportsTests(unittest.TestCase):
     def test_stock_relay_logging_commands_control_the_existing_packet_log(self):
         from tm_relay import RelayServer, serve_cp_control
 
-        with TemporaryDirectory(dir='/tmp') as folder, RelayServer(('127.0.0.1', 0)) as relay:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as folder, RelayServer(('127.0.0.1', 0)) as relay:
             root = Path(folder).resolve()
             socket = root / 'relay.sock'
             first, second, capture = (root / name for name in ('first file.pcap', 'second.pcap', 'capture.pcap'))
@@ -527,7 +528,7 @@ class TargetReportsTests(unittest.TestCase):
                         commands.append(stream.readline())
                         client.sendall(b'ok session-release complete\n')
 
-        with TemporaryDirectory(dir='/tmp') as folder, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as folder, local_socket() as listener:
             root = Path(folder).resolve()
             registry = TargetRegistry(root / 'targets.sqlite3')
             registry.register([dict(hardware_id=identity, name='Fixture Kit', host='fixture.invalid', port=8540, unit=1)])
@@ -617,10 +618,11 @@ class TargetReportsTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count('tm-reports> '), 6)
         self.assertIn('Unknown command', errors.getvalue())
         self.assertIn('Invalid arguments', errors.getvalue())
+        sock = str(Path('/tmp/test.sock'))
         self.assertEqual([call.args[0][2:] for call in execute.call_args_list],
-                         [['/tmp/test.sock', '--pobjects-yaml=name with spaces'],
-                          ['/tmp/test.sock', '--all-threads', '--sdk-table'],
-                          ['/tmp/test.sock', '--sdk-text', '--breakpoints=19']])
+                         [[sock, '--pobjects-yaml=name with spaces'],
+                          [sock, '--all-threads', '--sdk-table'],
+                          [sock, '--sdk-text', '--breakpoints=19']])
 
     def test_sdk_quoting_preserves_windows_operand_and_first_argument_rules(self):
         self.assertEqual(split_sdk_args(' "/LS" "ux0:/folder with spaces" "" '),
@@ -659,7 +661,7 @@ class TargetReportsTests(unittest.TestCase):
                     self.assertEqual(wire.read(1), b'')
 
         commands = 'ipconfig\n/IpCoNfIg:0X6\nnetstat extra\nnetstat\nipconfig bogus\nNETSTAT\n'
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp) / 'reports.sock'
             listener.bind(str(path))
             listener.settimeout(5)
@@ -692,7 +694,7 @@ class TargetReportsTests(unittest.TestCase):
 
         refusal = dict(success=False, done=True, loadp_result=0, dcmp_status=0x109, tool_result=0x80106b22,
                        message='Invalid savedata format.')
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp).resolve()
             owner, root = path / 'owner.sock', path / 'served root'
             root.mkdir()
@@ -835,7 +837,7 @@ class TargetReportsTests(unittest.TestCase):
                     peer.sendall(struct.pack('<I', len(reply)) + reply)
                     self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             owner = Path(temp) / 'owner.sock'
             listener.bind(str(owner))
             listener.listen()
@@ -880,7 +882,7 @@ class TargetReportsTests(unittest.TestCase):
                     peer.sendall(struct.pack('<I', len(reply)) + reply)
                     self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             owner = Path(temp) / 'owner.sock'
             listener.bind(str(owner))
             listener.listen()
@@ -925,7 +927,7 @@ class TargetReportsTests(unittest.TestCase):
                     self.assertEqual(wire.read(1), b'')
 
         profile = sdk_emulation_yaml(parameters)
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path, output, refused = root / 'reports.sock', root / 'Profile with spaces.yaml', root / 'refused.yaml'
             output.write_text('old output' * 600)
@@ -969,7 +971,7 @@ class TargetReportsTests(unittest.TestCase):
                     client.sendall(struct.pack('<I', len(reply)) + reply)
                     self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path, profile, invalid = root / 'owner.sock', root / 'WLAN fixture 2', root / 'invalid.yaml'
             profile.write_text('stock profile fixture')
@@ -1058,7 +1060,7 @@ SWINFO
         identities = ['a' * 32, 'b' * 32, 'c' * 32, 'd' * 32]
         names = ['Default', 'Kit Game', 'Kit Tools', 'Without Owner']
         devices = [dict(name='ux0:', free_bytes=17)]
-        with TemporaryDirectory(dir='/tmp') as sandbox:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as sandbox:
             directory = Path(sandbox).resolve()
             registry = directory / 'targets.sqlite3'
             TargetRegistry(registry).register([dict(hardware_id=identity, name=name, host='invalid.test',
@@ -1243,7 +1245,7 @@ SWINFO
                         reply(RMDIR, encode_string(base + '/empty Alpha'))
                     self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path, source, output = root / 'reports.sock', root / 'input α.bin', root / 'output β.bin'
             source.write_bytes(data)
@@ -1365,7 +1367,7 @@ SWINFO
                         client.sendall(struct.pack('<I', len(reply)) + reply)
 
         commands = f'devices\n"/LS" "{folder}"\nstat\nunknown-command\nKiLl\nstat "{file_path}"\n'
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp) / 'reports.sock'
             listener.bind(str(path))
             listener.settimeout(5)
@@ -1408,10 +1410,12 @@ SWINFO
                   redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err,
                   patch('deci4p_client.Pipe'), patch('app_data.AppData', return_value=device),
                   patch('tm_reports.registered_cp', return_value=nullcontext((link, 9)))):
-                time.tzset()
+                if hasattr(time, 'tzset'):
+                    time.tzset()
                 self.assertEqual(main(['--socket', '/tmp/test.sock', '--sdk-quoting', '--sdk-fs-text', 'interactive']), 0)
         finally:
-            time.tzset()
+            if hasattr(time, 'tzset'):
+                time.tzset()
         self.assertEqual(out.getvalue().replace('tm-reports> ', ''),
                          'Target     Device       Used     Free     \n'
                          'Fixture 😀 ux0:         4.78 GB  2.67 GB  \n'
@@ -1642,7 +1646,7 @@ SWINFO
         commands = (f'psuspend "fixture app" {FIXTURE_CPID.upper()}\n'
                     'presume 000072\nKiLl "FIXTURE APP"\npsuspend missing\npresume missing\n'
                     'pkill 0o72\npresume duplicate\npsuspend 72 "*"\npresume 0x48\n')
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp) / 'process.sock'
             listener.bind(str(path))
             listener.listen()
@@ -1691,7 +1695,7 @@ SWINFO
                     f'spawn-app {title} {FIXTURE_CPID.upper()}\n'
                     f'kill-app 0x82bee\nkill-app {title} @\n'
                     f'/KILL-APP {title} "Fixture kit"\nkill-app {title}\n')
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             owner, registry = root / 'owner.sock', root / 'targets.sqlite3'
             TargetRegistry(registry).register([dict(name='Fixture kit', hardware_id=FIXTURE_CPID,
@@ -1738,7 +1742,7 @@ SWINFO
 
     def test_interactive_heapdump_routes_stock_modes_and_uses_the_owned_process(self):
         socket_path = Path('/tmp/heap-owner.sock')
-        source = Path('/fixture/saved core.psp2dmp')
+        source = Path('/fixture/saved core.psp2dmp').resolve()
         lines = (f'heap -c "{source}"\nheapdump ChEcK -C "{source}" 81002000\n'
                  'heapdump View -P 00065537 810020ab\n'
                  'heapdump -p "Fixture App" 0x81003000\n'
@@ -1770,18 +1774,19 @@ SWINFO
         self.assertIn('Select an existing control socket', errors.getvalue())
 
     def test_heapdump_forwarding_preserves_zero_and_plus_prefixed_hex_for_both_sources(self):
-        source = '/fixture/saved.psp2dmp'
+        source = str(Path('/fixture/saved.psp2dmp').resolve())
+        owner_sock = str(Path('/fixture/owner.sock'))
         cases = [('0', '0x0'), ('-0', '0x0'), ('+0x0', '0x0'),
                  ('+810ff2d8', '0x810ff2d8'), ('+0x810ff2d8', '0x810ff2d8')]
         with patch('tm_reports.subprocess.run') as run:
             run.return_value.returncode = 0
             for operand, _ in cases:
                 self.assertEqual(main(['heapdump', 'check', '-c', source, operand]), 0)
-                self.assertEqual(main(['--socket', '/fixture/owner.sock', 'heapdump', 'check', '-p', '42', operand]), 0)
+                self.assertEqual(main(['--socket', owner_sock, 'heapdump', 'check', '-p', '42', operand]), 0)
         self.assertEqual([call.args[0][3:] for call in run.call_args_list],
                          [command for _, expected in cases for command in (
                              ['--heap=' + expected, '--heap-sdk-text', 'check', '--', source],
-                             ['/fixture/owner.sock', '0x2a', '--sdk-text', 'check', '--mspace', expected])])
+                             [owner_sock, '0x2a', '--sdk-text', 'check', '--mspace', expected])])
 
     def test_interactive_console_releases_only_its_subscription_and_resumes_the_prompt(self):
         def event(port, text):
@@ -1812,7 +1817,7 @@ SWINFO
                 send(peer, kernel)
                 self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path, log = root / 'console.sock', root / 'stdout.txt'
             listener.bind(str(path))
@@ -1856,7 +1861,7 @@ SWINFO
             self.assertIn(b'Invalid number of arguments', error)
 
     def test_interactive_default_reads_only_the_saved_current_default(self):
-        with TemporaryDirectory(dir='/tmp') as temp:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp:
             path = Path(temp) / 'targets.sqlite3'
             registry = TargetRegistry(path)
             registry.register([dict(name='Fixture alias', hardware_id='b' * 32,
@@ -2044,7 +2049,7 @@ SWINFO
             ('threadlist "fixture kit"', ('--all-threads', '--sdk-table')),
             ('plist', ('--table',)),
         ]
-        with TemporaryDirectory(dir='/tmp') as temp:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp:
             root = Path(temp)
             owner = root / 'owner.sock'
             registry = TargetRegistry(root / 'targets.sqlite3')
@@ -2080,7 +2085,7 @@ SWINFO
 
     def test_interactive_list_keeps_registration_order_and_reads_only_supplied_owners(self):
         identities = [letter * 32 for letter in 'fba']
-        with TemporaryDirectory(dir='/tmp') as temp:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp:
             root = Path(temp).resolve()
             registry = TargetRegistry(root / 'targets.sqlite3')
             registry.register([dict(name=name, hardware_id=identity, host=host, port=8540, unit=1)
@@ -2261,7 +2266,7 @@ SWINFO
         self.assertIn('has not announced protocol 0xffffffff', err.getvalue())
 
     def test_interactive_file_settings_use_utf8_and_keep_the_single_socket_as_default(self):
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp).resolve()
             path = root / 'owner.sock'
             name = 'Stage α '
@@ -2295,7 +2300,7 @@ SWINFO
     def test_file_settings_select_only_supplied_owners_and_stop_on_first_failed_update(self):
         identities = ['a' * 32, 'b' * 32, 'c' * 32, 'd' * 32]
         names = ['Default', 'Kit Game', 'Kit Tools', 'Kit Other']
-        paths = [Path('/fixture/stage-' + str(index)) for index in range(3)]
+        paths = [Path('/fixture/stage-' + str(index)).resolve() for index in range(3)]
         records = [dict(hardware_id=identity, name=name, is_default=index == 0)
                    for index, (identity, name) in enumerate(zip(identities, names))]
         options = [word for path in reversed(paths) for word in ('--target-socket', str(path))]
@@ -2426,7 +2431,7 @@ SWINFO
 
     def test_interactive_packages_prepare_each_owned_root_and_keep_quiet_completion(self):
         first, second = 'a' * 32, 'b' * 32
-        owners = {first: Path('/fixture/package-default'), second: Path('/fixture/package-peer')}
+        owners = {first: Path('/fixture/package-default').resolve(), second: Path('/fixture/package-peer').resolve()}
         targets = [dict(hardware_id=first, name='Default', is_default=True),
                    dict(hardware_id=second, name='Peer', is_default=False),
                    dict(hardware_id='c' * 32, name='Unowned', is_default=False)]
@@ -2662,7 +2667,7 @@ SWINFO
                         reply(peer, struct.pack('<II', 0x11, 0))
                     self.assertEqual(wire.read(1), b'')
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path = root / 'screen.sock'
             listener.bind(str(path))
@@ -2705,7 +2710,7 @@ SWINFO
                 self.assertEqual(stream.read(size), PROCESS_LIST_REQUEST)
                 conn.sendall(struct.pack('<I', len(STOCK_REPLY)) + STOCK_REPLY)
 
-        with TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp) / 'reports.sock'
             listener.bind(str(path))
             listener.settimeout(5)
@@ -2724,7 +2729,7 @@ SWINFO
             self.assertEqual(main(['--socket', '/tmp/test.sock', '/FsInFo']), 0)
             command, = execute.call_args.args
             self.assertEqual(Path(command[1]).name, 'app_data.py')
-            self.assertEqual(command[2:], ['/tmp/test.sock', 'options', '--sdk-text'])
+            self.assertEqual(command[2:], [str(Path('/tmp/test.sock')), 'options', '--sdk-text'])
             with redirect_stderr(StringIO()):
                 self.assertEqual(main(['--socket', '/tmp/test.sock', 'fsinfo', '--unsafe-extra']), 255)
             execute.assert_called_once()
@@ -2782,7 +2787,7 @@ SWINFO
                     tcp.sendall(unit_packet(family, command + 1, metadata['unit'], request_tag, response))
                 self.assertEqual(tcp.recv(1), b'')
 
-        with (TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as control,
+        with (TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as control,
               socket.socket(socket.AF_INET) as cp, patch.dict(os.environ, {'XDG_CONFIG_HOME': temp})):
             path = Path(temp) / 'setting.sock'
             control.bind(str(path))
@@ -3000,7 +3005,7 @@ SWINFO
     def test_hostexec_cli_and_interactive_prompt_match_stock_output_and_exit_codes(self):
         from tm_relay import RelayServer, serve_cp_control
 
-        with TemporaryDirectory(dir='/tmp') as folder:
+        with TemporaryDirectory(dir=runtime_temp_dir()) as folder:
             root = Path(folder).resolve()
             registry_path = root / 'targets.sqlite3'
             relay_socket = root / 'relay.sock'
@@ -3028,7 +3033,7 @@ SWINFO
                         client.sendall(reply.encode('utf-8'))
 
             stop = threading.Event() if 'threading' in globals() else __import__('threading').Event()
-            with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+            with (local_socket() as listener,
                   RelayServer(('127.0.0.1', 0), registry=registry_path) as relay,
                   serve_cp_control(relay, relay_socket)):
                 listener.bind(str(host_socket))

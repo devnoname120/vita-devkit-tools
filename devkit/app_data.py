@@ -681,7 +681,7 @@ def remove_files(device, source, *, recursive=False, on_remove=None):
 def copy_file_tree(device, source, destination, *, recursive=False, replace=False, on_copy=None, stock_order=False):
     def is_device_path(path):
         prefix, colon, _ = path.partition(':')
-        return bool(colon and prefix and '/' not in prefix and '\\' not in prefix)
+        return bool(colon and len(prefix) > 1 and '/' not in prefix and '\\' not in prefix)
 
     reverse = is_device_path(source)
     if reverse == is_device_path(destination):

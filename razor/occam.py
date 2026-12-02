@@ -277,8 +277,12 @@ def signed(value):
 def write_sqlite(tables, path, ddl=None):
     # Build the DB off-path so an invalid input cannot leave a partial export.
     # link() publishes it exclusively on the same filesystem.
-    with NamedTemporaryFile(dir=path.parent, prefix='.occam-', suffix='.sqlite') as work:
-        with closing(sqlite3.connect(work.name)) as db, db:
+    # Close temporary files before sqlite3.connect() / os.link() for Windows compatibility.
+    work_file = NamedTemporaryFile(dir=path.parent, prefix='.occam-', suffix='.sqlite', delete=False)
+    work_path = Path(work_file.name)
+    work_file.close()
+    try:
+        with closing(sqlite3.connect(work_path)) as db, db:
             created = set()
             for table, rows in tables.items():
                 types = list(columns(table))
@@ -301,24 +305,30 @@ def write_sqlite(tables, path, ddl=None):
                            for header in tables.get(table, ())), None)
             write_views(db, created, schema)
         if ddl is None:
-            os.link(work.name, path)
+            os.link(work_path, path)
             return
-        with NamedTemporaryFile(dir=ddl.parent, prefix='.occam-', suffix='.sql', mode='w', encoding='utf-8') as script:
-            with closing(sqlite3.connect(work.name)) as db:
+        script_file = NamedTemporaryFile(dir=ddl.parent, prefix='.occam-', suffix='.sql',
+                                         mode='w', encoding='utf-8', delete=False)
+        script_path = Path(script_file.name)
+        try:
+            with script_file, closing(sqlite3.connect(work_path)) as db:
                 for statement in db.iterdump():
-                    script.write(statement + '\n')
-            script.flush()
-            os.link(work.name, path)
+                    script_file.write(statement + '\n')
+            os.link(work_path, path)
             try:
-                os.link(script.name, ddl)
+                os.link(script_path, ddl)
             except OSError:
                 # Roll back our database if publishing the companion file fails.
                 try:
-                    if path.samefile(work.name):
+                    if path.samefile(work_path):
                         path.unlink()
                 except FileNotFoundError:
                     pass
                 raise
+        finally:
+            script_path.unlink(missing_ok=True)
+    finally:
+        work_path.unlink(missing_ok=True)
 
 
 def write_schema(output):

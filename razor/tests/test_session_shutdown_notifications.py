@@ -14,6 +14,7 @@ def shell_function(source, name):
     return source[start:source.index('\n}\n', start) + 2]
 
 
+@unittest.skipIf(os.name == 'nt', 'session.sh is a POSIX bash script')
 class SessionShutdownNotificationTests(unittest.TestCase):
     def simulate(self, entry='off', *, probe='state off', graceful=0, fallback=0, bad_output=False):
         source = SESSION.read_text()

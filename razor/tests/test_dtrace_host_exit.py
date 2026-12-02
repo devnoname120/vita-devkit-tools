@@ -228,7 +228,8 @@ class DtraceHostExitTests(unittest.TestCase):
             program.write_bytes(Dof().image())
             text_out = root / 'display.txt'
             marker = root / 'flushed.txt'
-            cmd = f'cat {shlex.quote(str(text_out))} > {shlex.quote(str(marker))}'
+            cmd = (f'"{sys.executable}" -c "import shutil,sys;shutil.copyfile(sys.argv[1],sys.argv[2])"'
+                   f' "{text_out}" "{marker}" 0')
             formats = {1: b'head=%d|', 2: cmd.encode(), 3: b'tail'}
 
             def make_dt():

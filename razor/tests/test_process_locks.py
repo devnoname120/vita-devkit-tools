@@ -9,13 +9,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
+from host_compat import local_socket, runtime_temp_dir
 from process_locks import ALREADY_OWNER, NO_REQUEST, NOT_OWNER, REQUEST_CANCELLED, REQUEST_PENDING
 from tm_relay import NODE_VITA_USB, PROTOCOL_LOADP, RelayServer, serve_cp_control
 
 
 class Client:
     def __init__(self, path, name, *, session_type='process-lock'):
-        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.connection = local_socket()
         self.connection.settimeout(2)
         self.connection.connect(str(path))
         self.stream = self.connection.makefile('rb')
@@ -53,7 +54,7 @@ class ProcessLockTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        directory = stack.enter_context(tempfile.TemporaryDirectory(dir='/tmp'))
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir=runtime_temp_dir()))
         self.path = Path(directory) / 'control.sock'
         self.relay = stack.enter_context(RelayServer(('127.0.0.1', 0), shared=True))
         stack.enter_context(serve_cp_control(self.relay, self.path))

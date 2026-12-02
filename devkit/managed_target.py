@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from deci4p_client import connect
+from host_compat import is_local_endpoint, runtime_temp_dir
 from tm_network import CONNECTION_AVAILABLE, NetworkLink, execute_power, registered_target_state, target_sessions
 from tm_targets import TargetRegistry
 
@@ -21,7 +22,7 @@ def legacy_target(selector, registry, *, control=None):
     if not saved:
         raise ValueError('No DevKits are registered')
     sessions = {}
-    if control is not None and control.is_socket():
+    if control is not None and is_local_endpoint(control):
         with suppress(OSError, ValueError):
             sessions = target_sessions((control,), 5, details=True)
 
@@ -72,7 +73,7 @@ def managed_target(target, host0, registry=None, *, reboot=False, force_connect=
             boot = execute_power(cp, unit, 'reboot', 60, **options)
         if notify is not None:
             notify(f'DevKit power {", ".join(boot["commands"])}: {boot["initial_state"]} to {boot["state"]}')
-    with TemporaryDirectory(prefix='vita-target-', dir=os.environ.get('XDG_RUNTIME_DIR') or '/tmp') as temporary:
+    with TemporaryDirectory(prefix='vita-target-', dir=runtime_temp_dir()) as temporary:
         directory = Path(temporary)
         socket = directory / 'control.sock'
         log = directory / 'connection.log'
@@ -97,7 +98,7 @@ def managed_target(target, host0, registry=None, *, reboot=False, force_connect=
                     detail = log.read_text(encoding='utf-8', errors='replace')
                     if host.poll() is not None:
                         raise ConnectionError(detail.strip() or 'The registered DevKit connection closed')
-                    if socket.is_socket() and detail.startswith('connected to '):
+                    if is_local_endpoint(socket) and detail.startswith('connected to '):
                         if not reboot:
                             break
                         try:

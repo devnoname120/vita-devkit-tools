@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Generate the recorder's fixed GPU group table from gpu_catalog.json."""
+import argparse
 import json
 from pathlib import Path
 
@@ -23,5 +24,10 @@ def render(catalog):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
     root = Path(__file__).resolve().parent
-    (root / 'recorder/gpu_groups.h').write_text(render(json.loads((root / 'gpu_catalog.json').read_text())))
+    (root / 'recorder/gpu_groups.h').write_text(
+        render(json.loads((root / 'gpu_catalog.json').read_text(encoding='utf-8'))),
+        encoding='utf-8',
+    )

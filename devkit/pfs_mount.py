@@ -43,10 +43,10 @@ def filesystem_error(code):
 
 def open_flags(flags):
     try:
-        native = RDRFP_OPEN_ACCESS[flags & os.O_ACCMODE]
+        native = RDRFP_OPEN_ACCESS[flags & getattr(os, 'O_ACCMODE', 3)]
     except KeyError:
         raise filesystem_error(errno.EINVAL) from None
-    if flags & os.O_SYNC:
+    if flags & getattr(os, 'O_SYNC', 0):
         raise filesystem_error(errno.EOPNOTSUPP)
     for host_flag, target_flag in RDRFP_OPEN_FLAGS.items():
         if flags & host_flag:

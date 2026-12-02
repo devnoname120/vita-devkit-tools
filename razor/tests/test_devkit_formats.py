@@ -815,14 +815,14 @@ class DevKitFormats(unittest.TestCase):
                 for port, text in ((0, 'first'), (1, 'second\n'), (0, ' line\nthird\nremaining')):
                     logs.write(dict(port=port, pid=1, text=text))
                 complete = 'second\nfirst line\nthird\n'
-                self.assertEqual((path / 'stdio.log').read_text(), complete)
+                self.assertEqual((path / 'stdio.log').read_text(encoding='utf-8'), complete)
                 logs.write(dict(port=0, pid=1, text=' tail\0discarded'))
                 logs.write(dict(port=1, pid=1, text='λ' * 127))
-                self.assertEqual((path / 'stdio.log').read_text(), complete)
+                self.assertEqual((path / 'stdio.log').read_text(encoding='utf-8'), complete)
                 logs.write(dict(port=1, pid=1, text='!'))
                 expected = complete + 'λ' * 127 + '!'
-                self.assertEqual((path / 'stdio.log').read_text(), expected)
-            self.assertEqual((path / 'stdio.log').read_text(), expected)
+                self.assertEqual((path / 'stdio.log').read_text(encoding='utf-8'), expected)
+            self.assertEqual((path / 'stdio.log').read_text(encoding='utf-8'), expected)
 
     def test_typed_console_output_routes_streams_and_preserves_raw_ticks(self):
         text = b'alpha "\0\xce\xbb"<&>\r\n'

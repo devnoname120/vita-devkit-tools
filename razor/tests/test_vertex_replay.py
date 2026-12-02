@@ -581,6 +581,10 @@ int main(int argc, char **argv)
             source, binary, capture = root / 'read.c', root / 'read', root / 'file.rep'
             source.write_text(r'''
 #include <stdlib.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include "rep_format.h"
 
 static bool progress(void *unused, uint32_t percent)
@@ -591,6 +595,9 @@ static bool progress(void *unused, uint32_t percent)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc != 2)
         return 1;
     FILE *file = fopen(argv[1], "rb");

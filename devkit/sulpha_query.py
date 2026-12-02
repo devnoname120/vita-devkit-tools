@@ -126,24 +126,31 @@ class PlaybackControl:
         self.fd = stream.fileno()
         self.buffer = bytearray()
         self.eof = False
-        self._queue = None
-        if os.name == 'nt':
-            import queue
-            import threading
 
-            self._queue = queue.Queue()
+    def _poll_windows(self, wait):
+        import ctypes
+        import msvcrt
 
-            def reader():
-                while True:
-                    try:
-                        chunk = os.read(self.fd, 4096)
-                    except OSError:
-                        chunk = b''
-                    self._queue.put(chunk)
-                    if not chunk:
-                        return
-
-            threading.Thread(target=reader, daemon=True).start()
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        peek = kernel32.PeekNamedPipe
+        peek.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong,
+                         ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p]
+        peek.restype = ctypes.c_int
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(self.fd))
+        avail = ctypes.c_ulong(0)
+        deadline = None if wait is None else time.monotonic() + wait
+        while True:
+            if not peek(handle, None, 0, None, ctypes.byref(avail), None):
+                return True
+            if avail.value > 0:
+                return True
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.005, remaining))
+            else:
+                time.sleep(0.005)
 
     def __call__(self, timeout):
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -156,13 +163,10 @@ class PlaybackControl:
             if len(self.buffer) > 4096:
                 raise ValueError('Playback control line exceeds 4096 bytes')
             wait = None if deadline is None else max(0, deadline - time.monotonic())
-            if self._queue is not None:
-                import queue
-
-                try:
-                    chunk = self._queue.get(timeout=wait)
-                except queue.Empty:
+            if os.name == 'nt':
+                if not self._poll_windows(wait):
                     return None
+                chunk = os.read(self.fd, 4096)
             else:
                 if not select([self.fd], [], [], wait)[0]:
                     return None

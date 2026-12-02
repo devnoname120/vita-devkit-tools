@@ -1,5 +1,6 @@
 """Legacy en-US psp2ctrl filesystem report formatting."""
-from datetime import datetime
+from datetime import datetime, timezone
+import os
 import sys
 
 from app_data import RDRFP, RdrfpError, VITA_UNIX_EPOCH_US, check_filenames, file_pattern
@@ -53,7 +54,9 @@ def time_text(tick_us):
     if tick_us < 50491123200000000:  # The native stock converter subtracts the FILETIME epoch.
         raise ValueError('Vita file timestamp precedes the Windows FILETIME epoch')
     try:
-        stamp = datetime.fromtimestamp((tick_us - VITA_UNIX_EPOCH_US) // 1_000_000)
+        seconds = (tick_us - VITA_UNIX_EPOCH_US) // 1_000_000
+        tz = timezone.utc if os.name == 'nt' and os.environ.get('TZ') == 'UTC' else None
+        stamp = datetime.fromtimestamp(seconds, timezone.utc).astimezone(tz)
     except (OverflowError, OSError, ValueError) as error:
         raise ValueError('Vita file timestamp is outside the local calendar range') from error
     hour = stamp.hour % 12 or 12

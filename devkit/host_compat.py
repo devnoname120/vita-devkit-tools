@@ -1,11 +1,14 @@
 """Cross-platform host compatibility helpers for Linux, macOS, and Windows."""
 from contextlib import contextmanager
+import errno
 import os
+from pathlib import Path
 import select
 import signal
 import socket
 import socketserver
 import sys
+import tempfile
 import time
 
 try:
@@ -28,6 +31,77 @@ except ImportError:
 O_BINARY = getattr(os, 'O_BINARY', 0)
 O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
 HAS_UNIX_SOCKET = hasattr(socket, 'AF_UNIX')
+_LOCAL_ENDPOINT_HEADER = b'vita-local-endpoint'
+
+
+def _read_local_endpoint(address):
+    path = Path(os.fsdecode(address))
+    raw = path.read_bytes().strip().split()
+    if len(raw) == 3 and raw[0] == _LOCAL_ENDPOINT_HEADER and raw[1] == b'127.0.0.1':
+        try:
+            port = int(raw[2])
+        except ValueError:
+            port = 0
+        if 1 <= port <= 65535:
+            return ('127.0.0.1', port)
+    raise OSError(errno.ECONNREFUSED, f'Invalid local endpoint file: {path}')
+
+
+class _LocalEndpointSocket(socket.socket):
+    """Loopback TCP socket keyed by a local filesystem endpoint file (Windows AF_UNIX fallback)."""
+
+    def __init__(self, family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0, fileno=None):
+        self._endpoint_path = None
+        super().__init__(family, type, proto, fileno=fileno)
+
+    def bind(self, address):
+        if isinstance(address, (str, bytes, os.PathLike)):
+            path = Path(os.fsdecode(address))
+            super().bind(('127.0.0.1', 0))
+            host, port = super().getsockname()
+            payload = f'{_LOCAL_ENDPOINT_HEADER.decode("ascii")} {host} {port}\n'.encode('ascii')
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_BINARY, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            self._endpoint_path = str(path)
+            return
+        super().bind(address)
+
+    def connect(self, address):
+        if isinstance(address, (str, bytes, os.PathLike)):
+            address = _read_local_endpoint(address)
+        return super().connect(address)
+
+    def connect_ex(self, address):
+        if isinstance(address, (str, bytes, os.PathLike)):
+            try:
+                address = _read_local_endpoint(address)
+            except OSError as error:
+                return error.errno or errno.ECONNREFUSED
+        return super().connect_ex(address)
+
+    def getsockname(self):
+        return self._endpoint_path if self._endpoint_path is not None else super().getsockname()
+
+
+def local_socket():
+    if HAS_UNIX_SOCKET:
+        return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    return _LocalEndpointSocket()
+
+
+def is_local_endpoint(path):
+    target = Path(path)
+    if target.is_socket():
+        return True
+    return not HAS_UNIX_SOCKET and target.is_file()
+
+
+def runtime_temp_dir():
+    return os.environ.get('XDG_RUNTIME_DIR') or (tempfile.gettempdir() if os.name == 'nt' else '/tmp')
+
 
 if hasattr(socketserver, 'ThreadingUnixStreamServer'):
     ThreadingUnixStreamServer = socketserver.ThreadingUnixStreamServer
@@ -38,7 +112,26 @@ elif HAS_UNIX_SOCKET:
     class ThreadingUnixStreamServer(socketserver.ThreadingMixIn, _UnixStreamServer):
         pass
 else:
-    ThreadingUnixStreamServer = None
+    class _LocalEndpointStreamServer(socketserver.TCPServer):
+        allow_reuse_address = False
+
+        def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+            socketserver.BaseServer.__init__(self, server_address, RequestHandlerClass)
+            self.socket = _LocalEndpointSocket()
+            if bind_and_activate:
+                try:
+                    self.server_bind()
+                    self.server_activate()
+                except BaseException:
+                    self.server_close()
+                    raise
+
+        def server_bind(self):
+            self.socket.bind(self.server_address)
+            self.server_address = self.socket.getsockname()
+
+    class ThreadingUnixStreamServer(socketserver.ThreadingMixIn, _LocalEndpointStreamServer):
+        pass
 
 
 def current_uid():
@@ -130,7 +223,47 @@ def select_readable(readers, timeout):
     return select.select(readers, [], [], timeout)[0]
 
 
+def pread(fd, count, offset):
+    if hasattr(os, 'pread'):
+        return os.pread(fd, count, offset)
+    current = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.read(fd, count)
+    finally:
+        os.lseek(fd, current, os.SEEK_SET)
+
+
+def pwrite(fd, data, offset):
+    if hasattr(os, 'pwrite'):
+        return os.pwrite(fd, data, offset)
+    current = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        return os.write(fd, data)
+    finally:
+        os.lseek(fd, current, os.SEEK_SET)
+
+
 def read_stop_signal(stop_fd):
     if hasattr(stop_fd, 'recv'):
         return stop_fd.recv(1)
+    if os.name == 'nt' and isinstance(stop_fd, int):
+        try:
+            return os.read(stop_fd, 1)
+        except OSError:
+            sock = socket.socket(fileno=stop_fd)
+            try:
+                return sock.recv(1)
+            finally:
+                sock.detach()
     return os.read(stop_fd, 1)
+
+
+def configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8')
+            except (OSError, ValueError):
+                pass

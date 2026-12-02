@@ -282,10 +282,15 @@ class CrashStore:
         with self.connect() as db:
             db.executescript(SCHEMA)
 
+    @contextmanager
     def connect(self):
         db = sqlite3.connect(self.database)
         db.row_factory = sqlite3.Row
-        return db
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def put(self, blob):
         digest = hashlib.sha256(blob).hexdigest()

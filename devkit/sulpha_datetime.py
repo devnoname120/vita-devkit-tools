@@ -1,5 +1,7 @@
 """Translate DateTime timestamps for the stock Sulpha time-range reader."""
 from datetime import datetime, timedelta, timezone
+from importlib import resources
+import io
 import os
 from pathlib import Path
 import struct
@@ -49,6 +51,14 @@ def local_timezone():
                 return zone, last_tzif_transition(stream)
         except (OSError, ValueError):
             continue
+    if name and not name.startswith('/'):
+        try:
+            raw = resources.files('tzdata.zoneinfo').joinpath(*name.split('/')).read_bytes()
+            stream = io.BytesIO(raw)
+            zone = ZoneInfo.from_file(stream, key=name)
+            return zone, last_tzif_transition(stream)
+        except (ImportError, OSError, ValueError):
+            pass
     return timezone.utc, None
 
 

@@ -819,6 +819,12 @@ class SetShaderOption(argparse.Action):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8')
+            except (OSError, ValueError):
+                pass
     parser = ShaderArgumentParser(description=__doc__)
     parser.add_argument('-help', action='help', help=argparse.SUPPRESS)
     parser.add_argument('-v', '--version', '-version', action='version',
@@ -919,7 +925,7 @@ def main():
                             indent=2, allow_nan=False) + '\n'
         if args.json:
             try:
-                args.json.write_text(output)
+                args.json.write_text(output, encoding='utf-8')
             except OSError as error:
                 raise ShaderDiagnostic('output_write_failed', path=args.json, detail=error.strerror) from error
         else:

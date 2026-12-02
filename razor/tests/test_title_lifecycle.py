@@ -25,6 +25,7 @@ from deci4p_host import (DBGP_HDR, PROTOCOL_DBGP, PROTOCOL_DCMP, PROTOCOL_LOADP,
                          packet_event, pdump_arguments, serve_link)
 from deci4p_wire import encode_packet, encode_string
 from devkit_console import NODE_CP
+from host_compat import local_socket
 from pfs_map import map_pfs, unmap_pfs
 from pfs_mount import BOOT_SETTLE_SECONDS, Filesystem, PowerOnAccess, start_mount
 from title_lifecycle import (COMMAND_INTERRUPTED, TitleOperations, command as control_command,
@@ -587,7 +588,7 @@ class TitleLifecycleTests(unittest.TestCase):
                 try:
                     with (subscribe(path, 'loading') as loading, subscribe(path, 'debug') as debug,
                           subscribe(path, 'file-serving') as files):
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+                        with local_socket() as other:
                             other.settimeout(2)
                             other.connect(str(path))
                             other.sendall(b'events lo')
@@ -641,6 +642,7 @@ class TitleLifecycleTests(unittest.TestCase):
         pause.assert_called_once_with(.05)
         child.terminate.assert_not_called()
 
+    @unittest.skipIf(os.name == 'nt', 'pfs_map requires POSIX pass_fds and FUSE/NFS mount')
     def test_pfs_map_lease_and_mount_identity_survive_the_starting_command(self):
         def start(_arguments, _mountpoint, *, pass_fds):
             return subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.buffer.read()'],

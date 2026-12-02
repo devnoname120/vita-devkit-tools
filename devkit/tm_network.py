@@ -23,7 +23,8 @@ import tempfile
 from threading import Lock
 import time
 
-from host_compat import cbreak_terminal, key_pressed, msvcrt, read_stop_signal, select_readable
+from host_compat import (cbreak_terminal, key_pressed, local_socket, msvcrt, read_stop_signal,
+                         select_readable)
 
 from dbgp import DBGP, PROCESS
 from app_data import MOUNT, PASSCODE_OFFSET, RDRFP
@@ -447,7 +448,7 @@ class DiscoveryCancelled(Exception):
 @contextmanager
 def discovery_control(path):
     """Bind a cancellation endpoint belonging solely to this discovery command."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+    with local_socket() as control:
         previous_mask = os.umask(0o177)
         try:
             control.bind(str(path))
@@ -472,7 +473,7 @@ def check_discovery_cancel(control):
 
 
 def cancel_discovery(path, timeout):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+    with local_socket() as control:
         control.settimeout(timeout)
         control.connect(str(path))
         if control.recv(1) != b'\x01':
@@ -958,7 +959,7 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                             sdk_callbacks=None, passive_selectors=None, restrict_initial_owners=False,
                             connection_callbacks=False, power_events=None):
     passive = passive_selectors is not None
-    key_poll = seconds is None and sys.stdin.isatty() and msvcrt is not None
+    key_poll = seconds is None and sys.stdin is sys.__stdin__ and sys.stdin.isatty() and msvcrt is not None
     key = sys.stdin.fileno() if seconds is None and sys.stdin.isatty() and not key_poll else None
     if follow_registered and registry is None:
         raise ValueError('Registry following needs a target registry')
@@ -1000,7 +1001,7 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                        xml=host_schema(), hardware_id=identity, unit=unit))
 
     def read_cp(cp, identity, stop, duration, *, known_schemas):
-        options = dict(stop_fd=stop.fileno(), event_viewer=event_viewer)
+        options = dict(stop_fd=stop, event_viewer=event_viewer)
         if connection_callbacks:
             options['connection_callbacks'] = True
         if event_viewer:
@@ -1210,7 +1211,7 @@ def monitor_target_sessions(paths, timeout, seconds, emit, *, event_viewer=False
                     if key_poll and key_pressed():
                         return
                     if key is not None and key in ready:
-                        os.read(key, 1)
+                        read_stop_signal(key)
                         return
                     for debug in ready:
                         identity, pending = pending_lines[debug]
@@ -1765,7 +1766,7 @@ class NetworkLink(CpQueries):
     def force_unregister_protocol(self, protocol):
         result(self.netmp(14, WORD.pack(protocol)), 'Force-unregister DevKit protocol')
 
-    def notification_packets(self, seconds, *, stop_fd=None):
+    def notification_packets(self, seconds, *, stop_fd=None, key_poll=False):
         deadline = None if seconds is None else time.monotonic() + seconds
         readers = [self.socket] if stop_fd is None else [self.socket, stop_fd]
         while self.pending or deadline is None or (remaining := deadline - time.monotonic()) > 0:
@@ -1774,11 +1775,20 @@ class NetworkLink(CpQueries):
                 _, source, destination, protocol, _ = HEADER.unpack_from(frame)
                 yield frame[:HEADER.size], source, destination, protocol, frame[HEADER.size:]
                 continue
-            ready = select.select(readers, [], [], None if deadline is None else remaining)[0]
+            if key_poll and key_pressed():
+                return
+            wait = None if deadline is None else remaining
+            if key_poll:
+                wait = .1 if wait is None else min(.1, wait)
+            ready = select.select(readers, [], [], wait)[0]
+            if key_poll and key_pressed():
+                return
             if stop_fd is not None and stop_fd in ready:
                 read_stop_signal(stop_fd)
                 return
             if not ready:
+                if key_poll and (deadline is None or time.monotonic() < deadline):
+                    continue
                 return
             # Finish any frame already arriving when the watch interval ends.
             yield read_packet(self.socket, time.monotonic() + self.timeout)
@@ -1983,7 +1993,7 @@ class NetworkLink(CpQueries):
 
 @contextmanager
 def cp_control_stream(path, timeout, request):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
+    with local_socket() as link:
         link.settimeout(timeout)
         link.connect(str(path))
         link.sendall(json.dumps(request, separators=(',', ':')).encode() + b'\n')
@@ -2135,8 +2145,10 @@ def watch_protocol(link, protocol, seconds, emit, *, sdk_callbacks=False):
             print('Press any key to end...', file=sys.stdout if sdk_callbacks else sys.stderr, flush=True)
         owned = {protocol}
         with single_key_input() if seconds is None else nullcontext():
-            stop_fd = sys.stdin.fileno() if seconds is None else None
-            for header, source, destination, received, payload in link.notification_packets(seconds, stop_fd=stop_fd):
+            key_poll = seconds is None and sys.stdin is sys.__stdin__ and sys.stdin.isatty() and msvcrt is not None
+            stop_fd = sys.stdin.fileno() if seconds is None and not key_poll else None
+            for header, source, destination, received, payload in link.notification_packets(
+                    seconds, stop_fd=stop_fd, key_poll=key_poll):
                 if sdk_callbacks and (callback := custom_protocol_callback(owned, source, received, payload)):
                     emit(callback)
                 if received == protocol and not sdk_callbacks:

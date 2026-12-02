@@ -29,6 +29,7 @@ from deci4p_client import Pipe, connect as local_control, control_reply, subscri
 from deci4p_wire import encode_packet, read_string
 from devkit_console import NODE_VITA_SDIO, POWER_CODES
 from event_filters import FilterState
+from host_compat import local_socket, runtime_temp_dir
 from loading_progress import ColdLoadingReport, project_cold_loading
 from packet_log import PCAP_HEADER, PCAP_RECORD, PacketLog
 from title_lifecycle import Operation, TitleOperations
@@ -121,7 +122,7 @@ class TargetManagerNetwork(unittest.TestCase):
         field = encode_string('CPID') + struct.pack('<HH', len(identity), 1) + identity
         properties = struct.pack('<IHHI', 0, 1, 0, len(field) + 4) + field
         host_script = Path(__file__).resolve().parents[2] / 'devkit' / 'deci4p_host.py'
-        with (tempfile.TemporaryDirectory(dir='/tmp') as temporary,
+        with (tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temporary,
               RelayServer(('127.0.0.1', 0), events, shared=True) as relay,
               patch('tm_relay.find_usb_device', return_value=SimpleNamespace(speed=3, bus=1, address=2)),
               patch('tm_relay.connected_usb', return_value=True), patch('tm_relay.UsbLink', return_value=usb),
@@ -305,7 +306,7 @@ class TargetManagerNetwork(unittest.TestCase):
     def test_local_interface_info_reads_running_relay_and_preserves_native_greeting(self):
         # The daemon may have been started from a different release than this client.
         relay_version = (0, 1, 65536, 0xffffffff)
-        with (tempfile.TemporaryDirectory(dir='/tmp') as temp, patch('tm_relay.find_usb_device') as usb,
+        with (tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temp, patch('tm_relay.find_usb_device') as usb,
               patch('tm_network.TARGET_MANAGER_PRODUCT_VERSION', relay_version),
               RelayServer(('127.0.0.1', 0), shared=True) as relay, ThreadPoolExecutor(max_workers=1) as worker):
             path = Path(temp) / 'relay.sock'
@@ -388,7 +389,7 @@ class TargetManagerNetwork(unittest.TestCase):
                 network_main()
             return json.loads(out.getvalue())
 
-        with tempfile.TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp)
             path, native, yaml = map(str, (root / 'owner.sock', root / 'profile.bin', root / 'profile.yaml'))
             listener.bind(path)
@@ -1219,7 +1220,7 @@ class TargetManagerNetwork(unittest.TestCase):
             link.units.return_value = [1]
             link.hardware_id.side_effect = hardware_id
             with discovery_control(path) as control, ThreadPoolExecutor() as workers, \
-                    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    local_socket() as client:
                 future = workers.submit(discover_inventory, ['127.0.0.1'], 8540, 1, control=control)
                 self.assertTrue(started.wait(2))
                 client.settimeout(2)
@@ -1341,7 +1342,7 @@ class TargetManagerNetwork(unittest.TestCase):
             manager.servers = {PROTOCOL_DRFP: SimpleNamespace(root=Path('/served'), case_sensitive=None)}
             manager.console_cache = SimpleNamespace(packets=SimpleNamespace(maxlen=8))
             details = json.loads(manager.command('target-session details')[3:])
-            self.assertEqual(details, dict(link.session_info(), file_serving_root='/served',
+            self.assertEqual(details, dict(link.session_info(), file_serving_root=str(Path('/served')),
                                            case_sensitive_file_serving=None, console_cache_size=8))
             path = Path(scratch) / 'host.sock'
             cli = ['tm_network.py', '--registry', str(registry), 'first-connected', '--control', str(path)]
@@ -2733,7 +2734,7 @@ class TargetManagerNetwork(unittest.TestCase):
         identity = '35' * 16
         expected = []
         with tempfile.TemporaryDirectory() as temp:
-            state_path = Path(temp) / 'test filter?.sqlite3'
+            state_path = Path(temp) / 'test filter#1.sqlite3'
             debug, producer = socket.socketpair()
             with (debug, producer, closing(FilterState(state_path)) as writer,
                   closing(FilterState(state_path, read_only=True)) as observer):
@@ -2833,7 +2834,7 @@ class TargetManagerNetwork(unittest.TestCase):
             body = struct.pack('<II12sI', 24 + len(xml), len(title), title, len(xml)) + xml
             return unit_packet(6, 11, unit, 7, body)
 
-        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+        with tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temp:
             path = Path(temp) / 'owner.sock'
             records = StringIO()
             packets = Queue()
@@ -2843,7 +2844,7 @@ class TargetManagerNetwork(unittest.TestCase):
             manager = Mock(servers={PROTOCOL_DRFP: SimpleNamespace(root=Path(temp))})
             manager.receive.side_effect = lambda *args: packets.put(args)
             manager.next_timeout.return_value = .05
-            with link, sender, socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor() as workers:
+            with link, sender, local_socket() as listener, ThreadPoolExecutor() as workers:
                 listener.bind(str(path))
                 listener.listen()
                 work = workers.submit(serve_link, owner, listener, stream, manager)
@@ -2885,8 +2886,8 @@ class TargetManagerNetwork(unittest.TestCase):
         def state(service):
             return dcmp(struct.pack('<BBHIIIH2xB3x', 2, 1, 0, service, 0x1000000, 0x1000200, NODE_VITA_USB, 3))
 
-        with (tempfile.TemporaryDirectory(dir='/tmp') as temp,
-              socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor() as workers):
+        with (tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temp,
+              local_socket() as listener, ThreadPoolExecutor() as workers):
             root = Path(temp)
             path = root / 'owner.sock'
             listener.bind(str(path))
@@ -2938,7 +2939,7 @@ class TargetManagerNetwork(unittest.TestCase):
                     manager.close()
 
     def test_event_viewer_monitor_falls_back_to_an_older_control_host(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as temp, socket.socket(socket.AF_UNIX) as listener:
+        with tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             path = Path(temp) / 'owner.sock'
             listener.bind(str(path))
             listener.listen()
@@ -3568,7 +3569,7 @@ class TargetManagerNetwork(unittest.TestCase):
                         second_console = producer.submit(send_second_after_first_releases)
                         network_main()
                         second_console.result()
-                    self.assertIn('Skipping monitor socket /absent.sock', warnings.getvalue())
+                    self.assertIn(f'Skipping monitor socket {absent}', warnings.getvalue())
                     self.assertEqual([call.args[0] for call in subscribe.call_args_list], [first_path, second_path])
                     rows = [json.loads(line) for line in output.getvalue().splitlines()]
                     for unit, identity, name, mode in ((1, '01' * 16, 'first', 1), (9, '09' * 16, 'second', 2)):
@@ -3769,7 +3770,7 @@ class TargetManagerNetwork(unittest.TestCase):
             calls.append(operation)
             return dict(operation=operation)
 
-        with (tempfile.TemporaryDirectory(dir='/tmp') as scratch,
+        with (tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as scratch,
               RelayServer(('127.0.0.1', 0), units={unit: None}) as server,
               patch('tm_relay.connected_usb', return_value=True),
               patch('tm_relay.cp_exchange', side_effect=exchange_cp),

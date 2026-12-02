@@ -8,6 +8,8 @@ import socket
 import sys
 import threading
 
+from host_compat import local_socket
+
 
 # reference Target Manager 3.60.0.2 request, release, transfer and reclaim handlers.
 REQUEST_PENDING = 0x8004037f
@@ -280,7 +282,7 @@ class LockSession:
 
 def lock_console(path, name, timeout, *, session_type='process-lock'):
     """Copy JSONL requests and asynchronously delivered replies/events."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    with local_socket() as connection:
         connection.settimeout(timeout)
         connection.connect(str(path))
         request = dict(action=f'{session_type}-session', name=name)
@@ -295,6 +297,30 @@ def lock_console(path, name, timeout, *, session_type='process-lock'):
         if 'ok' not in reply:
             raise ValueError(f'Invalid {session_type} session response')
         connection.settimeout(None)
+        if os.name == 'nt':
+            stdin_fd = sys.stdin.fileno()
+
+            def forward_stdin():
+                try:
+                    while True:
+                        data = os.read(stdin_fd, 65536)
+                        if not data:
+                            break
+                        connection.sendall(data)
+                except OSError:
+                    return
+                try:
+                    connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+            threading.Thread(target=forward_stdin, daemon=True).start()
+            while True:
+                data = connection.recv(65536)
+                if not data:
+                    return
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
         sources = [connection, sys.stdin]
         while True:
             connected, _, _ = select.select(sources, [], [])

@@ -4,6 +4,8 @@ import socket
 import struct
 import time
 
+from host_compat import local_socket
+
 
 FRAME = struct.Struct('<I')
 MAX_PAYLOAD = 0x11000
@@ -17,7 +19,7 @@ class ProtocolUnavailable(ValueError):
 
 
 def connect(path, command, timeout):
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock = local_socket()
     sock.settimeout(timeout)
     try:
         sock.connect(str(path))

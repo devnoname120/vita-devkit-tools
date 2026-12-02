@@ -19,6 +19,7 @@ from deci4p_client import connect as local_control
 from deci4p_host import (NODE_PC, NODE_VITA_SDIO, NODE_VITA_USB, PROTOCOL_DCMP, Deci4pStream,
                          TargetManager, serve_link)
 from deci4p_wire import HEADER, encode_packet
+from host_compat import local_socket, runtime_temp_dir
 from tm_network import NetworkLink, read_packet
 from tm_relay import RelayServer, serve_cp_control
 from tm_reports import main as reports_main
@@ -49,10 +50,14 @@ from tmcp_host_exec import (
 )
 
 
+PROBE_EXT = '.cmd' if os.name == 'nt' else '.py'
+
+
 def write_probe_script(path: Path) -> Path:
     """Create an executable script that records cwd, argv, sid/pid and exits with a chosen code."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    script = path.with_suffix('.py') if os.name == 'nt' and path.suffix.lower() == '.cmd' else path
+    script.write_text(
         f'#!{sys.executable}\n'
         'import json, os, sys\n'
         'out = sys.argv[1]\n'
@@ -61,14 +66,17 @@ def write_probe_script(path: Path) -> Path:
         '    "cwd": os.path.realpath(os.getcwd()),\n'
         '    "argv": sys.argv[1:],\n'
         '    "pid": os.getpid(),\n'
-        '    "sid": os.getsid(0),\n'
+        '    "sid": os.getsid(0) if hasattr(os, "getsid") else None,\n'
         '}\n'
         'with open(out, "w", encoding="utf-8") as fh:\n'
         '    json.dump(payload, fh)\n'
         'sys.exit(code)\n',
         encoding='utf-8',
     )
-    path.chmod(0o755)
+    if script != path:
+        path.write_text(f'@"{sys.executable}" "%~dpn0.py" %*\r\n', encoding='utf-8')
+    else:
+        path.chmod(0o755)
     return path
 
 
@@ -133,7 +141,7 @@ class TmcpHostExecTests(unittest.TestCase):
             escape_link = root / 'escape_link'
             escape_link.symlink_to(Path(folder).resolve())
 
-            tool = write_probe_script(root / 'bin' / 'probe.py')
+            tool = write_probe_script(root / 'bin' / f'probe{PROBE_EXT}')
             marker = root / 'shell_pwned'
             out_file = root / 'result.json'
             sent = []
@@ -147,8 +155,8 @@ class TmcpHostExecTests(unittest.TestCase):
                 (5, 0, 'escape_link/outside.py', '', ''),
                 (6, 0, '/../etc/passwd', '', ''),
                 (7, 0, f'{root}/../outside.py', '', ''),
-                (8, TMCP_CWD_EXPLICIT, 'bin/probe.py', '', '../'),
-                (9, TMCP_CWD_EXPLICIT, 'bin/probe.py', '', 'escape_link'),
+                (8, TMCP_CWD_EXPLICIT, f'bin/probe{PROBE_EXT}', '', '../'),
+                (9, TMCP_CWD_EXPLICIT, f'bin/probe{PROBE_EXT}', '', 'escape_link'),
             )
             for tag, flags, exe, args, cwd in traversal_cases:
                 with self.subTest(tag=tag, exe=exe, cwd=cwd):
@@ -161,7 +169,8 @@ class TmcpHostExecTests(unittest.TestCase):
             # Verify arguments are never executed through a shell.
             sent.clear()
             shell_arg = f'$(touch {marker});touch {marker}'
-            server.receive(encode_host_process_create(10, 0, 'bin/probe.py', f'"{out_file}" 0 "{shell_arg}"', ''))
+            server.receive(encode_host_process_create(
+                10, 0, f'bin/probe{PROBE_EXT}', f'"{out_file}" 0 "{shell_arg}"', ''))
             self.assertEqual(len(sent), 1)
             op, resv, tag, result, host_err, pid = TMCP_CREATE_RES.unpack(sent[0])
             self.assertEqual((op, resv, tag, result, host_err), (TMCP_HOST_PROCESS_CREATE_RES, 0, 10, TMCP_ERR_OK, 0))
@@ -213,14 +222,14 @@ class TmcpHostExecTests(unittest.TestCase):
             exe_dir = root / 'tools' / 'sub'
             explicit_dir = root / 'custom_cwd'
             explicit_dir.mkdir(parents=True)
-            write_probe_script(exe_dir / 'probe.py')
+            write_probe_script(exe_dir / f'probe{PROBE_EXT}')
 
             sent = []
             server = TmcpServer(root, sent.append, enabled=True)
             cases = (
-                (0x101, TMCP_CWD_HOST0, r'tools\sub\probe.py', '', root, False, 0),
-                (0x102, TMCP_CWD_EXE_DIR, 'host0:/tools/sub/probe.py', '', exe_dir, False, 7),
-                (0x103, TMCP_CWD_EXPLICIT | TMCP_FLAG_DETACHED, 'tools/sub/probe.py', 'custom_cwd', explicit_dir, True, 42),
+                (0x101, TMCP_CWD_HOST0, f'tools\\sub\\probe{PROBE_EXT}', '', root, False, 0),
+                (0x102, TMCP_CWD_EXE_DIR, f'host0:/tools/sub/probe{PROBE_EXT}', '', exe_dir, False, 7),
+                (0x103, TMCP_CWD_EXPLICIT | TMCP_FLAG_DETACHED, f'tools/sub/probe{PROBE_EXT}', 'custom_cwd', explicit_dir, True, 42),
             )
             for tag, flags, exe, cwd_arg, expected_cwd, detached, exit_code in cases:
                 with self.subTest(tag=hex(tag), flags=hex(flags)):
@@ -242,10 +251,11 @@ class TmcpHostExecTests(unittest.TestCase):
                     self.assertEqual(decode_exit_notify(sent[1]), (tag, pid, 0, exit_code))
                     data = json.loads(out_file.read_text(encoding='utf-8'))
                     self.assertEqual(Path(data['cwd']), expected_cwd)
-                    if detached:
-                        self.assertEqual(data['sid'], data['pid'])
-                    else:
-                        self.assertEqual(data['sid'], os.getsid(0))
+                    if hasattr(os, 'getsid'):
+                        if detached:
+                            self.assertEqual(data['sid'], data['pid'])
+                        else:
+                            self.assertEqual(data['sid'], os.getsid(0))
 
     def test_dcmp_no_protocol_queues_exit_notification_and_replays_on_protocol_ready(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -285,16 +295,16 @@ class TmcpHostExecTests(unittest.TestCase):
             self.assertEqual(list(manager.tmcp.pending_exits), [])
 
     def test_deci4p_host_loopback_control_toggle_and_cp_sdio_tmcp_channel(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+        with tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as folder:
             root = Path(folder).resolve()
             registry_path = root / 'targets.sqlite3'
             control_path = root / 'host.sock'
-            write_probe_script(root / 'probe.py')
+            write_probe_script(root / f'probe{PROBE_EXT}')
             out_file = root / 'cp_probe.json'
 
             host_usb, target_usb = socket.socketpair()
             host_cp, target_cp = socket.socketpair()
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener = local_socket()
             listener.bind(str(control_path))
             listener.listen(4)
             try:
@@ -319,7 +329,7 @@ class TmcpHostExecTests(unittest.TestCase):
                 # Default disabled: request over CP-SDIO returns 0x2E001 without spawning.
                 target_cp.sendall(encode_packet(
                     NODE_VITA_SDIO, NODE_PC, PROTOCOL_TMCP,
-                    encode_host_process_create(0x55, 0, 'probe.py', f'"{out_file}" 13', '')))
+                    encode_host_process_create(0x55, 0, f'probe{PROBE_EXT}', f'"{out_file}" 13', '')))
                 _, src, dst, proto, payload = read_packet(target_cp, time.monotonic() + 2)
                 self.assertEqual((src, dst, proto), (NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP))
                 self.assertEqual(TMCP_CREATE_RES.unpack(payload),
@@ -339,7 +349,7 @@ class TmcpHostExecTests(unittest.TestCase):
                 # Now the same request succeeds and asynchronously emits 0x81 on CP-SDIO.
                 target_cp.sendall(encode_packet(
                     NODE_VITA_SDIO, NODE_PC, PROTOCOL_TMCP,
-                    encode_host_process_create(0x56, 0, 'probe.py', f'"{out_file}" 13', '')))
+                    encode_host_process_create(0x56, 0, f'probe{PROBE_EXT}', f'"{out_file}" 13', '')))
                 _, src, dst, proto, payload = read_packet(target_cp, time.monotonic() + 2)
                 self.assertEqual((src, dst, proto), (NODE_PC, NODE_VITA_SDIO, PROTOCOL_TMCP))
                 op, resv, tag, result, host_err, pid = TMCP_CREATE_RES.unpack(payload)
@@ -376,12 +386,12 @@ class TmcpHostExecTests(unittest.TestCase):
                 host_cp.close()
 
     def test_end_to_end_shared_relay_sdio_tmcp_with_deci4p_host_and_reports_cli(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+        with tempfile.TemporaryDirectory(dir=runtime_temp_dir()) as folder:
             root = Path(folder).resolve()
             registry_path = root / 'targets.sqlite3'
             relay_control = root / 'relay.sock'
             host_control = root / 'host.sock'
-            write_probe_script(root / 'run.py')
+            write_probe_script(root / f'run{PROBE_EXT}')
             out_file = root / 'relay_probe.json'
 
             direct_relay, direct_target = socket.socketpair()
@@ -409,7 +419,7 @@ class TmcpHostExecTests(unittest.TestCase):
                   patch('tm_relay.ConsoleUsbLink', return_value=cp_link)):
                 relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
                 relay_thread.start()
-                host_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                host_listener = local_socket()
                 host_listener.bind(str(host_control))
                 host_listener.listen(4)
                 try:
@@ -455,7 +465,7 @@ class TmcpHostExecTests(unittest.TestCase):
                             # Send TMCP 0x10 from simulated Vita on SDIO (0xA000) through relay to deci4p_host.
                             from_cp.put(encode_packet(
                                 NODE_VITA_SDIO, NODE_PC, PROTOCOL_TMCP,
-                                encode_host_process_create(0x99, 0, 'run.py', f'"{out_file}" 5', '')))
+                                encode_host_process_create(0x99, 0, f'run{PROBE_EXT}', f'"{out_file}" 5', '')))
 
                             # Receive 0x11 create response and 0x81 exit notification back on CP-SDIO!
                             reply_frame = to_cp.get(timeout=3)

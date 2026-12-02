@@ -540,7 +540,7 @@ def kill_owned_stop(args, events, debugger, notice):
 
 @contextmanager
 def defer_interrupt(enabled):
-    if not enabled:
+    if not enabled or not hasattr(signal, 'pthread_sigmask'):
         yield
         return
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})

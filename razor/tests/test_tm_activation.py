@@ -78,7 +78,7 @@ class PromptActivationTests(unittest.TestCase):
                   patch('tm_network.activate_file') as owned,
                   redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
                 self.assertEqual(reports_main([*args, 'activate', str(source)]), 255)
-                self.assertIn('No such file', errors.getvalue())
+                self.assertRegex(errors.getvalue(), r'No such file|cannot find the file')
                 self.assertNotIn('--relay-control', errors.getvalue())
                 source.write_bytes(ACTIVATION)
                 self.assertEqual(reports_main([*args, 'activate', str(source)]), 255)

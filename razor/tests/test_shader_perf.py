@@ -562,10 +562,10 @@ float4 main();
             output = subprocess.check_output([
                 sys.executable, '-B', str(script), str(shader), '--standalone', '--language', 'jp',
                 '--stats', '--symbols', '--disasm', '--disassembler', str(root / 'unavailable'),
-                '--sdb', str(database)], text=True)
+                '--sdb', str(database)], text=True, encoding='utf-8')
             shader.write_bytes(fixture[:5] + b'\x03' + fixture[6:])
             refused = subprocess.run([sys.executable, '-B', str(script), str(shader), '--standalone', '-lang', 'jp'],
-                                     capture_output=True, text=True)
+                                     capture_output=True, text=True, encoding='utf-8')
             self.assertEqual(refused.returncode, 1)
             self.assertEqual(refused.stdout, '')
             self.assertEqual(refused.stderr, 'エラー：GXPバージョンの不一致：予期されたバージョンは1.4、取得したバージョンは1.3 \n')
@@ -643,7 +643,7 @@ float4 main();
                         result = subprocess.run(
                             [sys.executable, '-B', '-S', str(script), '--standalone',
                              '-lang', locale, shader.name, *options],
-                            cwd=root, capture_output=True, text=True)
+                            cwd=root, capture_output=True, text=True, encoding='utf-8')
                         self.assertEqual((result.returncode, result.stderr), (code, expected + '\n'))
                         if code:
                             self.assertEqual(result.stdout, '')
@@ -917,16 +917,19 @@ float4 main();
             cmd = [sys.executable, '-B', '-S', str(script), '--standalone']
             for flags, message in cases:
                 with self.subTest(flags=flags):
-                    report = subprocess.run([*cmd, *flags, shader.name], cwd=root, capture_output=True, text=True)
+                    report = subprocess.run([*cmd, *flags, shader.name], cwd=root,
+                                            capture_output=True, text=True, encoding='utf-8')
                     self.assertEqual((report.returncode, report.stderr), (1, message + '\n'))
             for flags, message in cases[:2]:
-                report = subprocess.run([*cmd, *flags], cwd=root, capture_output=True, text=True)
+                report = subprocess.run([*cmd, *flags], cwd=root,
+                                        capture_output=True, text=True, encoding='utf-8')
                 self.assertEqual((report.returncode, report.stderr), (1, message + '\n'))
-            missing = subprocess.run([*cmd, '-lang', 'jp'], cwd=root, capture_output=True, text=True)
+            missing = subprocess.run([*cmd, '-lang', 'jp'], cwd=root,
+                                     capture_output=True, text=True, encoding='utf-8')
             self.assertEqual((missing.returncode, missing.stderr), (1, ''))
             self.assertTrue(missing.stdout.startswith('使用方法:'))
             output = subprocess.check_output([*cmd, '-lang=jp', '--stats', shader.name, shader.name],
-                                             cwd=root, text=True)
+                                             cwd=root, text=True, encoding='utf-8')
             self.assertEqual([row['language'] for row in json.loads(output)['reports']], ['jp', 'jp'])
 
     def test_legacy_shader_help_version_input_and_sdb_precedence(self):
@@ -939,7 +942,8 @@ float4 main();
             command = [sys.executable, '-B', '-S', str(script), '--standalone', '-lang', 'jp']
 
             def run(*flags):
-                return subprocess.run([*command, *flags], cwd=root, capture_output=True, text=True)
+                return subprocess.run([*command, *flags], cwd=root,
+                                      capture_output=True, text=True, encoding='utf-8')
 
             help_result = run('-version', '--help', '-badflag')
             self.assertEqual((help_result.returncode, help_result.stderr), (0, ''))
