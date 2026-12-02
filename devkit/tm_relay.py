@@ -67,13 +67,13 @@ CP_CONTROL_LINE = 2 * PACKET_MAX + 1024
 
 
 def find_usb_device(product, path=None):
-    import usb.core
+    from host_compat import usb_find
 
     if path is None:
-        return usb.core.find(idVendor=USB_VENDOR, idProduct=product)
+        return usb_find(idVendor=USB_VENDOR, idProduct=product)
     bus, ports = path
-    return usb.core.find(idVendor=USB_VENDOR, idProduct=product,
-                         custom_match=lambda device: device.bus == bus and tuple(device.port_numbers or ()) == ports)
+    return usb_find(idVendor=USB_VENDOR, idProduct=product,
+                    custom_match=lambda device: device.bus == bus and tuple(device.port_numbers or ()) == ports)
 
 
 def usb_path(value):

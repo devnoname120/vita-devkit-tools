@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vita-devkit-tools"
+version = "0.1.0"
+description = "Cross-platform host tools for PS Vita DevKits and retail Vitas (Target Manager, GDB, profiling, Razor CPU/GPU)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "pyusb>=1.2.1",
+    "libusb-package>=1.0.26; sys_platform == 'win32' or sys_platform == 'darwin'",
+    "capstone>=5.0",
+    "pyelftools>=0.30",
+    "pycryptodome>=3.19",
+    "Pillow>=10.0",
+    "PyYAML>=6.0",
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+fuse = [
+    "mfusepy>=3.0; sys_platform == 'linux'",
+]
+sulpha = [
+    "netfleece; python_version < '3.11'",
+]
+all = [
+    "mfusepy>=3.0; sys_platform == 'linux'",
+    "netfleece; python_version < '3.11'",
+]
+
+[project.scripts]
+vita-devkit = "vita_devkit_tools.cli:main"
+vita-console = "vita_devkit_tools.cli:run_devkit_console"
+vita-host = "vita_devkit_tools.cli:run_deci4p_host"
+vita-input = "vita_devkit_tools.cli:run_psp2_input"
+vita-ctrl = "vita_devkit_tools.cli:run_tm_reports"
+psp2ctrl = "vita_devkit_tools.cli:run_tm_reports"
+vita-run = "vita_devkit_tools.cli:run_launch_console"
+vita-relay = "vita_devkit_tools.cli:run_tm_relay"
+vita-tm = "vita_devkit_tools.cli:run_tm_network"
+vita-gdb = "vita_devkit_tools.cli:run_gdb_bridge"
+vita-coreview = "vita_devkit_tools.cli:run_psp2coreview"
+vita-pfs = "vita_devkit_tools.cli:run_pfs_mount"
+vita-vcp = "vita_devkit_tools.cli:run_vcp_capture"
+vita-prof = "vita_devkit_tools.cli:run_vita_prof"
+vita-psp2prof = "vita_devkit_tools.cli:run_psp2prof"
+vita-dtrace = "vita_devkit_tools.cli:run_dtrace_script"
+vita-razor = "vita_devkit_tools.cli:run_rzlv"
+vita-occam = "vita_devkit_tools.cli:run_occam"
+vita-shader-perf = "vita_devkit_tools.cli:run_shader_perf"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vita_devkit_tools"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"

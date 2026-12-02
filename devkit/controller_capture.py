@@ -719,10 +719,11 @@ def ds3_usb():
     try:
         import usb.core
         import usb.util
+        from host_compat import usb_find
     except ImportError as error:
         raise ValueError('USB DualShock 3 pairing requires PyUSB') from error
 
-    devices = list(usb.core.find(find_all=True, idVendor=DS3_VENDOR, idProduct=DS3_PRODUCT))
+    devices = list(usb_find(find_all=True, idVendor=DS3_VENDOR, idProduct=DS3_PRODUCT))
     if len(devices) != 1:
         raise ValueError(f'Connect exactly one DualShock 3 over USB, found {len(devices)}')
     device, = devices

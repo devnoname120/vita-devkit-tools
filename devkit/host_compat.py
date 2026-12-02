@@ -272,3 +272,35 @@ def configure_utf8_stdio():
                 stream.reconfigure(encoding='utf-8', newline='')
             except (OSError, ValueError):
                 pass
+
+
+def usb_fallback_backend():
+    import usb.backend.libusb1
+
+    try:
+        import libusb_package
+
+        backend = libusb_package.get_libusb1_backend()
+        if backend is not None:
+            return backend
+    except ImportError:
+        pass
+    for candidate in ('/opt/homebrew/lib/libusb-1.0.dylib', '/usr/local/lib/libusb-1.0.dylib'):
+        if os.path.exists(candidate):
+            backend = usb.backend.libusb1.get_backend(find_library=lambda _name, p=candidate: p)
+            if backend is not None:
+                return backend
+    return None
+
+
+def usb_find(**kwargs):
+    import usb.core
+
+    no_backend = getattr(usb.core, 'NoBackendError', ())
+    try:
+        return usb.core.find(**kwargs)
+    except no_backend:
+        backend = usb_fallback_backend()
+        if backend is None:
+            raise
+        return usb.core.find(backend=backend, **kwargs)

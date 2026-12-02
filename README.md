@@ -13,10 +13,24 @@ Core Dump Viewer, Event Viewer, Battery Monitor, Sulpha audio, CPU profiling (`p
 Occam/PFT), Sony Razor GPU capture/replay and SGX543 ShaderPerf, and clang profile-guided builds.
 Each tool's `--help` (or its header) says how to use it; `examples/` has worked runs.
 
-- **Platforms:** Linux and macOS (direct USB via `pyusb`, TCP relay/client, built-in macOS NFSv3
-  mounts via `pfs_mount.py --backend nfs`, and offline analysis). Linux-only extras are `libfuse3`
-  FUSE mounts, `libdw.so.1` CFI unwinding, `perf`/V4L2/ALSA HDMI capture, and the `libdtrace` C
+- **Platforms:** Linux, macOS, and Windows (direct USB via `pyusb` with automatic `libusb-package`
+  fallback on Windows/macOS, TCP relay/client, built-in macOS NFSv3 mounts via
+  `pfs_mount.py --backend nfs`, and offline analysis). Linux-only extras are `libfuse3` FUSE
+  mounts, `libdw.so.1` CFI unwinding, `perf`/V4L2/ALSA HDMI capture, and the `libdtrace` C
   compiler/formatter adapters.
+- **Quick install (`uv`):**
+  - Linux / macOS: `./install.sh` (add `--fuse` on Linux for `mfusepy`/`libfuse3`, `--udev` for
+    non-root USB rules, or `--tool` to put `vita-*` shims globally on `PATH`).
+  - Windows (PowerShell): `.\install.ps1` (bundles `libusb-1.0.dll` via `libusb-package` and
+    `tzdata`; add `-Tool` for global `PATH` shims; bind WinUSB with Zadig for direct USB).
+  - Run any tool with `uv` directly:
+    ```sh
+    uv sync
+    uv run vita-devkit doctor --usb     # verify Python deps, libusb backend, and USB DevKits
+    uv run vita-devkit list             # list all 60+ tools and aliases
+    uv run vita-console --state         # shorthand console script (also vita-host, vita-ctrl, psp2ctrl, vita-gdb, ...)
+    uv run devkit/devkit_console.py --state
+    ```
 - Tested on PDEL-1000 DevKits with firmware 3.65, Ensō and taiHEN (unsafe homebrew enabled).
 - Full DevKit setup connects the CP board's mini-USB (`054c:0432`), the Vita's debug USB port
   (`054c:04cd`), and optionally the multi-use USB cable (`054c:04e4`, for CMA savedata) and HDMI

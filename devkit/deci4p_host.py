@@ -2707,10 +2707,11 @@ class UsbLink:
     def __init__(self, timeout=1000, product=USB_PRODUCT, *, device=None):
         import usb.core
         import usb.util
+        from host_compat import usb_find
 
         self.timeout = timeout
         if device is None:
-            device = usb.core.find(idVendor=USB_VENDOR, idProduct=product)
+            device = usb_find(idVendor=USB_VENDOR, idProduct=product)
         if device is None:
             raise RuntimeError(
                 f'no {USB_VENDOR:04x}:{product:04x} on this machine')

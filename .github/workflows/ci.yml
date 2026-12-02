@@ -22,12 +22,29 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Python test dependencies
-        run: python -m pip install --upgrade pip capstone pyelftools pycryptodome pyusb tzdata
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install system libusb on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libusb-1.0-0
+
+      - name: Sync dependencies with uv
+        run: uv sync --python ${{ matrix.python-version }}
+
+      - name: Verify uv CLI shims, doctor, and wheel build
+        run: |
+          uv run vita-devkit doctor
+          uv run vita-devkit list > /dev/null
+          uv run vita-console --help > /dev/null
+          uv run vita-ctrl help > /dev/null
+          uv build --wheel --out-dir dist-ci
+        shell: bash
 
       - name: Check CLI --help across all entrypoints
+        shell: bash
         run: |
-          python -c "
+          uv run python -c "
           import subprocess, sys
           from pathlib import Path
 
@@ -54,4 +71,4 @@ jobs:
           "
 
       - name: Run full host unit test suite
-        run: python -m unittest discover -s razor/tests
+        run: uv run python -m unittest discover -s razor/tests

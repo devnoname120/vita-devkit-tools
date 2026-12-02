@@ -625,9 +625,10 @@ class UsbLink:
     def __init__(self, vendor, product, *, device=None):
         import usb.core
         import usb.util
+        from host_compat import usb_find
 
         self.usb = usb
-        self.device = device if device is not None else usb.core.find(idVendor=vendor, idProduct=product)
+        self.device = device if device is not None else usb_find(idVendor=vendor, idProduct=product)
         self.ok = self.device is not None
         if not self.ok:
             return
