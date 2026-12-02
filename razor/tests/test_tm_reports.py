@@ -1260,7 +1260,7 @@ SWINFO
                 served = fixture.submit(serve, listener)
                 result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(path),
                                          '--sdk-quoting', 'interactive'], input=commands, text=True,
-                                        capture_output=True, timeout=10)
+                                        encoding='utf-8', capture_output=True, timeout=10)
                 served.result(5)
             self.assertEqual(output.read_bytes(), data)
             expected = (f"[INFO]: `{source}' -> `{native}'\n. Success\n"
@@ -1655,7 +1655,7 @@ SWINFO
                 served = fixture.submit(serve, listener)
                 result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(path),
                                          '--sdk-quoting', 'interactive'], input=commands, text=True,
-                                        capture_output=True, timeout=10)
+                                        encoding='utf-8', capture_output=True, timeout=10)
                 served.result(5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.replace('tm-reports> ', ''), '[ERROR]: No matching process found! missing\n')
@@ -1828,7 +1828,9 @@ SWINFO
             with ThreadPoolExecutor(max_workers=1) as fixture, log.open('wb') as output:
                 served = fixture.submit(run_owner, listener)
                 argv = [sys.executable, '-B', str(SCRIPT), '--socket', str(path), '--sdk-quoting', 'interactive']
-                child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE)
+                popen_kwargs = dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else {}
+                child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE,
+                                         **popen_kwargs)
                 try:
                     child.stdin.write(words.encode())
                     child.stdin.close()
@@ -1839,7 +1841,7 @@ SWINFO
                         if time.monotonic() >= deadline:
                             self.fail('Console XML chunk did not arrive')
                         time.sleep(.01)
-                    child.send_signal(signal.SIGINT)
+                    child.send_signal(signal.CTRL_BREAK_EVENT if os.name == 'nt' else signal.SIGINT)
                     _, error = child.communicate(timeout=5)
                     self.assertEqual(child.returncode, 0, error)
                 finally:
@@ -2269,7 +2271,7 @@ SWINFO
         with TemporaryDirectory(dir=runtime_temp_dir()) as temp, local_socket() as listener:
             root = Path(temp).resolve()
             path = root / 'owner.sock'
-            name = 'Stage α '
+            name = 'Stage α' if os.name == 'nt' else 'Stage α '
             (root / name).mkdir()
             listener.bind(str(path))
             listener.listen()
@@ -2289,7 +2291,7 @@ SWINFO
                 served = fixture.submit(serve)
                 result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--socket', str(path),
                                          '--sdk-quoting', 'interactive'], cwd=root, input=commands,
-                                        text=True, capture_output=True, timeout=8)
+                                        text=True, encoding='utf-8', capture_output=True, timeout=8)
                 served.result(5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(result.stdout.replace('tm-reports> ', ''))
@@ -2693,7 +2695,8 @@ SWINFO
             self.assertIn("does not support '*'", result.stderr)
             self.assertIn('VCP 0x10 failed: 0x2b002', result.stderr)
             outputs = ('nested/system frame.PNG', 'explicit.png', 'resume.png')
-            self.assertEqual(sorted(file.relative_to(root).as_posix() for file in root.rglob('*') if file.is_file()),
+            self.assertEqual(sorted(file.relative_to(root).as_posix() for file in root.rglob('*')
+                                    if file.is_file() and file != path),
                              sorted(outputs))
             for output in outputs:
                 png = (root / output).read_bytes()

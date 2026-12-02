@@ -1,4 +1,5 @@
 from collections import Counter, defaultdict
+from contextlib import closing
 import io
 import json
 import os
@@ -4652,7 +4653,7 @@ class NativeWorkflows(unittest.TestCase):
             sql.unlink()
             occam.write_sqlite(tables, database, sql)
             result = Path(directory, 'reloaded.db')
-            with sqlite3.connect(result) as restored:
+            with closing(sqlite3.connect(result)) as restored, restored:
                 restored.executescript(sql.read_text())
             self.assertEqual(occam.read_sqlite(result), occam.read_sqlite(database))
 

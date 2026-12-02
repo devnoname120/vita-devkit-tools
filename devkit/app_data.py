@@ -865,6 +865,8 @@ def main():
 
 
 if __name__ == '__main__':
+    from host_compat import configure_utf8_stdio
+    configure_utf8_stdio()
     try:
         main()
     except (OSError, ValueError, struct.error) as error:

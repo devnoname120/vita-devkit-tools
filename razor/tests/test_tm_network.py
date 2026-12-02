@@ -1190,7 +1190,8 @@ class TargetManagerNetwork(unittest.TestCase):
             with discovery_control(first) as a, discovery_control(second) as b, ThreadPoolExecutor() as workers:
                 with self.assertRaises(OSError), discovery_control(first):
                     pass
-                self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+                if os.name != 'nt':
+                    self.assertEqual(first.stat().st_mode & 0o777, 0o600)
                 cancelled = workers.submit(discover, [host], port, 2, control=a)
                 self.assertEqual(server.recvfrom(4096)[0], request)
                 unaffected = workers.submit(discover, [host], port, 1, control=b)

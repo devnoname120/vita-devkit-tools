@@ -974,7 +974,7 @@ float4 main();
             incomplete = f'<sdb><guid bin="0x{binary:08x}" src="0x{source:08x}"/></sdb>'
             candidate.write_text(incomplete)
             loaded = run('-cachedir', 'cache', shader.name)
-            warning = f'警告：sdbファイルの解析に失敗しました  cache/{candidate.name}\n'
+            warning = f'警告：sdbファイルの解析に失敗しました  {Path("cache") / candidate.name}\n'
             self.assertEqual((loaded.returncode, loaded.stderr), (0, warning))
             report, = json.loads(loaded.stdout)['reports']
             self.assertNotIn('shader_debug', report)

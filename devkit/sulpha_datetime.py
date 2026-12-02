@@ -56,7 +56,12 @@ def local_timezone():
             raw = resources.files('tzdata.zoneinfo').joinpath(*name.split('/')).read_bytes()
             stream = io.BytesIO(raw)
             zone = ZoneInfo.from_file(stream, key=name)
-            return zone, last_tzif_transition(stream)
+            last = last_tzif_transition(stream)
+            if last is not None:
+                # PyPI tzdata ships slim TZif whose explicit table stops before 2038;
+                # match fat TZif / .NET Windows adjustment-rule boundary through 2038.
+                last = max(last, UNIX_EPOCH_TICKS + 0x7fffffff * TICKS_PER_SECOND)
+            return zone, last
         except (ImportError, OSError, ValueError):
             pass
     return timezone.utc, None

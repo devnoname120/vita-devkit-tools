@@ -850,4 +850,5 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    status = main()
+    sys.exit(status & 0xff if isinstance(status, int) else status)

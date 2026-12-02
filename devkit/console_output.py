@@ -3,8 +3,10 @@
 import argparse
 from contextlib import closing, contextmanager, ExitStack
 import json
+import os
 from pathlib import Path
 import re
+import select
 import sys
 import time
 from xml.sax.saxutils import escape
@@ -97,8 +99,26 @@ def console_rows(source, selection, follow=False, *, pid=None, name=None, patter
 @contextmanager
 def subscribed_console(path, *, from_index=None):
     options = {} if from_index is None else dict(from_index=from_index)
-    with subscribe(path, 'console', **options) as sock, sock.makefile(encoding='utf-8') as stream:
-        yield read_console_records(stream)
+    with subscribe(path, 'console', **options) as sock:
+        if os.name == 'nt':
+            def lines():
+                buf = bytearray()
+                while True:
+                    if not select.select([sock], [], [], 0.1)[0]:
+                        continue
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        if buf:
+                            yield buf.decode('utf-8', 'replace')
+                        return
+                    buf.extend(chunk)
+                    while (nl := buf.find(b'\n')) >= 0:
+                        yield bytes(buf[:nl + 1]).decode('utf-8', 'replace')
+                        del buf[:nl + 1]
+            yield read_console_records(lines())
+        else:
+            with sock.makefile(encoding='utf-8') as stream:
+                yield read_console_records(stream)
 
 
 def registered_console(target, registry, selection):
@@ -255,4 +275,6 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    from host_compat import configure_utf8_stdio
+    configure_utf8_stdio()
     main()

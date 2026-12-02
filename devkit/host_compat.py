@@ -261,9 +261,14 @@ def read_stop_signal(stop_fd):
 
 
 def configure_utf8_stdio():
+    if sys.stdin is not None and hasattr(sys.stdin, 'reconfigure'):
+        try:
+            sys.stdin.reconfigure(encoding='utf-8')
+        except (OSError, ValueError):
+            pass
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, 'reconfigure'):
             try:
-                stream.reconfigure(encoding='utf-8')
+                stream.reconfigure(encoding='utf-8', newline='')
             except (OSError, ValueError):
                 pass

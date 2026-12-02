@@ -446,6 +446,9 @@ def interactive(socket, *, sdk_quoting=False, sdk_fs_text=False, target_sockets=
             for signum in safe_signals('SIGHUP', 'SIGTERM'):
                 previous = signal.signal(signum, end_prompt)
                 stack.callback(signal.signal, signum, previous)
+            for signum in safe_signals('SIGBREAK'):
+                previous = signal.signal(signum, signal.default_int_handler)
+                stack.callback(signal.signal, signum, previous)
         connections = PromptConnections(stack, socket, target_sockets, registry, host0)
         stack.callback(release_pfs)
         while True:
@@ -2810,4 +2813,6 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    from host_compat import configure_utf8_stdio
+    configure_utf8_stdio()
     sys.exit(main())

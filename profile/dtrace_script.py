@@ -3861,6 +3861,7 @@ def run_command(resources):
 
 if __name__ == '__main__':
     try:
-        sys.exit(main())
+        status = main()
+        sys.exit(status & 0xff if isinstance(status, int) else status)
     except (OSError, ValueError, DtraceError, subprocess.CalledProcessError) as error:
         sys.exit(f'dtrace_script: {error}')

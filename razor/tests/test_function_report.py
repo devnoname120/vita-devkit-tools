@@ -1,3 +1,4 @@
+from contextlib import closing
 import importlib.util
 import sqlite3
 import struct
@@ -168,7 +169,7 @@ class FunctionReportTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             database = Path(tmp) / 'view.db'
             write_sqlite(tables, database)
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db:
                 result = db.execute('SELECT SyscallName, Start, Stop, ReturnValueKernelObject '
                                     'FROM SyscallBarVerbose').fetchall()
             self.assertEqual(result, [('read', 3, 4, None)])
