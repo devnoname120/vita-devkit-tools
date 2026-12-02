@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from deci4p_client import Pipe
 from deci4p_wire import WORD, encode_string
+from error_names import name as error_name
 from host_compat import normalize_socket_argv
 from title_lifecycle import TITLE_ID
 
@@ -28,6 +29,29 @@ MKDIR, RMDIR, OPENDIR, CLOSEDIR, READDIR = range(0x10, 0x1a, 2)
 FTRUNCATE, TRUNCATE, RENAME, UNLINK, DEVICES, FCHSTAT, CHSTAT = range(0x1a, 0x28, 2)
 MOUNT, UNMOUNT = 0x28, 0x2a
 DEVICE_READY = 0x40
+COMMAND_NAMES = {
+    OPTIONS: 'GET_OPTIONS',
+    OPEN: 'OPEN',
+    CLOSE: 'CLOSE',
+    READ: 'READ',
+    WRITE: 'WRITE',
+    FSTAT: 'FSTAT',
+    STAT: 'STAT',
+    MKDIR: 'MKDIR',
+    RMDIR: 'RMDIR',
+    OPENDIR: 'OPENDIR',
+    CLOSEDIR: 'CLOSEDIR',
+    READDIR: 'READDIR',
+    FTRUNCATE: 'FTRUNCATE',
+    TRUNCATE: 'TRUNCATE',
+    RENAME: 'RENAME',
+    UNLINK: 'UNLINK',
+    DEVICES: 'GET_DEVICE_LIST',
+    FCHSTAT: 'FCHSTAT',
+    CHSTAT: 'CHSTAT',
+    MOUNT: 'MOUNT_APP_DATA',
+    UNMOUNT: 'UMOUNT_APP_DATA',
+}
 REQUEST = struct.Struct('<II')
 FILE_STAT = struct.Struct('<IIQQQQQ')
 DEVICE = struct.Struct('<III4sQQI')
@@ -109,11 +133,21 @@ def metadata_change(mode=None, atime_us=None, mtime_us=None, ctime_us=None):
     return flags, FILE_STAT.pack(mode or 0, 0, 0, 0, atime_us or 0, mtime_us or 0, ctime_us or 0)
 
 
+def format_command(opcode):
+    label = COMMAND_NAMES.get(opcode)
+    return f'{opcode:#04x} ({label})' if label else f'{opcode:#04x}'
+
+
 class RdrfpError(ValueError):
     def __init__(self, opcode, result):
+        self.opcode = opcode
         self.result = result
-        detail = ' (title passcode mismatch)' if opcode == MOUNT and result == 0x12080 else ''
-        super().__init__(f'RDRFP command {opcode:#04x} failed with result {result:#010x}{detail}')
+        if opcode == MOUNT and result == 0x12080:
+            detail = ' (title passcode mismatch)'
+        else:
+            label = error_name(result, rdrfp=True)
+            detail = f' ({label})' if label else ''
+        super().__init__(f'RDRFP command {format_command(opcode)} failed with result {result:#010x}{detail}')
 
 
 class NoMatchingFiles(RdrfpError):
@@ -149,7 +183,7 @@ class AppData:
             if (command, reply_tag) == (opcode + 1, tag):
                 break
             if command == 0xffffffff and reply_tag == tag:
-                raise ValueError(f'RDRFP command {opcode:#04x} is unsupported by the target')
+                raise ValueError(f'RDRFP command {format_command(opcode)} is unsupported by the target')
             if command in (WRITE + 1, 0xffffffff) and reply_tag in self.pending_writes:
                 self.write_replies[reply_tag] = reply
         if len(reply) < REQUEST.size + WORD.size:
@@ -164,7 +198,7 @@ class AppData:
 
     def command(self, opcode, data):
         if self.request(opcode, data):
-            raise ValueError(f'Unexpected RDRFP command {opcode:#04x} response data')
+            raise ValueError(f'Unexpected RDRFP command {format_command(opcode)} response data')
 
     def mount(self, title_id, passcode=b''):
         self.command(MOUNT, mount_payload(title_id, passcode))

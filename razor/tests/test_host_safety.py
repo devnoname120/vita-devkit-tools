@@ -168,5 +168,52 @@ class HostStopAndCleanupTests(unittest.TestCase):
                 self.assertEqual(manager.loadp.live_pids, set())
 
 
+class ErrorFormattingTests(unittest.TestCase):
+    def test_rdrfp_error_formats_command_and_result_symbols(self):
+        from app_data import MOUNT, OPENDIR, RdrfpError, STAT, UNLINK
+        from error_names import describe
+        import psp2ctrl_fs_text
+
+        err = RdrfpError(UNLINK, 0x12002)
+        self.assertEqual(err.opcode, UNLINK)
+        self.assertEqual(err.result, 0x12002)
+        self.assertEqual(
+            str(err),
+            'RDRFP command 0x20 (UNLINK) failed with result 0x00012002 (RDRFP_ERROR_ENOENT)',
+        )
+        self.assertEqual(
+            str(RdrfpError(OPENDIR, 0x1200d)),
+            'RDRFP command 0x14 (OPENDIR) failed with result 0x0001200d (RDRFP_ERROR_EACCES)',
+        )
+        self.assertEqual(
+            str(RdrfpError(MOUNT, 0x12080)),
+            'RDRFP command 0x28 (MOUNT_APP_DATA) failed with result 0x00012080 (title passcode mismatch)',
+        )
+        self.assertEqual(
+            str(RdrfpError(STAT, 0x80010002)),
+            'RDRFP command 0x0e (STAT) failed with result 0x80010002 (SCE_ERROR_ERRNO_ENOENT)',
+        )
+        self.assertEqual(
+            str(RdrfpError(0x99, 0x12345)),
+            'RDRFP command 0x99 failed with result 0x00012345',
+        )
+        self.assertEqual(describe(0x120c0, rdrfp=True), '0x120c0 (RDRFP_ERROR_ENOTSUP)')
+        self.assertEqual(describe(0x12002), '0x12002')
+        self.assertEqual(psp2ctrl_fs_text.error_text(0x12002), '[ERROR]: RDRFP_ERROR_ENOENT 0x12002')
+        self.assertEqual(psp2ctrl_fs_text.error_text(0x120c0), '[ERROR]: RDRFP_ERROR_ENOTSUP 0x120c0')
+
+    def test_vcp_error_formats_symbolic_result_preserving_hex_prefix(self):
+        from error_names import describe
+        from vcp_capture import check
+
+        self.assertEqual(describe(0x2b002, vcp=True), '0x2b002 (VCP_RESULT_NO_FRAME)')
+        self.assertEqual(describe(0x2b011, vcp=True), '0x2b011 (VCP_RESULT_BUSY)')
+        self.assertEqual(describe(8, vcp=True), '0x8 (VCP_ERROR_COMMAND)')
+        self.assertEqual(describe(0x2b002), '0x2b002')
+        with self.assertRaises(RuntimeError) as ctx:
+            check(0x10, struct.pack('<II', 0x11, 0x2b002))
+        self.assertEqual(str(ctx.exception), 'VCP 0x10 failed: 0x2b002 (VCP_RESULT_NO_FRAME)')
+
+
 if __name__ == '__main__':
     unittest.main()

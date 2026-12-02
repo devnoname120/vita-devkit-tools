@@ -4,15 +4,11 @@ import os
 import sys
 
 from app_data import RDRFP, RdrfpError, VITA_UNIX_EPOCH_US, check_filenames, file_pattern
+from error_names import RDRFP_ERRORS
 
 
 # eRDRFPErrorCodes is a Vita enum, independent of the host's errno values.
-ERROR_NAMES = {
-    2: 'ENOENT', 5: 'EIO', 9: 'EBADF', 12: 'ENOMEM', 13: 'EACCES', 16: 'EBUSY',
-    17: 'EEXIST', 18: 'EXDEV', 20: 'ENOTDIR', 21: 'EISDIR', 22: 'EINVAL',
-    24: 'EMFILE', 28: 'ENOSPC', 30: 'EROFS', 36: 'ENAMETOOLONG', 39: 'ENOTEMPTY',
-    192: 'ENOTSUP',
-}
+ERROR_NAMES = {code - RDRFP: sym.removeprefix('RDRFP_ERROR_') for code, sym in RDRFP_ERRORS.items()}
 
 
 def error_text(code):

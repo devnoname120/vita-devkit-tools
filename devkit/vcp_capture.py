@@ -37,7 +37,7 @@ def check(op, data):
         raise ValueError(f'unexpected VCP reply: {data[:32].hex()}')
     status = struct.unpack_from('<I', data, 4)[0]
     if status:
-        raise RuntimeError(f'VCP {op:#x} failed: {describe(status)}')
+        raise RuntimeError(f'VCP {op:#x} failed: {describe(status, vcp=True)}')
     return data
 
 
