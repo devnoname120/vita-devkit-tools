@@ -1,17 +1,34 @@
 # vita-devkit-tools
 
-Host tools for working with a PS Vita DevKit from Linux: console and power, app installs and
-launches, input, HDMI capture, CPU profiles (user and kernel space), clang profile-guided builds
-and Sony Razor GPU data.
+> **Credit & thanks:** Huge thanks to **[Grarak](https://github.com/Grarak)** for creating the
+> original **[Grarak/psp2-tooling](https://github.com/Grarak/psp2-tooling)** project that this
+> repository is forked from and built upon — including the foundational DevKit CP/USB DECI4p host,
+> `retail-cp/`, `psp2prof`, `vita_prof.py`, `pgo/`, and the initial Razor recorder and analysis
+> tooling.
+
+Host tools for working with PS Vita DevKits (and retail Vitas via `retail-cp/`): Target Manager
+(`psp2ctrl` CLI, 101-verb interactive prompt, multi-DevKit network relays, packages, savedata,
+HostExec, and RDRFP filesystem mounting), console and power, input, live GNU GDB debugging and
+Core Dump Viewer, Event Viewer, Battery Monitor, Sulpha audio, CPU profiling (`psp2prof`, DTrace,
+Occam/PFT), Sony Razor GPU capture/replay and SGX543 ShaderPerf, and clang profile-guided builds.
 Each tool's `--help` (or its header) says how to use it; `examples/` has worked runs.
 
-- Linux only.
-- Tested on a DevKit with firmware 3.65, Ensō and taiHEN (unsafe homebrew enabled).
-- The DevKit was connected on every port: the CP board's mini-USB, the Vita's own USB port
-  (UDC), and HDMI into a USB capture card (MacroSilicon MS2109). Target Manager must not run.
-- Python 3 with pyusb; VitaSDK (`$VITASDK`) for the on-device parts and the profilers'
-  symbols; elfutils' libdw for unwinding; perf or [hotspot](https://github.com/KDAB/hotspot)
-  to view profiles; ffmpeg and arecord for HDMI.
+- **Platforms:** Linux and macOS (direct USB via `pyusb`, TCP relay/client, built-in macOS NFSv3
+  mounts via `pfs_mount.py --backend nfs`, and offline analysis). Linux-only extras are `libfuse3`
+  FUSE mounts, `libdw.so.1` CFI unwinding, `perf`/V4L2/ALSA HDMI capture, and the `libdtrace` C
+  compiler/formatter adapters.
+- Tested on PDEL-1000 DevKits with firmware 3.65, Ensō and taiHEN (unsafe homebrew enabled).
+- Full DevKit setup connects the CP board's mini-USB (`054c:0432`), the Vita's debug USB port
+  (`054c:04cd`), and optionally the multi-use USB cable (`054c:04e4`, for CMA savedata) and HDMI
+  capture (MacroSilicon MS2109). Sony Target Manager must not run against the same DevKit.
+- **Dependencies:** Python 3 with `pyusb` (plus `capstone` for single-step/disassembly/pipeline,
+  `pyelftools` for DWARF/ELF inspection, and `pycryptodome` for crypto/PUP checks); VitaSDK
+  (`$VITASDK`) for on-device utilities and symbolization; elfutils `libdw` (Linux) for CFI
+  unwinding; `perf` or [hotspot](https://github.com/KDAB/hotspot) for profiles; `ffmpeg`/`arecord`
+  for HDMI.
+- **SDK parity:** [razor/parity/README.md](razor/parity/README.md) tracks **1,949 of 1,969**
+  in-scope SDK operations verified (**98.98%**, 0 Missing). See also
+  [razor/parity/REMAINING.md](razor/parity/REMAINING.md) and [razor/PARITY.md](razor/PARITY.md).
 
 ## Retail Vita
 
@@ -102,25 +119,32 @@ Don't remove retail-cp from the config by hand first: without it nothing can cle
 | Tool | What it does |
 |---|---|
 | `devkit_console.py` | CP console and the Vita's TTY channels over the mini-USB port; power on, off, cycle, reset and state |
-| `deci4p_host.py` | Target Manager stand-in on the Vita's USB port: serves host0:, launches and kills apps (LOADP), buttons, sticks and touch (CTRLP), a control socket for the rest |
-| `psp2_input.py` | Client for `deci4p_host.py`'s control socket: input, launch, kill, core dumps of stopped processes (`pdump`) |
-| `controller_capture.py` | Record and replay SDK controller captures. Include screenshots and console output in a CTRL v3 session |
+| `deci4p_host.py` | Target Manager stand-in on USB, CP-USB (`--cp-usb`, optional `--host0`), or TCP relay: serves `host0:`, launches and kills apps (LOADP), input (CTRLP), HostExec (TMCP), and a control socket for the rest |
+| `tm_network.py`, `tm_relay.py` | Discover SDK network hosts, manage the saved DevKit registry (`targets.sqlite3`), toggle HostExec, and relay one or more USB DevKits over TCP |
+| `tm_reports.py` | Stock `psp2ctrl` CLI reports and 101-verb `interactive` prompt (`info`, `list`, `devices`, `pkg-install`/`pkg-uninstall`, `sd-install`/`sd-format`, `mount-fs`/`unmount-fs`, `hostexec`, `map`/`unmap`, `pobjects`, `heapdump`, etc.) |
+| `title_lifecycle.py` | Managed LOADP/FPKG/DBGP commands (`launch`, `spawn`, `kill`, `install`, `uninstall`, `sd-install`, `sd-format`, `psuspend`, `presume`, `pdump`, `snapshot`, LiveArea `open`/`activate`/`close`/`reopen`) |
+| `package_targets.py` | Plan and execute package installs and uninstalls across saved DevKit target lists (`*`, `@`, wildcards, default-last order) |
+| `launch_console.py` | `psp2run`-compatible launcher (`--psp2run-compat`, `--prx`, `--debug`, `--target`, console capture and exit tracking) |
+| `psp2_input.py` | Client for `deci4p_host.py`'s control socket: input, launch, kill, event streams, console cache, and `pdump` |
+| `console_output.py`, `console_input.py` | Filter/format live or recorded console streams (`text`, `csv`, `xml`) and send TTYP0 stdin |
+| `app_data.py`, `pfs_mount.py` | RDRFP file access (`devices`, `ls`, `stat`, `get`, `put`, `cp`, `cpio`, `rm`, `touch`, `mount`/`unmount`) and host filesystem mount (FUSE on Linux, built-in NFSv3 on macOS) |
+| `controller_capture.py` | Record and replay SDK controller captures (CTRL v1–v3, screenshots and console output) and pair DualShock 3 |
 | `event_capture.py` | Record typed CP and host file-serving events, read and write native Event Viewer files, and decode provider properties |
-| `tm_network.py`, `tm_relay.py` | Discover SDK network hosts, enumerate DevKit units, and relay a USB DevKit over TCP |
+| `tmcp_host_exec.py` | TMCP (`0x0002E000`) host-process execution service for `EnableHostExec` over CP-SDIO |
 | `battery_monitor.py` | Read the CP's SDK battery, current, voltage, and thermal channels and control battery emulation |
 | `cp_firmware.py` | Inspect a CP recovery package or send it through the native local CP update protocol |
 | `system_update.py` | Inspect an SDK PUP and supervise its native VitaOS updater over a registered DevKit connection |
-| `psp2coreview.py` | Run Core Dump Viewer script commands against a saved dump, with GDB for stack and variable commands |
-| `crash_server.py` | Store native dumps and ELF symbols locally, query and export reports, and unwind saved stacks |
-| `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, and export PCM to WAV |
-| `power_probe/` | VitaSDK utility for periodic battery and clock measurements through ScePower |
-| `session.sh` | One boot: power up, optional VPK install, launch apps with timed HDMI grabs, audio, input and commands, power off |
+| `gdb_bridge.py` | Attach GNU GDB to one or more debuggable DevKit processes (`--also-pid`), or run parallel bridges across multiple DevKits simultaneously |
+| `process_snapshot.py` | Query live processes, modules, libraries, threads, breakpoints, sync objects, and sockets without keeping the target stopped |
+| `heapdump.py`, `a9_pipeline.py` | Inspect live/saved SceLibc heaps (`--check`, `--bins`, `--sdk-text`) and run static Cortex-A9 VFP/NEON pipeline timing |
+| `parse_core.py` | Read Vita core dumps (`psp2core-*.psp2dmp`) and GPU crash sidecars (`gpu_core_dump_*.bin`), extract screenshots/userdata, and write GDB cores |
+| `psp2coreview.py` | Run Core Dump Viewer script commands against a saved dump, with GDB for stack, Watch expressions, and intrinsics |
+| `crash_server.py`, `collect_crash.py` | Store native dumps and ELF symbols locally, collect live DBGP crash dumps, query reports, and unwind saved stacks |
+| `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, export PCM to WAV, and write v1.0.3 `.sulpha` datastores |
 | `vcp_capture.py` | Screenshot of what VitaOS displays (VCP), standalone or through a running `deci4p_host.py` |
-| `vpk_promoter/` | Installs a VPK through the Vita's own promoter, over host0: (`stage.py` prepares it) |
-| `retail_vita.sh` | Retail Vita only: copy files on and off, list directories, reset, over the USB link alone |
-| `parse_core.py` | Reads a Vita core dump (psp2core-*.psp2dmp), extracts saved screenshots and callback data, and writes an ARM core for GDB |
-| `process_snapshot.py` | Lists running and suspended DevKit processes with their paths, PIDs and entry addresses |
-| `gdb_bridge.py` | Attach GNU GDB to one debuggable DevKit process over the existing DBGP pipe |
+| `session.sh` | One boot: power up, optional VPK install, launch apps with timed HDMI grabs, audio, input and commands, power off |
+| `vpk_promoter/`, `power_probe/` | On-device VitaSDK utilities: VPK installation over `host0:` (`stage.py`) and periodic `ScePower` battery/clock probing |
+| `retail_vita.sh` | Retail Vita only: copy files on and off, list directories, reset, and uninstall `retail-cp` over the USB link alone |
 
 For live debugging, get the process ID from the native process snapshot or
 the LOADP log. The snapshot queries the process list without attaching.
@@ -138,7 +162,13 @@ gdb-multiarch -ex 'target remote 127.0.0.1:35901'
 ```
 
 The bridge supports thread and module lists, core and VFP register access,
-memory reads and writes, software breakpoints, and hardware data watchpoints.
+memory reads and writes, software breakpoints, hardware data watchpoints,
+`qXfer:auxv:read+`, and live GDB expression evaluation including side-effecting
+assignments (`=`, `++`, `--`) and inferior function calls (`fn(args)`).
+Pass repeatable `--also-pid PID` to debug multiple coexisting processes on one
+DevKit in an all-stop multi-process GDB session, or run independent
+`gdb_bridge.py` instances on distinct control sockets and TCP ports to debug
+multiple physical DevKits concurrently.
 Ordinary GDB watchpoints fit within one aligned four-byte word.
 `monitor set-watchpoint ADDRESS ATTRIBUTES` accepts the native byte and
 access flags plus address-mask bits 6–10. A nonzero address mask requires
@@ -320,7 +350,8 @@ plus changes to the host root and case sensitivity.
 `tm_reports.py --socket "$SOCK" mount-fs ux0 [DEVKIT]` and `unmount-fs ux0 [DEVKIT]`
 use the stock shared savedata mode on the current owner, also in its interactive prompt.
 The shared `ux0:data/savedata` area requires native savedata metadata, such as the
-metadata created when a title saves through AppUtil with that area as `savedata0:`.
+metadata installed by `sd-install /raw` or created when a title saves through AppUtil
+with that area as `savedata0:`.
 Empty-area mounts return native RDRFP error `0x12002`.
 `title_lifecycle.py SOCKET busy` queries the managed title queue.
 Use `watch-busy` or `psp2_input.py SOCKET events operations` to follow its
@@ -356,7 +387,7 @@ The relay listens on loopback port 8540 by default. On the workstation,
 forward the TCP port in one terminal and start the debug host in another.
 
 ```sh
-ssh -N -L 8540:127.0.0.1:8540 memoryhunter
+ssh -N -L 8540:127.0.0.1:8540 devkit-host
 python3 devkit/tm_network.py units 127.0.0.1
 python3 devkit/deci4p_host.py --network 127.0.0.1 --host0 "$HOST0" --control "$SOCK"
 ```
@@ -1036,6 +1067,14 @@ The TCP relay accepts `tm_network.py get-logging-level SOCKET` and
 `--cp-control` socket. Use levels 0 through 6, or names such as
 `none`, `warning` and `max`.
 
+Target-originated host process execution (TMCP protocol `0x0002E000` over
+CP-SDIO, implemented in `devkit/tmcp_host_exec.py`) is controlled by the
+server-wide `EnableHostExec` setting persisted in the registry (disabled by
+default). Query or toggle it through `tm_network.py host-exec [enable|disable]`
+or `tm_reports.py hostexec [enable|disable]` (also in the interactive prompt),
+and pass `--socket` or `--relay-control` to synchronize an active `deci4p_host.py`
+or `tm_relay.py` session.
+
 ### Native packages and managed target commands
 
 Serve the package from `host0:` and start the USB host with both cables
@@ -1083,10 +1122,12 @@ The interactive prompt also accepts `pkg-install PATH [DEVKIT ...]` and
 `pkg-uninstall [--quiet] TITLE [DEVKIT ...]`. Use an existing `--socket`
 or explicitly supplied registered `--target-socket` owners. The prompt
 maps the local package file under each selected owner's current host0
-root before starting the batch. It returns a JSON result with each full
-native completion and any unattempted targets. A leading `--quiet`
-tolerates an absent title, stops the uninstall batch and retains the
-native failure code and message in the report.
+root before starting the batch. Both `pkg-install` and `pkg-uninstall`
+default to a 180-second per-target timeout (also in `package_targets.py`).
+It returns a JSON result with each full native completion and any
+unattempted targets. A leading `--quiet` tolerates an absent title,
+stops the uninstall batch and retains the native failure code and
+message in the report.
 
 `title_lifecycle.py` accepts `open`, `activate`, `close` and `reopen`
 for LiveArea. The prompt exposes the stock `lopen [TITLE]`,
@@ -1861,10 +1902,22 @@ keyword in a GDB cast, as in `var info --sdk-text "(enum SceIoMode)3"`.
 Add the SDK Watch suffix `, en` to omit the parenthesized numeric value.
 Named masks retain their component names and any unmatched bits.
 `var "EXPRESSION, b"`, `stack evaluate` and `var info` accept Vita Watch
-format suffixes. The local formats cover integers, half-precision display,
+format suffixes, C/C++ helpers, and offline Watch intrinsics. Supported
+expressions include `offsetof(type, field)`, bare C struct/union/enum tag
+casts, relocated global `.data` symbol references (`&::symbol`), logical
+`!` / `!!`, qualified C++ overload sets, recursive `T***` / counted
+non-integer arrays, 1/2/4/8-byte enums with all 18 `WATCH_ENUM_FORMAT`
+specifiers, `long128`/`long256`/NEON display, rich struct inline previews
+(such as `SceKernelThreadInfo`), and DWARF 2–5 debug info. All 34 offline
+Watch intrinsics are available (`@hex`, `@dec`, `@bin`, `@oct`, `@ascii`,
+`@utf8`, `@utf16`, `@utf32`, `@float`, `@double`, `@half`, `@int8`..`@int64`,
+`@uint8`..`@uint64`, `@count`, `@size`, `@address`, `@typeof`, `@min`,
+`@max`, `@clamp`, `@abs`, `@bitfield`, `@bswap16`..`@bswap64`, and
+`@rotate*`). The local formats cover integers, half-precision display,
 saved memory views, and Shift-JIS or EUC-JP strings. For example,
 `var "0x12345678, b"` prints the 32-bit binary value.
-Append `, t` for the expression's declared type. For example,
+Append `, t` for the expression's declared type (including RTTI type
+resolution when available). For example,
 `var "seed, t"` reports `int` when `seed` has that type in the saved frame.
 Ordinary C arrays and data pointers use stock spacing such as
 `const unsigned int[2]` and `unsigned int(*)[4]`.
@@ -2413,9 +2466,12 @@ output module and voice. Pass the sink's `SinkId` to `--sink` for WAV export.
 |---|---|
 | `sampler/` | psp2prof: a taiHEN kernel plugin that samples every core's PC (CoreSight), its thread and process, a syscall's user caller, and optionally its PMU counters; `psp2prof.vpk` (PSP2PROF0) loads it |
 | `psp2prof.py` | Asks the loaded plugin for a capture over host0: and waits for it; `--pmu` also counts up to six Cortex-A9 PMU events per core (cache refills, stall cycles, ...) next to each PC sample; the kernel keeps the PMU per thread, so `--pmu-pid` sets them in one process's threads |
+| `waits.py` | Summarizes per-thread running/ready/waiting time, wait objects, syscalls, and callers from a `psp2prof.py --waits` capture |
 | `pmu_attr.py` | Credits a `--pmu` capture's counts to the functions its PC samples landed in: rates per phase of a thread (cache refills and stall cycles per 1000 cycles) |
 | `vita_prof.py` | Sony's DTrace sampler over DECI4p: user and kernel PCs, or register and stack snapshots for call stacks |
-| `dtrace_script.py` | Runs a compiled DTrace script on the DevKit and exports probe records and aggregates as JSON Lines |
+| `dtrace_script.py` | Runs a compiled DTrace script on the DevKit and exports probe records and aggregates as JSON Lines, with optional native formatting and destructive `-w` `system()` support |
+| `dtrace_link.py` | Generates Vita USDT provider headers, patched ARM/Thumb objects, and registration ELF/DOF objects (`-G`) validated against Vita 3.65 `dtrace_difo_validate` |
+| `patches/` | `oracle-libdtrace-1.2.1-linkmode-primary.patch`: adds `-x linkmode=primary`, `-x primarymods=...`/`DTRACE_PRIMARY_MODULES`, `DTRACE_KALLMODSYMS`, and fixes ILP32 `dt_symbol_to_elfsym()` in Oracle `libdtrace` 1.2.1 |
 | `unwind_snapshots.py` | Unwinds `vita_prof.py`'s snapshots with the ELF's DWARF CFI (libdw); `arm32_cfi.py` and `elf32.py` are its parts |
 | `leaf_callers.py` | Callers of samples DWARF CFI cannot unwind (Sony's modules, asm memcpy/memset, divisions), from DTrace or psp2prof snapshots; moves psp2prof's to their callers for `unwind_snapshots.py` |
 | `perf_data.py` | Turns psp2prof captures or DTrace samples (with stacks) into perf.data for hotspot and perf |
@@ -2532,6 +2588,10 @@ and `-x unodefs`, then pass `--user-symbol NAME=ADDRESS` with the runtime
 address. The runner records the binding and applies it to the user relocation
 in memory before enabling the program. It uses a staged upload for loaded
 user relocations to meet the firmware's eight-byte address alignment.
+To build Oracle `libdtrace` 1.2.1 with `-x linkmode=primary` support
+(`-x primarymods=...` / `DTRACE_PRIMARY_MODULES`, `DTRACE_KALLMODSYMS`, and
+the ILP32 `dt_symbol_to_elfsym()` fix), apply
+`profile/patches/oracle-libdtrace-1.2.1-linkmode-primary.patch`.
 The command receives the script path and a new output path. A Wine wrapper
 can convert those paths with `winepath -w` before invoking the adapter.
 The runner uses acknowledged DTRACEP chunks for programs above the SDK's
@@ -2645,6 +2705,11 @@ Active wrapped negative `aggrate` and `switchrate` values retain their
 original signed values in option records. The runner spaces snapshot
 sweeps at least 100 ms apart during a negative interval and resumes the
 original polling phase when a positive interval arrives.
+During a live capture, mid-trace `setopt("ctypes", PATH)` and
+`setopt("dtypes", PATH)` open and write the requested CTF report files
+(reporting `DTRACEFLT_LIBRARY` if creation fails while continuing the
+trace); offline saved-capture replay refuses those host writes cleanly
+with `CaptureOptionUnresolved`.
 
 `-b` and `-x` override file settings. Run the script with `--help` for
 the accepted option names. The runner supports `switch`, `fill`, `ring`
@@ -2741,18 +2806,19 @@ compilation, pass it with `--translator-dof FILE`. The linker checks the
 member declarations and provider bindings against the source, then validates
 the saved member instructions. This path runs without a compiler.
 
-The linker imports the compiler's integer member DIF, including
-comparisons, tests, and forward branches within the same member.
-It also imports compiler-declared `this->` scalar integer locals with
-1-, 2-, 4-, or 8-byte CTF widths. Each member must assign a local on every
-path before reading it.
-Division and remainder require a literal divisor on every path to the
-instruction. Unsigned divisors must be positive. Signed divisors must
-be nonzero and different from `-1`. The linker follows literal
-loads, register copies, and initialized scalar locals through forward
-branches. Expressions that use arbitrary memory, globals, calls or
-external relocations fall outside this path. Use `--read-program` to
-inspect the export links, members and local slots in a raw DOF.
+The linker imports compiler-emitted translator member DIF validated against
+Vita 3.65 `dtrace_difo_validate`: opcodes 1–77, `args`/`uregs` arrays,
+comparisons, tests, forward branches, `this->` scalar locals (1/2/4/8-byte
+CTF widths, initialized on every path), probe-context scalars (`timestamp`,
+`vtimestamp`, `pid`, `tid`, `errno`, and Vita `__SCE__` variables
+`0x0200..0x020f`), all 26 non-destructive Vita subroutines (including endian
+helpers `htons`/`htonl`/`htonll`/`ntohs`/`ntohl`/`ntohll` and string
+helpers), `string`/`typedef string`/`-x strsize=N`/`<string s>` inputs, and
+by-reference `struct`/`union`/`array` members.
+Division and remainder require a proved-safe divisor on every path to the
+instruction (unsigned divisors positive; signed divisors nonzero and
+different from `-1`). Use `--read-program` to inspect the export links,
+members and local slots in a raw DOF.
 
 The DevKit 3.65 USDT runtime supplies R0–R3 and reports zero for the
 remaining slots. For an identity argument map, an undeclared raw `argN`
@@ -2788,8 +2854,13 @@ Build the Linux formatter with the same libdtrace development headers to
 render `printf()`, `printa()` and stack actions. Each rendered action adds a `text` field
 to its first record in the JSONL output. Like Sony's DTrace consumer, the
 runner collects the aggregation buffers before consuming the trace
-records for that pass. JSONL preserves a `system()` action as inert data.
-Its first field includes `system.format_hex` and the recorded arguments.
+records for that pass. By default (and during offline replay), JSONL
+preserves a `system()` action as inert data (`system.format_hex`,
+`system.command`, and recorded arguments). During a live capture with
+destructive mode enabled (`-w`, `-x destructive`, or `#pragma D option destructive`)
+and `--formatter`, the runner flushes formatted output and executes the
+formatted command through `/bin/sh -c`, matching stock
+`libdtrace10.dll:dtrace_system` (ignoring nonzero child exit status).
 The formatter applies `clear()`, `trunc()`,
 `normalize()`, and `denormalize()` in record order. The final aggregation
 rows retain raw values and include the normalization factor when present.
@@ -2861,16 +2932,20 @@ on the PC turns one or more of those files into the profile for `-fprofile-instr
 
 | Tool | What it does |
 |---|---|
-| `recorder/` | Hooks for a GXM app: four live metric groups, all 54 GPU trace groups (.rzlv), and snapshots (.sgx) |
+| `recorder/` | Hooks for a GXM app: four live metric groups, all 54 GPU trace groups (.rzlv), and snapshots (.sgx, including GPU-fault salvage) |
 | `target.py` | Sends trace and next-frame requests to Sony's loaded Razor modules over DECI4p |
 | `rzlv.py` | Decodes `.rzlv` and native `.pmon` counters, sampled signals and GPU process/frame/scene/draw/tile records |
-| `sgx_capture.py` | Reads native `.sgx` and GPU `.rzr` snapshots and exports memory, shader programs, surfaces, uniforms and indices |
-| `pamp.py`, `cpu_trace.py`, `pft.py` | Capture DevKit PA/PTM data, decode scheduling and syscalls, and reconstruct PTM ranges and matched calls with OpenCSD |
-| `pc_samples.py`, `rzr.py`, `rzr_write.py`, `occam.py` | Decode native Function Sampling, read and write CPU RZR, and convert Razor exports between XML and SQLite |
-| `rep.py`, `replay.py`, `player/` | Prepare native replay images, run the VitaSDK-built replay player on the DevKit and retrieve surfaces |
+| `sgx_capture.py` | Reads native `.sgx` and GPU `.rzr` snapshots and exports memory, shader programs, surfaces, uniforms, texture browser tables, and indices |
+| `shader_perf.py`, `usse.py` | SGX543 USSE disassembly, unified MOE/`SMLSI`/`SETFC` worklist propagation, cycle/loop/path/texture/warning analysis, and `psp2shaderperf` parity (`-lang en/jp`) |
+| `pamp.py`, `cpu_trace.py`, `pft.py` | Capture DevKit PA/PTM data, decode scheduling and syscalls, and reconstruct PTM ranges and matched calls at physical 222/333/444 MHz with OpenCSD (strictly measured `[min, max]` hardware bounds by default) |
+| `pc_samples.py`, `rzr.py`, `rzr_write.py`, `occam.py`, `occam_cli.py` | Decode native Function Sampling, read and write CPU RZR, export Occam-schema-compliant SQLite/XML/CSV (Sony stock projections by default, including per-carrier Fiber/ULT charts), and run Occam CLI queries (`plot-function`, `function-chart`, `find-function`) |
+| `function_report.py`, `heatmap.py` | Per-function disassembly/timing drilldown and timeline heatmaps |
+| `rep.py`, `replay.py`, `player/` | Compile and relocate native `.rep` replay images (including later-frame vertex output), run the VitaSDK-built replay player on the DevKit and retrieve surfaces |
 
 [Razor capture and analysis](razor/README.md) has commands and prerequisites.
-[The Razor and Occam checklist](razor/PARITY.md) tracks host, capture and
+[SDK operation inventory](razor/parity/README.md) (**1,949 of 1,969** in-scope rows
+verified, **98.98%**), [remaining work audit](razor/parity/REMAINING.md), and
+[the Razor and Occam checklist](razor/PARITY.md) track host, capture and
 DevKit verification.
 
 ## retail-cp/
@@ -2884,6 +2959,14 @@ DevKit verification.
 | `words.c`, `report.c` | The host's commands over TTYP7; the boot report in `ur0:data/retail-debug/` |
 | `port_modules.py` | Ports the decrypted DevKit modules (see [What you need](#what-you-need)) to `*-retail.skprx` |
 | `CMakeLists.txt` | Builds retail-cp.skprx with VitaSDK |
+
+## Credits
+
+Huge credit and thanks to **[Grarak](https://github.com/Grarak)** for authoring the initial
+**[Grarak/psp2-tooling](https://github.com/Grarak/psp2-tooling)** project, reverse-engineering
+the DevKit USB/CP DECI4p links, `retail-cp/`, `psp2prof` (CoreSight + PMU sampling), DTrace
+unwinding, `pgo/` LLVM profile runtime support, and the initial Razor GPU tooling that made
+`vita-devkit-tools` possible.
 
 ## License
 
