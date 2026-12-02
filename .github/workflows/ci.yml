@@ -70,5 +70,16 @@ jobs:
           sys.exit(1 if fail else 0)
           "
 
+      - name: Run deci4p-unlock host C tests (ASan + UBSan)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cc -I deci4p-unlock/src -Wall -Wextra -Werror -fsanitize=address,undefined \
+            deci4p-unlock/tests/test_logic.c -o /tmp/deci4p_unlock_test_logic
+          /tmp/deci4p_unlock_test_logic
+          cc -I deci4p-unlock/tests/mock_include -I deci4p-unlock/src -Wall -Wextra -Werror \
+            -fsanitize=address,undefined deci4p-unlock/tests/test_loader.c -o /tmp/deci4p_unlock_test_loader
+          /tmp/deci4p_unlock_test_loader
+
       - name: Run full host unit test suite
         run: uv run python -m unittest discover -s razor/tests

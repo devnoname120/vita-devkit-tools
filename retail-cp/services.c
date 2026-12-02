@@ -139,6 +139,7 @@ static const struct service services[] = {
     {"ur0:tai/ctrlp-retail.skprx", "ctrlp", 0, 0, 0, 1},
     {"ur0:tai/loadp-retail.skprx", "loadp", 0, 0, 0, 1},
     {"ur0:tai/drfp-retail.skprx", "drfp", 0, 0, 0, 1},
+    {"ur0:tai/rdrfp-retail.skprx", "rdrfp", 0, 0, 0, 1},
     {"ur0:tai/dbgp-retail.skprx", "dbgp", 0, 0, 0, 1},
     /* Its start panics when its heap (patched to 4 MiB of PhyCont) cannot be created. */
     {"ur0:tai/dtracep-retail.skprx", "dtracep", 0, 4u << 20, 0, 1},
@@ -277,6 +278,36 @@ static void services_wait_for_shell(void)
     record("services-waited-ms", (int)(waited / 1000));
 }
 
+static void load_optional_unlock(void)
+{
+    static const char *const candidates[] = {
+        "ur0:tai/deci4p_unlock.skprx",
+        "ur0:tai/rdrfp_unlock.skprx",
+    };
+    tai_module_info_t info;
+    SceIoStat st;
+
+    /* Skip if already loaded by taiHEN (e.g. via *KERNEL in config.txt). */
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (taiGetModuleInfoForKernel(KERNEL_PID, "deci4p_unlock", &info) >= 0) {
+        return;
+    }
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (taiGetModuleInfoForKernel(KERNEL_PID, "rdrfp_unlock", &info) >= 0) {
+        return;
+    }
+
+    for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        memset(&st, 0, sizeof(st));
+        if (ksceIoGetstat(candidates[i], &st) >= 0) {
+            load(candidates[i], "deci4p-unlock-load");
+            return;
+        }
+    }
+}
+
 int load_services(unsigned heap)
 {
     int failures = early_failures;
@@ -310,5 +341,6 @@ int load_services(unsigned heap)
             failures++;
         }
     }
+    load_optional_unlock();
     return failures;
 }

@@ -100,6 +100,13 @@ starts, so plan what to measure, when (seconds after the launch) and for how lon
   `profile/sampler` (`psp2prof.vpk`, title `PSP2PROF0`) and `devkit/vpk_promoter`, and
   installs the VPK. It has to be installed: taiHEN gives the kernel-module load only to
   installed unsafe apps, not to a SELF launched from `host0:`.
+- **Recommended `deci4p-unlock`:** `deci4p-unlock/` (formerly `rdrfp-unlock`) builds
+  `deci4p_unlock.skprx` to unlock all 16 RDRFP partitions (`ur0:`, `os0:`, `vs0:`, …),
+  non-debuggable LOADP/DBGP targets, and kernel DTrace across DevKit firmware 3.50–4.00.
+  Install with `vita-devkit plugin install deci4p-unlock/build/deci4p_unlock.skprx --reboot`
+  (works even with HENkaku Unsafe Homebrew disabled). On a retail Vita, copying
+  `deci4p_unlock.skprx` to `ur0:tai/` is enough — `retail-cp` auto-loads it after starting
+  the ported DECI4p services.
 
 ## Once per retail Vita
 

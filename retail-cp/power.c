@@ -330,7 +330,7 @@ static void uninstall_files(void)
     static const char *const plugins[] = {
         "retail-cp.skprx", "dbgusb-retail.skprx", "dfmgr-retail.skprx",
         "syslibtrace-retail.skprx", "pamgr-retail.skprx", "ttyp-retail.skprx", "userp-retail.skprx",
-        "ctrlp-retail.skprx", "loadp-retail.skprx", "drfp-retail.skprx", "dbgp-retail.skprx",
+        "ctrlp-retail.skprx", "loadp-retail.skprx", "drfp-retail.skprx", "rdrfp-retail.skprx", "dbgp-retail.skprx",
         "dtracep-retail.skprx", "vcp-retail.skprx"};
     static SceIoDirent entry;
     static char path[300];

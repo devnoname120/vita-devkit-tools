@@ -92,7 +92,15 @@ Other install / checkout options:
 | `vcp_capture.py` | Screenshot of what VitaOS displays (VCP), standalone or through a running `deci4p_host.py` |
 | `session.sh` | One boot: power up, optional VPK install, launch apps with timed HDMI grabs, audio, input and commands, power off |
 | `vpk_promote.py` (`vita-devkit promote`, `vita-retail promote`) | Extract a `.vpk` or unpacked app folder, synthesize a clean-room debug `head.bin` (no VitaShell template needed), and promote it over an existing `--socket` or standalone USB/TCP link (optional `--launch`, `--power-on`/`--power-off`, `--via-rdrfp`) |
-| `vpk_promoter/`, `power_probe/` | On-device VitaSDK utilities: VPK promoter (`main.c`, `stage.py` with clean-room `head.bin` synthesis) and periodic `ScePower` battery/clock probing |
+| `tai_install.py` (`vita-devkit plugin`) | Install, remove, or inspect `ur0:tai/` `.skprx`/`.suprx` plugins and `config.txt` without Unsafe Homebrew (atomic apply + backup via `tai_installer/`) |
+| `vpk_promoter/`, `tai_installer/`, `power_probe/` | On-device VitaSDK utilities: VPK promoter (`main.c`, `stage.py`), `ur0:tai/` plugin installer, and periodic `ScePower` battery/clock probing |
+
+> **Recommended DECI4p kernel unlocker (`deci4p-unlock/`):** Builds `deci4p_unlock.skprx` (v2.0,
+> formerly `rdrfp-unlock`) for DevKits (firmware 3.50–4.00) and `retail-cp` retail Vitas to lift
+> host-facing restrictions across all 8 DECI4p kernel modules — exposing all 16 RDRFP partitions
+> (`ur0:`, `os0:`, `vs0:`, …), non-debuggable LOADP/DBGP targets, and kernel DTrace. See
+> [`deci4p-unlock/README.md`](deci4p-unlock/README.md) (works with both `vita-devkit` and official
+> Sony Neighborhood / Target Manager).
 | `retail_vita.py` (`vita-retail`, `retail_vita.sh`) | Retail Vita only (Linux, macOS, Windows): copy files on and off, list directories, reset, and uninstall `retail-cp` over the USB link alone |
 
 For live debugging, get the process ID from the native process snapshot or
@@ -2935,6 +2943,7 @@ yourself:
 | `deci4p_ctrlp.elf` | buttons, sticks and touch (CTRLP) |
 | `deci4p_loadp.elf` | launch and kill (LOADP) |
 | `deci4p_drfp.elf` | host0: (DRFP) |
+| `deci4p_rdrfp.elf` | target filesystem (RDRFP) |
 | `deci4p_dbgp.elf` | debugger and core dumps (DBGP) |
 | `deci4p_dtracep.elf` | DTrace |
 | `deci4p_vcp.elf` | screenshots (VCP) |
@@ -2951,7 +2960,10 @@ retail-cp/port_modules.py --modules DEVKIT_FS/os0/kd --out build/retail-modules
 Copy `retail-cp.skprx` and the `*-retail.skprx` files to `ur0:tai/`, add
 `ur0:tai/retail-cp.skprx` under `*KERNEL` in `ur0:tai/config.txt` (above other USB plugins) and
 reboot. The first copy needs VitaShell or FTP; after that `devkit/retail_vita.sh put` works over
-USB.
+USB. To also lift host-facing DECI4p restrictions (full RDRFP access to `ur0:`/`os0:`/`vs0:`,
+non-debuggable DBGP/LOADP targets, kernel DTrace), build [`deci4p-unlock/`](deci4p-unlock/README.md)
+(formerly `rdrfp-unlock`) and copy `deci4p_unlock.skprx` into `ur0:tai/` — `retail-cp` loads it
+automatically after the ported DECI4p services start.
 
 ### What changes on the Vita
 

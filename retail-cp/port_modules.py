@@ -57,7 +57,7 @@ MODULES = {
     'deci4p_dfmgr': 'dfmgr-retail',
     # Target Manager services and their providers: their SceDipswForDriver
     # checks read the bits the retail-cp plugin sets through ksceKernelSetDipsw.
-    # ttyp/userp/loadp/drfp allocate from the DevKit Tool partition
+    # ttyp/userp/loadp/drfp/rdrfp allocate from the DevKit Tool partition
     # (0x10f0d006), which retail lacks; those sites go to retail PhyCont
     # (0x1080d006) below. syslibtrace/pamgr/ctrlp port patchless.
     'syslibtrace': 'syslibtrace-retail',
@@ -67,6 +67,7 @@ MODULES = {
     'deci4p_ctrlp': 'ctrlp-retail',
     'deci4p_loadp': 'loadp-retail',
     'deci4p_drfp': 'drfp-retail',
+    'deci4p_rdrfp': 'rdrfp-retail',
     # DTrace (vita_prof.py over 0x29000) and the VitaOS screenshot (vcp_capture.py).
     'deci4p_dbgp': 'dbgp-retail',
     'deci4p_dtracep': 'dtracep-retail',
@@ -126,6 +127,11 @@ PATCHES = {
     'deci4p_drfp': (
         (0x81000556, 'c1f2f003', 'c1f28003', 'retail PhyCont heap'),
         (0x8100066c, 'c1f2f001', 'c1f28001', 'retail PhyCont memory blocks'),
+    ),
+    'deci4p_rdrfp': (
+        (0x810001f6, 'c1f2f006', 'c1f28006', 'retail PhyCont heap'),
+        (0x81000a62, 'c1f2f001', 'c1f28001', 'retail PhyCont packet and bulk buffers'),
+        (0x81000ed0, 'c1f2f006', 'c1f28006', 'retail PhyCont FS worker stack'),
     ),
     'deci4p_dbgp': tuple(
         (address, 'c1f2f0%02x' % reg, 'c1f280%02x' % reg, 'retail PhyCont')

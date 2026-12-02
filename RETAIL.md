@@ -30,7 +30,7 @@ for both:
   - records a kernel exception in Syscon's scratch pad and restarts the Vita (see below);
   - writes a report to `ur0:data/retail-debug/cp.txt`.
 - The DevKit's DECI4p modules: dbgusb, dfmgr, syslibtrace, pamgr, ttyp, userp, ctrlp, loadp,
-  drfp, dbgp, dtracep and vcp. `retail-cp/port_modules.py --modules <DevKit
+  drfp, rdrfp, dbgp, dtracep and vcp. `retail-cp/port_modules.py --modules <DevKit
   fs_dec/os0/kd> --out <dir>` makes the `*-retail.skprx` files from the decrypted 3.65 DevKit
   modules, which this repository does not provide (the README lists them). It moves
   allocations off the DevKit-only Tool memory partition and patches dfmgr to use USB in place
@@ -41,7 +41,8 @@ On the Vita, in `ur0:tai/`:
 ```
 retail-cp.skprx  dbgusb-retail.skprx  dfmgr-retail.skprx  syslibtrace-retail.skprx
 pamgr-retail.skprx  ttyp-retail.skprx  userp-retail.skprx  ctrlp-retail.skprx
-loadp-retail.skprx  drfp-retail.skprx  dbgp-retail.skprx  dtracep-retail.skprx  vcp-retail.skprx
+loadp-retail.skprx  drfp-retail.skprx  rdrfp-retail.skprx  dbgp-retail.skprx
+dtracep-retail.skprx  vcp-retail.skprx
 ```
 
 and in `ur0:tai/config.txt`:
@@ -50,6 +51,12 @@ and in `ur0:tai/config.txt`:
 *KERNEL
 ur0:tai/retail-cp.skprx
 ```
+
+Recommended: drop `deci4p_unlock.skprx` (built from `deci4p-unlock/`, formerly `rdrfp-unlock`)
+into `ur0:tai/` to lift host-facing DECI4p policy restrictions (all 16 RDRFP volumes including
+`ur0:`/`os0:`/`vs0:`, non-debuggable DBGP/LOADP targets, and kernel DTrace). `retail-cp`
+detects and loads it automatically after the ported services start (no extra `*KERNEL` entry
+needed).
 
 On a real Vita retail-cp keeps development mode (switch 0x9F) and hardware debug (0xE4) on in
 Ernie's bootparam block, as a DevKit's CP does: a boot without either arms both and restarts
