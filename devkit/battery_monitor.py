@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Read, record and control the SDK Battery Monitor service over CP USB or TCP."""
 import argparse
+import csv
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -399,6 +401,143 @@ def inspect_capture(filename):
                 power=power, battery=battery, voltages=voltages)
 
 
+_CLOCK_RE = re.compile(r'^(\d{1,2}):(\d{2}):(\d{2})[:.](\d+)$')
+
+
+def parse_timestamp_seconds(text):
+    """Parse Battery Monitor HH:MM:SS:mmmm (or ISO-8601) timestamps to seconds."""
+    if not text:
+        return None
+    match = _CLOCK_RE.match(text.strip())
+    if match:
+        hours, minutes, seconds, frac = match.groups()
+        # Sony Battery Monitor writes 4 digits for milliseconds (e.g. :0123 = 123 ms);
+        # standard 3/6 digit fractional seconds also work cleanly.
+        if len(frac) == 4 and frac.startswith('0'):
+            sub = int(frac) / 1000.0
+        else:
+            sub = int(frac) / (10 ** len(frac))
+        return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + sub
+    try:
+        dt = datetime.fromisoformat(text.strip().replace('Z', '+00:00'))
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def capture_timeseries(capture):
+    """Convert inspect_capture() output into ordered PlotJuggler-ready rows and column names."""
+    channels = {ch['id']: ch for ch in capture.get('channels', ())}
+    power = capture.get('power', ())
+    battery = capture.get('battery', ())
+    voltages = capture.get('voltages', ())
+    count = max(len(power), len(battery), len(voltages))
+    if count == 0:
+        return ['time_s', 'timestamp'], []
+
+    # Discover stable column ordering across all samples.
+    power_cols = []
+    seen_cols = set()
+
+    def register(col):
+        if col not in seen_cols:
+            seen_cols.add(col)
+            power_cols.append(col)
+
+    def channel_label(ch_id, reading=None):
+        info = channels.get(ch_id, reading or {})
+        name = (info.get('name') or f'ch{ch_id}').strip()
+        return name
+
+    for sample in power:
+        for reading in sample.get('readings', ()):
+            name = channel_label(reading['id'], reading)
+            unit = reading.get('unit') or ''
+            if reading.get('value') is not None:
+                register(f'{name}_{unit}' if unit else name)
+            if reading.get('milliwatts') is not None:
+                register(f'{name}_mW')
+    for sample in voltages:
+        for reading in sample.get('readings', ()):
+            if reading.get('volts') is not None:
+                name = channel_label(reading['id'])
+                register(f'{name}_V')
+    for sample in battery:
+        for reading in sample.get('readings', ()):
+            name = reading.get('name') or f"BATTERY_{reading['id']}"
+            unit = reading.get('unit') or ''
+            register(f'{name}_{unit}' if unit else name)
+            if unit == 'K' and reading.get('value') is not None:
+                register(f'{name}_C')
+
+    columns = ['time_s', 'timestamp', *power_cols]
+    rows = []
+    origin = None
+    day_offset = 0.0
+    prev_raw = None
+    for index in range(count):
+        p_sample = power[index] if index < len(power) else None
+        b_sample = battery[index] if index < len(battery) else None
+        v_sample = voltages[index] if index < len(voltages) else None
+        ts_text = next((s['timestamp'] for s in (p_sample, b_sample, v_sample)
+                        if s and s.get('timestamp')), '')
+        parsed = parse_timestamp_seconds(ts_text)
+        if parsed is not None:
+            if prev_raw is not None and parsed + 43200.0 < prev_raw:
+                day_offset += 86400.0
+            prev_raw = parsed
+            abs_s = parsed + day_offset
+            if origin is None:
+                origin = abs_s
+            time_s = round(abs_s - origin, 6)
+        else:
+            time_s = float(index)
+
+        row = {'time_s': time_s, 'timestamp': ts_text}
+        if p_sample:
+            for reading in p_sample.get('readings', ()):
+                name = channel_label(reading['id'], reading)
+                unit = reading.get('unit') or ''
+                if reading.get('value') is not None:
+                    row[f'{name}_{unit}' if unit else name] = reading['value']
+                if reading.get('milliwatts') is not None:
+                    row[f'{name}_mW'] = round(reading['milliwatts'], 6)
+        if v_sample:
+            for reading in v_sample.get('readings', ()):
+                if reading.get('volts') is not None:
+                    row[f"{channel_label(reading['id'])}_V"] = reading['volts']
+        if b_sample:
+            for reading in b_sample.get('readings', ()):
+                name = reading.get('name') or f"BATTERY_{reading['id']}"
+                unit = reading.get('unit') or ''
+                val = reading.get('value', reading.get('raw'))
+                if val is not None:
+                    row[f'{name}_{unit}' if unit else name] = val
+                    if unit == 'K':
+                        row[f'{name}_C'] = round(val - 273.15, 2)
+        rows.append(row)
+    return columns, rows
+
+
+def export_csv(capture, destination):
+    """Write PlotJuggler-compatible CSV from inspect_capture() data."""
+    columns, rows = capture_timeseries(capture)
+
+    def write_to(stream):
+        writer = csv.DictWriter(stream, fieldnames=columns, restval='', lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(rows)
+
+    if hasattr(destination, 'write'):
+        write_to(destination)
+        return len(rows)
+    path = Path(destination)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8', newline='') as handle:
+        write_to(handle)
+    return len(rows)
+
+
 def battery_setting(text):
     name, delimiter, raw = text.partition('=')
     if not delimiter or name not in BATTERY_WRITE_LIMITS:
@@ -435,8 +574,12 @@ def main():
     capture.add_argument('output', type=Path)
     capture.add_argument('--seconds', required=True, type=float)
     capture.add_argument('--interval-ms', type=int, default=500)
-    inspect = commands.add_parser('inspect', help='read an SDK Battery Monitor capture as JSON')
+    inspect = commands.add_parser('inspect', help='read an SDK Battery Monitor capture as JSON (or --csv for PlotJuggler)')
     inspect.add_argument('file', type=Path)
+    inspect.add_argument('--csv', type=Path, help='export PlotJuggler-ready CSV time series')
+    csv_cmd = commands.add_parser('csv', help='export an SDK Battery Monitor capture to PlotJuggler CSV')
+    csv_cmd.add_argument('file', type=Path)
+    csv_cmd.add_argument('output', type=Path, nargs='?', help='output CSV path (default: stdout)')
     commands.add_parser('ac', help='read the reported AC supply state')
     charge = commands.add_parser('set-charge', help='set and read back the emulated battery charge')
     charge.add_argument('level', type=lambda value: int(value.removesuffix('%')))
@@ -451,8 +594,18 @@ def main():
         parser.error('Expected a valid TCP port')
     if args.unit is not None and (not args.host or not 0 <= args.unit <= 0xffffffff):
         parser.error('--unit needs --host and a 32-bit unit ID')
+    if args.command == 'csv':
+        capture_data = inspect_capture(args.file)
+        if args.output is None or str(args.output) == '-':
+            export_csv(capture_data, sys.stdout)
+        else:
+            count = export_csv(capture_data, args.output)
+            print(json.dumps(dict(file=str(args.output), samples=count), indent=2, ensure_ascii=False))
+        return
     if args.command == 'inspect':
         report = inspect_capture(args.file)
+        if args.csv is not None:
+            report['csv'] = dict(file=str(args.csv), samples=export_csv(report, args.csv))
     elif args.host:
         with NetworkLink(args.host, args.port, args.timeout) as relay:
             if args.unit is not None:

@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,7 @@ if str(REPO_ROOT / 'devkit') not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / 'devkit'))
 
 import host_compat
+import retail_vita
 from vita_devkit_tools import cli
 
 
@@ -76,6 +78,172 @@ class CliPackagingTests(unittest.TestCase):
             {'idVendor': 0x054C, 'idProduct': 0x0432},
             {'backend': fallback_backend, 'idVendor': 0x054C, 'idProduct': 0x0432},
         ])
+
+    def test_retail_vita_cross_platform_operations_and_retry(self):
+        self.assertEqual(retail_vita.vita_basename('ur0:data/retail-debug/cp.txt'), 'cp.txt')
+        self.assertEqual(retail_vita.vita_basename('ux0:foo.bin'), 'foo.bin')
+        with self.assertRaises(retail_vita.RetailVitaError):
+            retail_vita.vita_basename('ux0:/')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / 'work'
+            host0 = Path(tmp) / 'host0'
+            local_src = Path(tmp) / 'plugin.skprx'
+            local_src.write_bytes(b'PRXDATA')
+
+            now = [100.0]
+            usb_states = [True]
+            spawns = []
+            stopped = []
+            sent = []
+            stderr_buf = StringIO()
+
+            def monotonic():
+                return now[0]
+
+            def sleep(dt):
+                now[0] += dt
+
+            def fake_spawn(tools_dir, h0, sock, w, log_out):
+                attempt = len(spawns) + 1
+                spawns.append((h0, sock, w))
+                if attempt == 1:
+                    log_out.write_text('usb stuck, resetting\n', encoding='utf-8')
+                    return SimpleNamespace(pid=41001, poll=lambda: 1)
+                (w / 'deci4p.log').write_text('protocol 0x80030007\nprotocol 0x11100\n', encoding='utf-8')
+                return SimpleNamespace(pid=41002, poll=lambda: None)
+
+            def fake_send(sock, *words):
+                sent.append(words)
+                tty = work / 'tty.log'
+                existing = tty.read_text(encoding='utf-8') if tty.exists() else ''
+                if words[:2] == ('power', 'copy'):
+                    src, dst = words[2], words[3]
+                    if src.endswith('config.txt') and dst.startswith('host0:/'):
+                        (host0 / dst.split('/', 1)[1]).write_bytes(
+                            b'*KERNEL\r\nur0:tai/retail-cp.skprx\r\nur0:tai/other.skprx\r\n'
+                        )
+                    elif src == retail_vita.REPORT_PATH and dst.startswith('host0:/'):
+                        (host0 / 'cp.txt').write_text('boot=ok\ncomplete 12ms\n', encoding='utf-8')
+                    tty.write_text(existing + f'[KTTY0] [retail-cp] copy {src} -> {dst}: 0x00000000 (10 bytes)\n',
+                                   encoding='utf-8')
+                elif words[:2] == ('power', 'list'):
+                    target = words[2]
+                    tty.write_text(
+                        existing
+                        + f'[KTTY0] [retail-cp] list {target}: 128 2026-01-01 config.txt\n'
+                        + f'[KTTY0] [retail-cp] list {target}: 1 entries\n',
+                        encoding='utf-8',
+                    )
+                elif words == ('power', 'reset'):
+                    usb_states[:] = [False, True]
+                elif words == ('power', 'uninstall'):
+                    usb_states[:] = [False]
+                return 'ok'
+
+            def usb_present():
+                if len(usb_states) > 1:
+                    return usb_states.pop(0)
+                return usb_states[0]
+
+            client = retail_vita.RetailVitaClient(
+                work=work,
+                host0=host0,
+                usb_present=usb_present,
+                probe_socket=lambda sock: len(spawns) >= 2 and (work / 'deci4p.log').exists(),
+                send_cmd=fake_send,
+                spawn_host=fake_spawn,
+                stop_pid=lambda pid: stopped.append(pid),
+                sleep=sleep,
+                monotonic=monotonic,
+                stderr=stderr_buf,
+            )
+
+            with patch.object(retail_vita, 'pid_is_running', return_value=True):
+                # First ensure_host retries after attempt 1 exits, then succeeds on attempt 2.
+                fetched = client.get('ur0:tai/config.txt')
+                self.assertEqual(fetched, host0 / 'config.txt')
+                self.assertEqual(len(spawns), 2)
+                self.assertIn('usb stuck, resetting', stderr_buf.getvalue())
+
+                # Subsequent commands reuse the running host without respawning.
+                client.put(local_src, 'ur0:tai/plugin.skprx')
+                self.assertEqual((host0 / 'plugin.skprx').read_bytes(), b'PRXDATA')
+                self.assertEqual(len(spawns), 2)
+
+                entries = client.list_dir('ur0:tai')
+                self.assertEqual(entries, ['128 2026-01-01 config.txt', '1 entries'])
+
+                client.word(['memory'])
+                self.assertIn(('power', 'memory'), sent)
+
+                # Reset waits for USB drop & reconnect and polls cp.txt until ^complete.
+                elapsed = client.reset()
+                self.assertGreaterEqual(elapsed, 1)
+
+                # Uninstall removes only the retail-cp.skprx line, preserves CRLF, and stops host.
+                client.uninstall()
+                edited = (work / 'config.txt').read_bytes()
+                self.assertEqual(edited, b'*KERNEL\r\nur0:tai/other.skprx\r\n')
+                self.assertIn(41002, stopped)
+                self.assertFalse((work / 'deci4p.pid').exists())
+
+    def test_unified_three_cli_dispatch_and_power_helpers(self):
+        root = cli.runtime_root()
+        for table in (cli.ALIASES, cli.RETAIL_ALIASES, cli.ANALYZE_ALIASES):
+            for verb, rel in table.items():
+                with self.subTest(verb=verb, rel=rel):
+                    self.assertTrue((root / rel).is_file(), f'missing target {rel} for {verb}')
+
+        # Power verb translation for DevKit vs Retail
+        self.assertEqual(cli.translate_power_args(['state']), ['--state'])
+        self.assertEqual(cli.translate_power_args(['cycle', '--timeout', '5']), ['--power', 'cycle', '--timeout', '5'])
+        self.assertEqual(cli.translate_power_args(['state'], retail=True), ['--retail', '--state'])
+        self.assertEqual(cli.translate_power_args(['reset', '--timeout', '200'], retail=True),
+                         ['--retail', '--power', 'reset', '--timeout', '200'])
+        with self.assertRaisesRegex(SystemExit, 'DevKit CP board'):
+            cli.translate_power_args(['cycle'], retail=True)
+
+        # vita-devkit, vita-retail, and vita-analyze help + dispatch routing
+        for fn, expected in (
+            (cli.main, 'Live DevKit operations'),
+            (cli.main_retail, 'Live retail PS Vita operations'),
+            (cli.main_analyze, 'Hardware-agnostic offline analysis'),
+        ):
+            buf = StringIO()
+            with redirect_stdout(buf):
+                fn(['--help'])
+            self.assertIn(expected, buf.getvalue())
+
+        dispatched = []
+        with patch.object(cli, 'run_script', side_effect=lambda rel, argv=None: dispatched.append((rel, argv))):
+            cli.main(['power', 'off', '--wait', 'off'])
+            cli.main_retail(['--work', '/tmp/r', 'ls', 'ur0:tai'])
+            cli.main_retail(['console', '--follow'])
+            cli.main_retail(['host', '--host0', '/tmp/h'])
+            cli.main_retail(['power', 'state'])
+            cli.main_analyze(['occam', 'cap.rzr', '--sqlite', 'out.db'])
+            cli.main_analyze(['core', 'crash.psp2dmp'])
+
+        self.assertEqual(dispatched, [
+            ('devkit/devkit_console.py', ['--power', 'off', '--wait', 'off']),
+            ('devkit/retail_vita.py', ['--work', '/tmp/r', 'list', 'ur0:tai']),
+            ('devkit/devkit_console.py', ['--retail', '--follow']),
+            ('devkit/deci4p_host.py', ['--usb', '--host0', '/tmp/h']),
+            ('devkit/devkit_console.py', ['--retail', '--state']),
+            ('razor/occam.py', ['cap.rzr', '--sqlite', 'out.db']),
+            ('devkit/parse_core.py', ['crash.psp2dmp']),
+        ])
+
+        # Cross-CLI guardrails give clear guidance when misrouted
+        with self.assertRaisesRegex(SystemExit, 'vita-analyze occam'):
+            cli.main_retail(['occam'])
+        with self.assertRaisesRegex(SystemExit, 'vita-devkit ctrl'):
+            cli.main_retail(['ctrl'])
+        with self.assertRaisesRegex(SystemExit, 'vita-retail get'):
+            cli.main_analyze(['get'])
+        with self.assertRaisesRegex(SystemExit, 'vita-devkit power'):
+            cli.main_analyze(['power'])
 
 
 if __name__ == '__main__':

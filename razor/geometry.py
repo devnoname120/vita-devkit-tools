@@ -246,6 +246,254 @@ def mesh_obj(primitives, position, *, include_degenerate=False):
     return '\n'.join([*coords, *faces, ''])
 
 
+GLTF_MODE = {'point': 0, 'line': 1, 'triangle': 4}
+
+
+def mesh_buffers(primitives, position, *, include_degenerate=False, color=None, texcoord=None, normal=None):
+    """Build indexed 0-based vertex buffers and per-mode index lists for glTF 2.0 export."""
+    coordinates, vertices = {}, {}
+    indices_by_mode = {}
+    for row in primitives:
+        if row['degenerate'] and not include_degenerate:
+            continue
+        keys = [(row['instance_index'], index) for index in row['vertex_indices']]
+        for key in keys:
+            if key not in coordinates:
+                coordinates[key] = position(*key)
+        if row['kind'] == 'triangle' and not include_degenerate:
+            a, b, c = (coordinates[key] for key in keys)
+            u, v = tuple(b[i] - a[i] for i in range(3)), tuple(c[i] - a[i] for i in range(3))
+            if all(u[i] * v[j] == u[j] * v[i] for i, j in ((0, 1), (1, 2), (2, 0))):
+                continue
+        vert_ids = [vertices.setdefault(key, len(vertices)) for key in keys]
+        if 'edge_flags' in row:
+            for index, bit in enumerate((0x100, 0x200, 0x400)):
+                if row['edge_flags'] & bit:
+                    indices_by_mode.setdefault(1, []).extend((vert_ids[index], vert_ids[(index + 1) % 3]))
+        else:
+            mode = GLTF_MODE[row['kind']]
+            indices_by_mode.setdefault(mode, []).extend(vert_ids)
+
+    ordered_keys = list(vertices.keys())
+    positions = [tuple(float(c) for c in coordinates[key]) for key in ordered_keys]
+    extras = {}
+    for attr_name, fn, width in (('COLOR_0', color, 4), ('TEXCOORD_0', texcoord, 2), ('NORMAL', normal, 3)):
+        if fn is None or not ordered_keys:
+            continue
+        vals = []
+        valid = True
+        for key in ordered_keys:
+            v = fn(*key)
+            if v is None or len(v) < width or any(not isinstance(c, (int, float)) or not math.isfinite(c) for c in v[:width]):
+                valid = False
+                break
+            vals.append(tuple(float(c) for c in v[:width]))
+        if valid:
+            extras[attr_name] = vals
+    return positions, indices_by_mode, extras
+
+
+def encode_glb(mesh_entries):
+    """Encode one or more named meshes as a spec-compliant glTF 2.0 binary (.glb).
+
+    Each entry is a dict with keys: name, positions (list of 3-tuples),
+    indices_by_mode (dict of glTF mode int -> flat list of vertex indices),
+    and optional extras (dict mapping COLOR_0/TEXCOORD_0/NORMAL -> list of float tuples).
+    """
+    blob = bytearray()
+    buffer_views = []
+    accessors = []
+    meshes = []
+    nodes = []
+
+    def append_view(raw, *, target=None):
+        pad = (-len(blob)) % 4
+        if pad:
+            blob.extend(b'\x00' * pad)
+        offset = len(blob)
+        blob.extend(raw)
+        view = {'buffer': 0, 'byteOffset': offset, 'byteLength': len(raw)}
+        if target is not None:
+            view['target'] = target
+        idx = len(buffer_views)
+        buffer_views.append(view)
+        return idx
+
+    def append_accessor(view_idx, component_type, count, acc_type, *, mins=None, maxs=None):
+        acc = {
+            'bufferView': view_idx,
+            'componentType': component_type,
+            'count': count,
+            'type': acc_type,
+        }
+        if mins is not None and maxs is not None:
+            acc['min'] = mins
+            acc['max'] = maxs
+        idx = len(accessors)
+        accessors.append(acc)
+        return idx
+
+    for entry in mesh_entries:
+        positions = entry['positions']
+        indices_by_mode = entry['indices_by_mode']
+        extras = entry.get('extras') or {}
+        if not positions or not any(indices_by_mode.values()):
+            continue
+
+        pos_raw = b''.join(struct.pack('<3f', *p) for p in positions)
+        pos_view = append_view(pos_raw, target=34962)  # ARRAY_BUFFER
+        mins = [min(p[axis] for p in positions) for axis in range(3)]
+        maxs = [max(p[axis] for p in positions) for axis in range(3)]
+        pos_acc = append_accessor(pos_view, 5126, len(positions), 'VEC3', mins=mins, maxs=maxs)
+
+        attrs = {'POSITION': pos_acc}
+        for attr_name, acc_type, fmt in (
+            ('NORMAL', 'VEC3', '<3f'),
+            ('TEXCOORD_0', 'VEC2', '<2f'),
+            ('COLOR_0', 'VEC4', '<4f'),
+        ):
+            if attr_name in extras and len(extras[attr_name]) == len(positions):
+                raw = b''.join(struct.pack(fmt, *v) for v in extras[attr_name])
+                view = append_view(raw, target=34962)
+                attrs[attr_name] = append_accessor(view, 5126, len(positions), acc_type)
+
+        primitives = []
+        use_u32 = len(positions) > 65535
+        idx_fmt = '<I' if use_u32 else '<H'
+        idx_type = 5125 if use_u32 else 5123  # UNSIGNED_INT / UNSIGNED_SHORT
+        for mode, idx_list in sorted(indices_by_mode.items()):
+            if not idx_list:
+                continue
+            idx_raw = b''.join(struct.pack(idx_fmt, i) for i in idx_list)
+            idx_view = append_view(idx_raw, target=34963)  # ELEMENT_ARRAY_BUFFER
+            idx_acc = append_accessor(idx_view, idx_type, len(idx_list), 'SCALAR',
+                                      mins=[min(idx_list)], maxs=[max(idx_list)])
+            primitives.append({
+                'attributes': dict(attrs),
+                'indices': idx_acc,
+                'mode': mode,
+                'material': 0,
+            })
+
+        mesh_idx = len(meshes)
+        meshes.append({'name': entry['name'], 'primitives': primitives})
+        nodes.append({'name': entry['name'], 'mesh': mesh_idx})
+
+    if not meshes:
+        raise ValueError('No non-degenerate mesh geometry available for GLB export')
+
+    pad = (-len(blob)) % 4
+    if pad:
+        blob.extend(b'\x00' * pad)
+
+    gltf = {
+        'asset': {'version': '2.0', 'generator': 'vita-devkit-tools geometry.py'},
+        'scene': 0,
+        'scenes': [{'name': 'Scene', 'nodes': list(range(len(nodes)))}],
+        'nodes': nodes,
+        'meshes': meshes,
+        'materials': [{'name': 'DefaultDoubleSided', 'doubleSided': True,
+                       'pbrMetallicRoughness': {'baseColorFactor': [0.8, 0.8, 0.8, 1.0],
+                                                'metallicFactor': 0.0, 'roughnessFactor': 0.8}}],
+        'buffers': [{'byteLength': len(blob)}],
+        'bufferViews': buffer_views,
+        'accessors': accessors,
+    }
+    json_bytes = json.dumps(gltf, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b' ' * json_pad
+
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(blob)
+    header = struct.pack('<4sII', b'glTF', 2, total_length)
+    json_chunk = struct.pack('<II', len(json_bytes), 0x4E4F534A) + json_bytes
+    bin_chunk = struct.pack('<II', len(blob), 0x004E4942) + bytes(blob)
+    return header + json_chunk + bin_chunk
+
+
+def _replay_extra_accessors(draw, records):
+    """Build optional COLOR_0 and TEXCOORD_0 lookup functions from post-transform varyings."""
+    try:
+        columns = dict(vertex_varyings(draw))
+    except ValueError:
+        return None, None
+    by_key = {(row['instance_index'], row['vertex_index']): row['as_float32'] for row in records}
+    color_fn = None
+    color_regs = [columns.get(f'COLOR0.{c}') for c in 'xyzw']
+    if all(reg is not None for reg in color_regs):
+        def color_fn(instance, index):
+            vals = by_key.get((instance, index))
+            return [vals[reg] for reg in color_regs] if vals is not None else None
+    uv_fn = None
+    uv_regs = [columns.get(f'TEXCOORD0.{c}') for c in 'xy']
+    if all(reg is not None for reg in uv_regs):
+        def uv_fn(instance, index):
+            vals = by_key.get((instance, index))
+            return [vals[reg] for reg in uv_regs] if vals is not None else None
+    return color_fn, uv_fn
+
+
+def _input_extra_accessors(attributes, params):
+    """Build optional NORMAL/TEXCOORD_0/COLOR_0 lookup functions from input vertex streams."""
+    semantic_by_reg = {row['resource_index']: row.get('semantic_raw') for row in params}
+
+    def find_attr(semantic_id, name_hints):
+        for attr in attributes:
+            if not attr.get('available'):
+                continue
+            if semantic_by_reg.get(attr['primary_register']) == semantic_id:
+                return attr
+        for attr in attributes:
+            if not attr.get('available'):
+                continue
+            low = (attr.get('name') or '').lower()
+            if any(hint in low for hint in name_hints):
+                return attr
+        return None
+
+    def make_fn(attr, width, pad_last=None):
+        if attr is None:
+            return None
+
+        def lookup(instance, index):
+            element = instance if attr['index_source'] == 'instance' else index
+            offset = element - attr['first_element'] if attr['stride'] else 0
+            if not 0 <= offset < len(attr['values']):
+                return None
+            vals = list(attr['values'][offset])
+            if pad_last is not None and len(vals) == width - 1:
+                vals.append(pad_last)
+            return vals if len(vals) >= width else None
+
+        return lookup
+
+    # SCE_GXM_PARAMETER_SEMANTIC: NORMAL=10, COLOR=2, TEXCOORD=13
+    normal_fn = make_fn(find_attr(10, ('norm', 'nrm')), 3)
+    color_fn = make_fn(find_attr(2, ('col', 'clr')), 4, pad_last=1.0)
+    uv_fn = make_fn(find_attr(13, ('uv', 'tex')), 2)
+    return color_fn, uv_fn, normal_fn
+
+
+def scene_glb(capture, scene, buffers, space, field_of_view, include_degenerate):
+    entries, inputs = [], []
+    for job, draw_index, buffer in buffers:
+        draw, indices = captured_draw(capture, scene, job, draw_index)
+        records = list(decode_vertex_output(draw, buffer.read_bytes(), indices))
+        position, metadata = replay_positions(draw, records, space, field_of_view)
+        color_fn, uv_fn = _replay_extra_accessors(draw, records)
+        positions, indices_by_mode, extras = mesh_buffers(
+            primitive_records(draw, indices), position,
+            include_degenerate=include_degenerate, color=color_fn, texcoord=uv_fn,
+        )
+        entries.append(dict(name=f'job_{job}_draw_{draw_index}', positions=positions,
+                            indices_by_mode=indices_by_mode, extras=extras))
+        inputs.append(dict(job=job, draw=draw_index, vertices=len(positions),
+                           primitives=sum(len(v) // (3 if m == 4 else 2 if m == 1 else 1)
+                                          for m, v in indices_by_mode.items()),
+                           attributes=['POSITION', *sorted(extras)], **metadata))
+    return encode_glb(entries), inputs
+
+
 def captured_draw(capture, scene, job_index, draw_index):
     try:
         draw = scene['vdm'][job_index]['draws'][draw_index]
@@ -314,6 +562,7 @@ def main():
     parser.add_argument('--primitives', action='store_true', help='include primitive and instance index references')
     parser.add_argument('--pair-inputs', action='store_true', help='pair replayed vertices with their captured inputs and primitives')
     parser.add_argument('--mesh', type=Path, help='export selected draw geometry as a Wavefront OBJ')
+    parser.add_argument('--glb', type=Path, help='export selected draw or scene geometry as glTF 2.0 binary (.glb)')
     parser.add_argument('--mesh-space', choices=('input', 'clip', 'ndc', 'screen', 'world'),
                         help='input, clip, normalized, viewport, or native free-camera coordinates')
     parser.add_argument('--field-of-view', type=float, metavar='DEGREES',
@@ -325,11 +574,12 @@ def main():
     args = parser.parse_args()
     if min(args.scene, args.job, args.draw or 0) < 0:
         parser.error('Scene, job and draw indices must be nonnegative')
+    want_mesh = bool(args.mesh or args.glb)
     space = args.mesh_space or ('ndc' if args.buffer is not None or args.draw_buffer else 'input')
     if args.draw_buffer:
-        if (args.draw is not None or args.buffer is not None or not args.mesh or space == 'input'
+        if (args.draw is not None or args.buffer is not None or not want_mesh or space == 'input'
                 or args.csv or args.primitives or args.pair_inputs):
-            parser.error('--draw-buffer requires a post-transform mesh with no single-draw outputs')
+            parser.error('--draw-buffer requires a post-transform mesh (--mesh or --glb) with no single-draw outputs')
         try:
             buffers = [(int(job), int(draw), Path(buffer)) for job, draw, buffer in args.draw_buffer]
         except ValueError:
@@ -340,13 +590,13 @@ def main():
             parser.error('A draw can only appear once in a scene mesh')
     elif args.draw is None:
         parser.error('Select a draw with --draw or a scene mesh with --draw-buffer')
-    if not args.draw_buffer and args.buffer is None and (args.csv or args.pair_inputs or args.mesh and space != 'input'):
+    if not args.draw_buffer and args.buffer is None and (args.csv or args.pair_inputs or want_mesh and space != 'input'):
         parser.error('CSV, paired inputs and post-transform meshes require a vertex-output buffer')
-    if not (args.buffer or args.mesh or args.primitives):
-        parser.error('Provide a vertex-output buffer, --mesh, or --primitives')
-    if (args.position or args.project_w) and (not args.mesh or space != 'input'):
-        parser.error('Input position controls require --mesh with --mesh-space input')
-    if args.field_of_view is not None and (not args.mesh or space != 'world'
+    if not (args.buffer or want_mesh or args.primitives):
+        parser.error('Provide a vertex-output buffer, --mesh, --glb, or --primitives')
+    if (args.position or args.project_w) and (not want_mesh or space != 'input'):
+        parser.error('Input position controls require --mesh or --glb with --mesh-space input')
+    if args.field_of_view is not None and (not want_mesh or space != 'world'
                                           or not 0 < args.field_of_view < 180):
         parser.error('--field-of-view requires a world mesh and a number between 0 and 180 degrees')
     field_of_view = CAMERA_FOV if args.field_of_view is None else args.field_of_view
@@ -358,10 +608,18 @@ def main():
     except IndexError as error:
         raise ValueError('Selected scene is outside the capture') from error
     if args.draw_buffer:
-        mesh, draws = scene_mesh(capture, scene, buffers, space, field_of_view, args.include_degenerate)
-        with args.mesh.open('x', encoding='utf-8') as file:
-            file.write(mesh)
-        print(json.dumps(dict(scene=args.scene, mesh=dict(space=space, draws=draws)), indent=2))
+        summary = dict(scene=args.scene)
+        if args.mesh:
+            mesh, draws = scene_mesh(capture, scene, buffers, space, field_of_view, args.include_degenerate)
+            with args.mesh.open('x', encoding='utf-8') as file:
+                file.write(mesh)
+            summary['mesh'] = dict(space=space, draws=draws)
+        if args.glb:
+            glb_bytes, glb_draws = scene_glb(capture, scene, buffers, space, field_of_view, args.include_degenerate)
+            with args.glb.open('xb') as file:
+                file.write(glb_bytes)
+            summary['glb'] = dict(space=space, bytes=len(glb_bytes), draws=glb_draws)
+        print(json.dumps(summary, indent=2))
         return
     draw, indices = captured_draw(capture, scene, args.job, args.draw)
     records = list(decode_vertex_output(draw, args.buffer.read_bytes(), indices)) if args.buffer is not None else []
@@ -372,16 +630,19 @@ def main():
         attributes, _ = input_attributes(capture, scene, draw)
         result['records'] = list(pair_vertex_inputs(records, attributes))
         result['output_columns'] = dict(vertex_varyings(draw))
-    if args.mesh or args.primitives or args.pair_inputs:
+    if want_mesh or args.primitives or args.pair_inputs:
         primitives = list(primitive_records(draw, indices))
         if args.primitives or args.pair_inputs:
             result['primitive_records'] = primitives
-    if args.mesh:
+    if want_mesh:
         result['mesh'] = {'space': space}
+        color_fn = uv_fn = normal_fn = None
         if space == 'input':
+            attributes, params = input_attributes(capture, scene, draw)
             attribute = input_positions(capture, scene, draw, args.position, args.position_names)
             result['mesh']['position'] = attribute.get('name')
             result['mesh']['primary_register'] = attribute['primary_register']
+            color_fn, uv_fn, normal_fn = _input_extra_accessors(attributes, params)
 
             def position(instance, index):
                 element = instance if attribute['index_source'] == 'instance' else index
@@ -391,10 +652,23 @@ def main():
                 return position_xyz(attribute['values'][offset], args.project_w, allow_zero_w=True)
         else:
             position, result['mesh'] = replay_positions(draw, records, space, field_of_view)
+            color_fn, uv_fn = _replay_extra_accessors(draw, records)
 
-        mesh = mesh_obj(primitives, position, include_degenerate=args.include_degenerate)
-        with args.mesh.open('x', encoding='utf-8') as file:
-            file.write(mesh)
+        if args.mesh:
+            mesh = mesh_obj(primitives, position, include_degenerate=args.include_degenerate)
+            with args.mesh.open('x', encoding='utf-8') as file:
+                file.write(mesh)
+        if args.glb:
+            positions, indices_by_mode, extras = mesh_buffers(
+                primitives, position, include_degenerate=args.include_degenerate,
+                color=color_fn, texcoord=uv_fn, normal=normal_fn,
+            )
+            glb_bytes = encode_glb([dict(name=f'job_{args.job}_draw_{args.draw}', positions=positions,
+                                         indices_by_mode=indices_by_mode, extras=extras)])
+            with args.glb.open('xb') as file:
+                file.write(glb_bytes)
+            result['glb'] = dict(file=str(args.glb), bytes=len(glb_bytes), vertices=len(positions),
+                                 attributes=['POSITION', *sorted(extras)])
     if args.csv:
         columns = vertex_varyings(draw)
         with args.csv.open('w', newline='') as file:

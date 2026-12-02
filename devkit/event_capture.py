@@ -78,9 +78,9 @@ def cp_schemas(body, *, notification=False):
         if root.tag != 'root':
             raise ValueError('CP Event Viewer schema has no root element')
         if root.find('header') is None:
-            header = ElementTree.Element('header', id='0')
+            header = ElementTree.Element('header', id='0', eng='Header')
             for name, kind, display in COMMON_FIELDS:
-                field = ElementTree.SubElement(header, 'field', name=name, type=kind, display_as=display)
+                field = ElementTree.SubElement(header, 'field', name=name, type=kind, display_as=display, eng=name)
                 if kind == 'array':
                     field.set('length', '12')
             root.insert(0, header)

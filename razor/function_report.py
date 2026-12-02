@@ -98,7 +98,14 @@ def pc_sample_images(tables, executables):
     name = next((row['ProcessName'] for row in processes if row['ProcessId'] == pid), None)
     if not name or sum(row['ProcessName'] == name for row in processes) != 1:
         return []
+    executables = list(executables)
     candidates = [(blob, image) for blob, image in executables if image['process'] == name]
+    if not candidates:
+        # Native EXEM records store the module's PRX name (e.g. 'razor_test'),
+        # while the process table records the title ID (e.g. 'NPXS10999').
+        other_processes = {row['ProcessName'] for row in processes if row['ProcessId'] != pid}
+        candidates = [(blob, image) for blob, image in executables
+                      if image['process'] not in other_processes]
     overlaps = module_range_overlaps((image['id'], image['regions']) for _, image in candidates)
     ambiguous = {module for overlap in overlaps for module in overlap['ids']}
     return [(blob, image) for blob, image in candidates if image['id'] not in ambiguous]

@@ -1,4 +1,4 @@
-"""Unified CLI dispatcher and environment doctor for vita-devkit-tools."""
+"""Unified CLI dispatchers (vita-devkit, vita-retail, vita-analyze) and environment doctor."""
 
 from __future__ import annotations
 
@@ -12,33 +12,177 @@ import sys
 
 TOOL_DIRS = ("devkit", "profile", "razor")
 
+# Categorized verb tables for each top-level CLI.
+DEVKIT_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
+    ("Power & Console", (
+        ("power", "devkit/devkit_console.py", "Power on/off/cycle/force-off or check DevKit state"),
+        ("console", "devkit/devkit_console.py", "Follow CP and VitaOS console/TTY channels"),
+        ("console-in", "devkit/console_input.py", "Send stdin text to TTYP0 console"),
+        ("console-out", "devkit/console_output.py", "Display/export live or recorded console JSONL"),
+    )),
+    ("Target Manager & Host", (
+        ("host", "devkit/deci4p_host.py", "Target Manager DECI4p stand-in (USB, CP-USB, or TCP)"),
+        ("ctrl", "devkit/tm_reports.py", "Stock psp2ctrl CLI and interactive prompt"),
+        ("tm", "devkit/tm_network.py", "Discover network DevKits, manage registry & HostExec"),
+        ("relay", "devkit/tm_relay.py", "Relay USB DevKits over Target Manager TCP"),
+        ("run", "devkit/launch_console.py", "Launch a title and stream its console (psp2run)"),
+        ("title", "devkit/title_lifecycle.py", "Managed title/process/core/LiveArea lifecycle"),
+        ("promote", "devkit/vpk_promote.py", "Extract and promote a .vpk or app folder onto a Vita (alias: vpk-install)"),
+        ("stage", "devkit/vpk_promoter/stage.py", "Stage a VPK with clean-room head.bin for host0: promotion"),
+        ("pkg", "devkit/package_targets.py", "Plan/run package installs across saved targets"),
+        ("files", "devkit/app_data.py", "Manage DevKit files and title data over RDRFP"),
+        ("pfs", "devkit/pfs_mount.py", "Mount DevKit filesystem (Linux FUSE / macOS NFSv3)"),
+    )),
+    ("Live Debugging & Crashes", (
+        ("gdb", "devkit/gdb_bridge.py", "Expose live DevKit process(es) to GNU GDB"),
+        ("ps", "devkit/process_snapshot.py", "Snapshot live processes, threads, modules & sync objects"),
+        ("heap", "devkit/heapdump.py", "Inspect live or saved SceLibc heaps"),
+        ("collect-crash", "devkit/collect_crash.py", "Watch a process and collect live DBGP crash dumps"),
+        ("crash-server", "devkit/crash_server.py", "Run local crash dump & ELF symbol service"),
+    )),
+    ("Input, Capture & Telemetry", (
+        ("input", "devkit/psp2_input.py", "Send pad/stick/touch/launch/pdump commands to host"),
+        ("pad-capture", "devkit/controller_capture.py", "Record, replay, or inspect CTRL captures"),
+        ("screenshot", "devkit/vcp_capture.py", "Capture VitaOS framebuffer PNG via VCP"),
+        ("battery", "devkit/battery_monitor.py", "Read, record, or control Battery Monitor"),
+        ("events", "devkit/event_capture.py", "Record or inspect PSP2 Event Viewer captures"),
+        ("sulpha", "devkit/sulpha.py", "Record/inspect Sulpha NGS audio telemetry"),
+    )),
+    ("Live Profiling & GPU", (
+        ("prof", "profile/vita_prof.py", "Sample one process via DTrace (flat & register stacks)"),
+        ("psp2prof", "profile/psp2prof.py", "Trigger whole-system CoreSight psp2prof captures"),
+        ("dtrace", "profile/dtrace_script.py", "Run compiled DTrace programs over DTRACEP"),
+        ("pamp", "razor/pamp.py", "Capture CPU PA/PTM streams via DevKit PAMP"),
+        ("razor-target", "razor/target.py", "Control Razor modules in a debuggable GXM app"),
+        ("razor-replay", "razor/replay.py", "Drive native Razor GPU replay on a DevKit"),
+    )),
+    ("Firmware & Recovery", (
+        ("update", "devkit/system_update.py", "Inspect an SDK PUP or run DevKit firmware update"),
+        ("cp-firmware", "devkit/cp_firmware.py", "Inspect or apply a DevKit CP recovery package"),
+    )),
+)
+
+RETAIL_DIRECT_VERBS = frozenset({"get", "put", "list", "ls", "reset", "word", "uninstall", "stop"})
+
+RETAIL_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
+    ("Retail-CP USB Operations (native Linux/macOS/Windows)", (
+        ("get", "devkit/retail_vita.py", "Copy a file off the Vita (ur0:/ux0:) into HOST0"),
+        ("put", "devkit/retail_vita.py", "Atomically copy a local file onto the Vita"),
+        ("list", "devkit/retail_vita.py", "List entries of a directory on the Vita (alias: ls)"),
+        ("reset", "devkit/retail_vita.py", "Syscon cold reset and wait for cp.txt completion"),
+        ("word", "devkit/retail_vita.py", "Send a retail-cp power word (memory, threads, reboot...)"),
+        ("uninstall", "devkit/retail_vita.py", "Remove retail-cp from taiHEN/Syscon and restart"),
+        ("stop", "devkit/retail_vita.py", "Stop the managed background deci4p_host.py process"),
+    )),
+    ("Retail-Compatible Live Tools", (
+        ("power", "devkit/devkit_console.py", "Check state or send reset/reboot/off (--retail)"),
+        ("console", "devkit/devkit_console.py", "Follow retail Vita TTY channels (--retail)"),
+        ("host", "devkit/deci4p_host.py", "Run DECI4p stand-in over USB (--usb)"),
+        ("input", "devkit/psp2_input.py", "Send pad/touch/launch/kill/pdump/power commands"),
+        ("screenshot", "devkit/vcp_capture.py", "Capture VitaOS framebuffer PNG via VCP (alias: vcp)"),
+        ("promote", "devkit/vpk_promote.py", "Extract and promote a .vpk or app folder onto a retail Vita (--retail)"),
+        ("stage", "devkit/vpk_promoter/stage.py", "Stage a VPK with clean-room head.bin for host0: promotion"),
+        ("prof", "profile/vita_prof.py", "Sample one process via DTrace"),
+        ("psp2prof", "profile/psp2prof.py", "Trigger whole-system CoreSight psp2prof captures"),
+        ("dtrace", "profile/dtrace_script.py", "Run compiled DTrace programs over DTRACEP"),
+        ("gdb", "devkit/gdb_bridge.py", "Expose a live process to GNU GDB"),
+        ("ps", "devkit/process_snapshot.py", "Snapshot live processes, threads, modules & sync objects"),
+    )),
+)
+
+ANALYZE_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
+    ("Unified Open-Source Visualizers", (
+        ("pftrace", "razor/pftrace_export.py", "Unified Perfetto .pftrace (CPU .rzr + GPU .rzlv + p2pf + battery + events)"),
+        ("flamegraph", "profile/flamegraph_export.py", "Speedscope & Firefox Profiler flame graphs (.rzr / .p2pf / .samples)"),
+    )),
+    ("Core Dumps & Memory", (
+        ("core", "devkit/parse_core.py", "Parse .psp2dmp core dumps / GPU sidecars, write GDB core"),
+        ("coreview", "devkit/psp2coreview.py", "Run PSP2CoreView commands against saved core dumps"),
+        ("fibers", "devkit/core_fibers.py", "Extract fiber contexts and unwind info from a core"),
+        ("heap", "devkit/heapdump.py", "Analyze saved SceLibc heap dumps"),
+    )),
+    ("CPU Profiling & Traces", (
+        ("occam", "razor/occam.py", "Export RZR to Schema-8/5 SQLite & XML, function reports"),
+        ("perf-data", "profile/perf_data.py", "Convert .p2pf / DTrace samples to Linux perf.data"),
+        ("waits", "profile/waits.py", "Analyze blocked-thread waits from .p2pf captures"),
+        ("pmu", "profile/pmu_attr.py", "Attribute PMU counter hits per function (.p2pf)"),
+        ("unwind", "profile/unwind_snapshots.py", "Unwind DTrace register snapshots with DWARF CFI"),
+        ("pft", "razor/pft.py", "Decode CoreSight PTM call/return streams via OpenCSD"),
+        ("pft-maps", "razor/pft_maps.py", "Bind PFT executable maps to PA marker/module intervals"),
+        ("cpu-trace", "razor/cpu_trace.py", "Decode Sony CPU PA records and split PTM streams"),
+        ("cpu-buffers", "razor/cpu_title_buffers.py", "Decode sceRazorCpu title buffer packets"),
+        ("pc-samples", "razor/pc_samples.py", "Decode mode-6 PAMP Function Sampling hit maps"),
+        ("rzr-write", "razor/rzr_write.py", "Write a native Occam CPU .rzr document"),
+        ("module-lifetimes", "razor/module_lifetimes.py", "Inspect module lifetimes from a LOADP event log"),
+        ("dtrace-clock", "profile/dtrace_clock.py", "Estimate elapsed time from paired DTrace clocks"),
+        ("dtrace-link", "profile/dtrace_link.py", "Build DTrace provider registration & patched ARM ELF"),
+        ("a9-pipeline", "devkit/a9_pipeline.py", "Static Cortex-A9 VFP/NEON pipeline issue timing"),
+    )),
+    ("GPU Captures, Shaders & Geometry", (
+        ("rzlv", "razor/rzlv.py", "Decode PMON/RZLV GPU captures to Perfetto/CSV/JSON"),
+        ("rzr", "razor/rzr.py", "Inspect rzrA documents and extract GPU/CPU/PNG payloads"),
+        ("gpu-rzr", "razor/gpu_rzr.py", "Save/edit native Razor GPU .rzr replay documents"),
+        ("sgx", "razor/sgx_capture.py", "Inspect Sony Razor v2 .sgx GPU snapshots"),
+        ("shader-perf", "razor/shader_perf.py", "Analyze shaders in saved GXP, SGX, or GPU RZR files"),
+        ("shader-debug", "razor/shader_debug.py", "Read PSP2 Cg shader debug databases"),
+        ("geometry", "razor/geometry.py", "Inspect and export captured draw geometry (OBJ, CSV, glTF 2.0 .glb)"),
+        ("hud-report", "razor/hud_report.py", "Read native SceRazorHud performance reports"),
+        ("rep", "razor/rep.py", "Prepare and inspect native Razor GPU replay images"),
+    )),
+    ("Audio, Events & Telemetry Files", (
+        ("sulpha", "devkit/sulpha.py", "Inspect .sul/.sulpha files, NGS routing & WAV export"),
+        ("events", "devkit/event_capture.py", "Inspect and convert .psp2event Event Viewer files"),
+        ("battery", "devkit/battery_monitor.py", "Inspect .psp2battery / XML logs & export PlotJuggler CSV"),
+        ("pad-capture", "devkit/controller_capture.py", "Inspect .psp2ctrlp controller captures"),
+        ("console-log", "devkit/console_output.py", "Format/export recorded console JSONL logs"),
+    )),
+)
+
+# Backwards-compatible flat alias table used by `vita-devkit <alias>` and `resolve_tool()`.
 ALIASES: dict[str, str] = {
-    "console": "devkit/devkit_console.py",
-    "host": "devkit/deci4p_host.py",
+    # All DevKit group verbs
+    **{verb: rel for _, items in DEVKIT_GROUPS for verb, rel, _ in items},
+    # Extra historical & short aliases
     "deci4p": "devkit/deci4p_host.py",
-    "input": "devkit/psp2_input.py",
-    "ctrl": "devkit/tm_reports.py",
     "psp2ctrl": "devkit/tm_reports.py",
     "reports": "devkit/tm_reports.py",
-    "run": "devkit/launch_console.py",
     "psp2run": "devkit/launch_console.py",
-    "relay": "devkit/tm_relay.py",
-    "tm": "devkit/tm_network.py",
     "network": "devkit/tm_network.py",
-    "gdb": "devkit/gdb_bridge.py",
-    "coreview": "devkit/psp2coreview.py",
-    "pfs": "devkit/pfs_mount.py",
+    "app-data": "devkit/app_data.py",
+    "snapshot": "devkit/process_snapshot.py",
     "vcp": "devkit/vcp_capture.py",
-    "screenshot": "devkit/vcp_capture.py",
-    "stage": "devkit/vpk_promoter/stage.py",
-    "prof": "profile/vita_prof.py",
-    "psp2prof": "profile/psp2prof.py",
-    "dtrace": "profile/dtrace_script.py",
+    "vpk-install": "devkit/vpk_promote.py",
+    "vpk-promote": "devkit/vpk_promote.py",
+    "system-update": "devkit/system_update.py",
+    "retail": "devkit/retail_vita.py",
+    # Offline aliases kept working under vita-devkit too for backwards compatibility
+    "coreview": "devkit/psp2coreview.py",
     "razor": "razor/rzlv.py",
     "rzlv": "razor/rzlv.py",
     "occam": "razor/occam.py",
     "pft": "razor/pft.py",
     "shader-perf": "razor/shader_perf.py",
+}
+
+RETAIL_ALIASES: dict[str, str] = {
+    **{verb: rel for _, items in RETAIL_GROUPS for verb, rel, _ in items},
+    "ls": "devkit/retail_vita.py",
+    "deci4p": "devkit/deci4p_host.py",
+    "vcp": "devkit/vcp_capture.py",
+    "vpk-install": "devkit/vpk_promote.py",
+    "vpk-promote": "devkit/vpk_promote.py",
+    "snapshot": "devkit/process_snapshot.py",
+}
+
+ANALYZE_ALIASES: dict[str, str] = {
+    **{verb: rel for _, items in ANALYZE_GROUPS for verb, rel, _ in items},
+    "perfetto": "razor/pftrace_export.py",
+    "speedscope": "profile/flamegraph_export.py",
+    "firefox-profiler": "profile/flamegraph_export.py",
+    "parse-core": "devkit/parse_core.py",
+    "razor": "razor/rzlv.py",
+    "sgx-capture": "razor/sgx_capture.py",
+    "vcp-core": "devkit/parse_core.py",
 }
 
 
@@ -74,12 +218,19 @@ def discover_tools(root: Path | None = None) -> dict[str, Path]:
     return found
 
 
-def resolve_tool(name: str, root: Path | None = None) -> Path:
+def resolve_tool(
+    name: str,
+    root: Path | None = None,
+    *,
+    aliases: dict[str, str] | None = None,
+    prog: str = "vita-devkit",
+) -> Path:
     """Resolve an alias, tool stem (with _ or -), or relative script path."""
     base = runtime_root() if root is None else root
+    alias_map = ALIASES if aliases is None else aliases
     normalized = name.replace("\\", "/").strip()
-    if normalized in ALIASES:
-        target = base / ALIASES[normalized]
+    if normalized in alias_map:
+        target = base / alias_map[normalized]
         if target.is_file():
             return target
     direct = base / normalized
@@ -94,9 +245,9 @@ def resolve_tool(name: str, root: Path | None = None) -> Path:
         return matches[0]
     if len(matches) > 1:
         choices = ", ".join(str(m.relative_to(base).as_posix()) for m in matches)
-        raise SystemExit(f"vita-devkit: ambiguous tool {name!r}; specify one of: {choices}")
+        raise SystemExit(f"{prog}: ambiguous tool {name!r}; specify one of: {choices}")
     raise SystemExit(
-        f"vita-devkit: unknown tool {name!r}. Run 'vita-devkit list' to see available tools."
+        f"{prog}: unknown command {name!r}. Run '{prog} --help' to see available commands."
     )
 
 
@@ -149,18 +300,27 @@ def _first_doc_line(path: Path) -> str:
     return ""
 
 
+def _print_groups(groups: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...]) -> None:
+    for heading, items in groups:
+        print(f"\n{heading}:")
+        for verb, _rel, summary in items:
+            print(f"  {verb:18s} {summary}")
+
+
 def cmd_list() -> int:
     base = runtime_root()
     tools = discover_tools(base)
     print(f"vita-devkit-tools runtime: {base}")
-    print("\nShort aliases (use `uv run vita-devkit <alias> [args...]` or the `vita-*` command):")
-    for alias, rel in sorted(ALIASES.items()):
-        print(f"  {alias:14s} -> {rel}")
+    print("\nTop-level CLIs:")
+    print("  vita-devkit        Live DevKit operations (power, Target Manager, debug, capture)")
+    print("  vita-retail        Live retail Vita operations with retail-cp over USB")
+    print("  vita-analyze       Offline analysis of captures, core dumps, profiles & shaders")
+    _print_groups(DEVKIT_GROUPS)
     for folder in TOOL_DIRS:
         group = [(rel, path) for rel, path in tools.items() if rel.startswith(f"{folder}/")]
         if not group:
             continue
-        print(f"\n{folder}/ ({len(group)} tools):")
+        print(f"\n{folder}/ ({len(group)} scripts):")
         for rel, path in group:
             summary = _first_doc_line(path)
             print(f"  {path.stem:24s} {summary}")
@@ -256,39 +416,206 @@ def cmd_doctor(check_usb: bool = False) -> int:
     return 1 if missing_required else 0
 
 
-def print_usage() -> None:
-    print(
-        "usage: vita-devkit <command|tool> [args...]\n"
-        "\n"
-        "Built-in commands:\n"
-        "  list                   List all tools and short aliases\n"
-        "  doctor [--usb]         Check Python packages, libusb backend, and optional tools\n"
-        "\n"
-        "Examples:\n"
-        "  uv run vita-devkit doctor --usb\n"
-        "  uv run vita-devkit console --state\n"
-        "  uv run vita-devkit ctrl help\n"
-        "  uv run vita-devkit shader-perf --help\n"
-        "  uv run vita-console --state\n"
+def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] | None:
+    """Translate `power state|on|off|cycle|force-off|reset|reboot` to devkit_console.py args."""
+    prog = "vita-retail power" if retail else "vita-devkit power"
+    valid = ("state", "reset", "reboot", "off") if retail else (
+        "state", "on", "off", "cycle", "force-off", "reset", "reboot",
     )
+    if not rest or rest[0] in ("-h", "--help", "help"):
+        actions = "|".join(valid)
+        print(
+            f"usage: {prog} <{actions}> [devkit_console options...]\n"
+            "\nExamples:\n"
+            f"  {prog} state\n"
+            + (f"  {prog} reset --wait off --wait on --timeout 200\n"
+               if retail else f"  {prog} cycle --timeout 5\n  {prog} off --wait off --timeout 15\n")
+        )
+        return None
+    action, tail = rest[0], rest[1:]
+    prefix = ["--retail"] if retail and "--retail" not in rest else []
+    if action.startswith("-"):
+        return [*prefix, *rest]
+    if action == "state":
+        return [*prefix, "--state", *tail]
+    if action in valid:
+        return [*prefix, "--power", action, *tail]
+    if retail and action in ("on", "cycle", "force-off"):
+        raise SystemExit(
+            f"{prog}: {action!r} requires a DevKit CP board; retail Vitas support: reset, reboot, off, state"
+        )
+    raise SystemExit(f"{prog}: unknown action {action!r}; choose from: {', '.join(valid)}")
+
+
+def print_devkit_usage() -> None:
+    print(
+        "usage: vita-devkit <command> [args...]\n"
+        "\nLive DevKit operations (see also: `vita-retail` for retail Vitas, `vita-analyze` for offline files).\n"
+        "\nBuilt-in commands:\n"
+        "  doctor [--usb]     Check Python packages, libusb backend, and visible USB devices\n"
+        "  list               List all verbs and underlying scripts"
+    )
+    _print_groups(DEVKIT_GROUPS)
+    print(
+        "\nExamples:\n"
+        "  uv run vita-devkit doctor --usb\n"
+        "  uv run vita-devkit power state\n"
+        "  uv run vita-devkit ctrl list\n"
+        "  uv run vita-devkit gdb --socket $SOCK --pid $PID --port 35901"
+    )
+
+
+def print_retail_usage() -> None:
+    print(
+        "usage: vita-retail [--work DIR] [--host0 DIR] <command> [args...]\n"
+        "\nLive retail PS Vita operations with retail-cp over USB (Linux, macOS, and Windows).\n"
+        "See also: `vita-devkit` for DevKits, `vita-analyze` for offline capture/core analysis.\n"
+        "\nBuilt-in commands:\n"
+        "  doctor [--usb]     Check Python packages, libusb backend, and visible USB devices\n"
+        "  tools              Show this command list"
+    )
+    _print_groups(RETAIL_GROUPS)
+    print(
+        "\nExamples:\n"
+        "  uv run vita-retail get ur0:data/retail-debug/cp.txt\n"
+        "  uv run vita-retail put build/plugin.skprx ur0:tai/plugin.skprx\n"
+        "  uv run vita-retail list ur0:tai\n"
+        "  uv run vita-retail reset\n"
+        "  uv run vita-retail power state\n"
+        "  uv run vita-retail console --follow"
+    )
+
+
+def print_analyze_usage() -> None:
+    print(
+        "usage: vita-analyze <command> [args...]\n"
+        "\nHardware-agnostic offline analysis of PS Vita captures, core dumps, CPU/GPU traces, and shaders.\n"
+        "Works identically on DevKit, retail Vita, and official Sony SDK files.\n"
+        "\nBuilt-in commands:\n"
+        "  list               List all offline analysis commands"
+    )
+    _print_groups(ANALYZE_GROUPS)
+    print(
+        "\nExamples:\n"
+        "  uv run vita-analyze pftrace cpu.rzr gpu.rzlv batt.psp2battery ev.psp2event -o trace.pftrace\n"
+        "  uv run vita-analyze flamegraph cap.rzr --speedscope out.speedscope.json --firefox out.json.gz\n"
+        "  uv run vita-analyze battery csv batt.psp2battery batt.csv\n"
+        "  uv run vita-analyze geometry cap.sgx --draw 1 --glb draw1.glb\n"
+        "  uv run vita-analyze core crash.psp2dmp\n"
+        "  uv run vita-analyze occam capture.rzr --sqlite out.db"
+    )
+
+
+def _run_doctor_command(rest: list[str], prog: str) -> int:
+    check_usb = "--usb" in rest
+    unknown = [arg for arg in rest if arg != "--usb"]
+    if unknown:
+        raise SystemExit(f"{prog} doctor: unrecognized arguments: {' '.join(unknown)}")
+    return cmd_doctor(check_usb=check_usb)
 
 
 def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
     if not args or args[0] in ("-h", "--help", "help"):
-        print_usage()
+        print_devkit_usage()
         return
     command, rest = args[0], args[1:]
     if command == "list":
         raise SystemExit(cmd_list())
     if command == "doctor":
-        check_usb = "--usb" in rest
-        unknown = [arg for arg in rest if arg != "--usb"]
-        if unknown:
-            raise SystemExit(f"vita-devkit doctor: unrecognized arguments: {' '.join(unknown)}")
-        raise SystemExit(cmd_doctor(check_usb=check_usb))
-    target = resolve_tool(command)
+        raise SystemExit(_run_doctor_command(rest, "vita-devkit"))
+    if command == "power":
+        translated = translate_power_args(rest, retail=False)
+        if translated is not None:
+            run_script("devkit/devkit_console.py", translated)
+        return
+    target = resolve_tool(command, aliases=ALIASES, prog="vita-devkit")
+    rel = target.relative_to(runtime_root()).as_posix()
+    run_script(rel, rest)
+
+
+def main_retail(argv: list[str] | None = None) -> None:
+    _configure_stdio()
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args or args[0] in ("-h", "--help", "help", "tools"):
+        print_retail_usage()
+        return
+    # Preserve leading --work / --host0 options for retail_vita.py subcommands.
+    leading_opts: list[str] = []
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-"):
+        opt = args[idx]
+        if opt in ("--work", "--host0") and idx + 1 < len(args):
+            leading_opts.extend((opt, args[idx + 1]))
+            idx += 2
+        elif opt.startswith(("--work=", "--host0=")):
+            leading_opts.append(opt)
+            idx += 1
+        else:
+            break
+    if idx >= len(args):
+        print_retail_usage()
+        return
+    command, rest = args[idx], args[idx + 1:]
+    if command in RETAIL_DIRECT_VERBS:
+        subcmd = "list" if command == "ls" else command
+        run_script("devkit/retail_vita.py", [*leading_opts, subcmd, *rest])
+        return
+    if leading_opts:
+        raise SystemExit(f"vita-retail: {' '.join(leading_opts)} only applies to retail-cp commands (get/put/list/reset/word/uninstall/stop)")
+    if command == "doctor":
+        raise SystemExit(_run_doctor_command(rest, "vita-retail"))
+    if command == "power":
+        translated = translate_power_args(rest, retail=True)
+        if translated is not None:
+            run_script("devkit/devkit_console.py", translated)
+        return
+    if command == "console":
+        injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
+        run_script("devkit/devkit_console.py", injected)
+        return
+    if command in ("host", "deci4p"):
+        injected = ["--usb", *rest] if not any(flag in rest for flag in ("--usb", "--tcp", "-h", "--help")) else rest
+        run_script("devkit/deci4p_host.py", injected)
+        return
+    if command in ("promote", "vpk-install", "vpk-promote"):
+        injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
+        run_script("devkit/vpk_promote.py", injected)
+        return
+    if command in RETAIL_ALIASES:
+        run_script(RETAIL_ALIASES[command], rest)
+        return
+    if command in ANALYZE_ALIASES:
+        raise SystemExit(
+            f"vita-retail: {command!r} is an offline analysis command; run `vita-analyze {command} ...` instead."
+        )
+    if command in ALIASES:
+        raise SystemExit(
+            f"vita-retail: {command!r} is DevKit-only; run `vita-devkit {command} ...` instead."
+        )
+    raise SystemExit(f"vita-retail: unknown command {command!r}. Run 'vita-retail --help' to see available commands.")
+
+
+def main_analyze(argv: list[str] | None = None) -> None:
+    _configure_stdio()
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args or args[0] in ("-h", "--help", "help", "list"):
+        print_analyze_usage()
+        return
+    command, rest = args[0], args[1:]
+    if command in ANALYZE_ALIASES:
+        run_script(ANALYZE_ALIASES[command], rest)
+        return
+    if command in RETAIL_DIRECT_VERBS:
+        raise SystemExit(
+            f"vita-analyze: {command!r} is a live retail Vita command; run `vita-retail {command} ...` instead."
+        )
+    if command in ALIASES and command not in ANALYZE_ALIASES:
+        raise SystemExit(
+            f"vita-analyze: {command!r} is a live DevKit command; run `vita-devkit {command} ...` instead."
+        )
+    target = resolve_tool(command, aliases=ANALYZE_ALIASES, prog="vita-analyze")
     rel = target.relative_to(runtime_root()).as_posix()
     run_script(rel, rest)
 
@@ -335,6 +662,10 @@ def run_pfs_mount() -> None:
 
 def run_vcp_capture() -> None:
     run_script("devkit/vcp_capture.py")
+
+
+def run_retail_vita() -> None:
+    main_retail()
 
 
 def run_vita_prof() -> None:

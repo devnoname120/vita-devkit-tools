@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pyusb>=1.2.1",
     "libusb-package>=1.0.26; sys_platform == 'win32' or sys_platform == 'darwin'",
+    "mfusepy>=3.0; sys_platform == 'linux'",
     "capstone>=5.0",
     "pyelftools>=0.30",
     "pycryptodome>=3.19",
@@ -21,19 +22,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-fuse = [
-    "mfusepy>=3.0; sys_platform == 'linux'",
-]
-sulpha = [
-    "netfleece; python_version < '3.11'",
-]
-all = [
-    "mfusepy>=3.0; sys_platform == 'linux'",
-    "netfleece; python_version < '3.11'",
-]
+fuse = []
+sulpha = []
+all = []
 
 [project.scripts]
 vita-devkit = "vita_devkit_tools.cli:main"
+vita-retail = "vita_devkit_tools.cli:main_retail"
+vita-analyze = "vita_devkit_tools.cli:main_analyze"
 vita-console = "vita_devkit_tools.cli:run_devkit_console"
 vita-host = "vita_devkit_tools.cli:run_deci4p_host"
 vita-input = "vita_devkit_tools.cli:run_psp2_input"

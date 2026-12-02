@@ -2716,7 +2716,10 @@ class TargetManagerNetwork(unittest.TestCase):
                                                          name='Saved native nickname'))
                     schema, notice = cp_reports[-2:]
                     self.assertEqual((schema['unit'], schema['title_id']), (1, 'NPXS19999'))
-                    self.assertIn('<header id="0">', schema['xml'])
+                    self.assertIn('<header id="0" eng="Header">', schema['xml'])
+                    from xml.etree import ElementTree
+                    parsed_schema = ElementTree.fromstring(schema['xml'])
+                    self.assertTrue(all(f.get('eng') for f in parsed_schema.findall('./header/field')))
                     self.assertEqual(notice, dict(kind='event_viewer_notification', unit=1, title_id='NPXS19999',
                                                   category=10001, type=2, pid=23, tid=45, unix_seconds=50,
                                                   unix_microseconds=500, local_time=42, system_ticks=123456,

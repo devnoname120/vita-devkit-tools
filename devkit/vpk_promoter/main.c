@@ -9,6 +9,26 @@
 #include <stdio.h>
 #include <string.h>
 
+static int remove_tree(const char *path)
+{
+    SceUID directory = sceIoDopen(path);
+    if (directory < 0)
+        return sceIoRemove(path);
+    SceIoDirent entry;
+    memset(&entry, 0, sizeof(entry));
+    while (sceIoDread(directory, &entry) > 0) {
+        if (strcmp(entry.d_name, ".") && strcmp(entry.d_name, "..")) {
+            char child[1024];
+            int length = snprintf(child, sizeof(child), "%s/%s", path, entry.d_name);
+            if (length > 0 && length < (int)sizeof(child))
+                remove_tree(child);
+        }
+        memset(&entry, 0, sizeof(entry));
+    }
+    sceIoDclose(directory);
+    return sceIoRmdir(path);
+}
+
 static int copy_tree(const char *source, const char *destination)
 {
     SceUID directory = sceIoDopen(source);
@@ -63,15 +83,24 @@ static int copy_tree(const char *source, const char *destination)
     return result;
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
+    const char *source = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : "host0:/package";
     const char *package = "ux0:data/vpk-promoter-package";
-    sceClibPrintf("[vpk-promoter] copying package\n");
-    sceIoMkdir("ux0:data", 0777); /* a freshly formatted card has none */
-    int result = copy_tree("host0:/package", package);
-    sceClibPrintf("[vpk-promoter] copy: 0x%08X\n", result);
-    if (result < 0)
-        return 1;
+    int result = 0;
+    if (strncmp(source, "ux0:", 4) == 0) {
+        /* Caller uploaded the staged package tree directly onto ux0: (e.g. via RDRFP). */
+        package = source;
+        sceClibPrintf("[vpk-promoter] using package: %s\n", package);
+    } else {
+        sceClibPrintf("[vpk-promoter] copying package\n");
+        sceIoMkdir("ux0:data", 0777); /* a freshly formatted card has none */
+        remove_tree(package);
+        result = copy_tree(source, package);
+        sceClibPrintf("[vpk-promoter] copy: 0x%08X\n", result);
+        if (result < 0)
+            return 1;
+    }
     uint32_t arguments[] = {0x180000, UINT32_MAX, UINT32_MAX, 1, UINT32_MAX, UINT32_MAX};
     int module_result = -1;
     SceSysmoduleOpt options = {16, &module_result, {-1, -1}};
@@ -98,6 +127,8 @@ int main(void)
     sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
     SceSysmoduleOpt unload_options = {0};
     sceSysmoduleUnloadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, 0, NULL, &unload_options);
+    if (result < 0 || query < 0 || operation < 0)
+        remove_tree(package);
     sceClibPrintf("[vpk-promoter] finished\n");
     sceKernelExitProcess(result < 0 || query < 0 || operation < 0);
     return 0;

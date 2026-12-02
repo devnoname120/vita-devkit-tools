@@ -25,11 +25,12 @@ from cpu_trace import (CPU_CYCLE_QUARTER_PA_TICKS, DECLARED_CPU_CLOCK_RATES, KER
                        valid_pa_quarter_ticks)
 from occam_cli import (command_parser, diagnostic, parse_presentation, pause_before_exit, phase_time, presentation,
                        show_version, trace_parameters)
+from occam_schema import add_export_documentation, default_performance_counters
 from occam_views import VIEWS, VIEW_TABLES, write_views
 from rzr import CPU, CPU_FRAME_TYPES, GPU, GPU_TRACE, Document
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
 SUPPORTED_SCHEMAS = (5, 8)
 UINT64 = (1 << 64) - 1
 UINT32 = (1 << 32) - 1
@@ -43,11 +44,11 @@ THREAD_INCIDENTS = ('Running', 'Preempted', 'Sleep', 'Exited', 'Wait', 'None', '
 FIBER_ULT_INCIDENTS = ('Unknown', 'Initialize', 'Start', 'Stop', 'Finalize', 'Create', 'Start From Initialized',
                        'Start From Executable', 'Yield', 'Wait', 'Wait Complete', 'Exit', 'Joined', 'Unknown', 'Unknown')
 CAPTURE_TABLES = ('CpuCapture', 'StaticAnalysisCapture')
-CAPTURE_FIELDS = ('CaptureId ExportSchemaVersion sCaptureTitle sExecutablePath SessionKey sCaptureFilePath '
+CAPTURE_FIELDS = ('ExportSchemaVersion sCaptureTitle sExecutablePath SessionKey CaptureId sCaptureFilePath '
                   'CaptureFileSize CaptureFileCreationTime CaptureAppVersion sComputerName sUserName '
-                  'sPlatformName ClockRate CaptureLength KernelProcessId GameProcessId CpuClockRate')
-# The first field is the primary key. Prefix s = text, b = bool.
-# Ids and addresses use hexadecimal in XML, all numeric SQLite fields are INTEGER.
+                  'sPlatformName CaptureLength KernelProcessId GameProcessId ClockRate CpuClockRate')
+# Prefix s = text, b = bool. Ids and addresses use hexadecimal in XML, all numeric SQLite fields are INTEGER.
+# Column order matches Razor schema 8; PRIMARY_KEYS lists tables whose primary key is not the first column.
 FIELDS = {
     'CpuCapture': CAPTURE_FIELDS,
     'StaticAnalysisCapture': CAPTURE_FIELDS,
@@ -64,20 +65,20 @@ FIELDS = {
     'ModuleSource': 'ModuleSourceId ModuleId sSourceFileName',
     'Function': 'FunctionAddress ModuleId sFunctionName FunctionSize sSourceFileName',
     'FunctionSource': 'FunctionSourceId FunctionAddress sSourceFileName LineNumber LineAddress',
-    'Frame': 'FrameId Start Stop FrameTypeId',
+    'Frame': 'Start Stop FrameId FrameTypeId',
     'ScheduledObject': 'ObjectId ObjectTypeId ProcessId sObjectName',
     'Process': 'ProcessId sProcessName CpuCoreCount',
     'Thread': 'ProcessThreadId ProcessId ThreadId sThreadName bIsKernelIdle',
     'Fiber': 'ProcessFiberId ProcessId FiberId sFiberName',
     'Ult': 'ProcessUltId ProcessId UltId sUltName',
-    'ThreadBar': ('ThreadBarId Start Stop ProcessThreadId CpuCoreId StartThreadIncidentId StopThreadIncidentId '
-                  'StartThreadIncidentPriority'),
-    'FiberBar': 'FiberBarId Start Stop ProcessThreadId StartFiberUltIncidentId StopFiberUltIncidentId ProcessFiberId',
-    'UltBar': 'UltBarId Start Stop ProcessThreadId StartFiberUltIncidentId StopFiberUltIncidentId ProcessUltId',
+    'ThreadBar': ('Start Stop ThreadBarId ProcessThreadId CpuCoreId StartThreadIncidentPriority '
+                  'StartThreadIncidentId StopThreadIncidentId'),
+    'FiberBar': 'Start Stop ProcessThreadId StartFiberUltIncidentId StopFiberUltIncidentId FiberBarId ProcessFiberId',
+    'UltBar': 'Start Stop ProcessThreadId StartFiberUltIncidentId StopFiberUltIncidentId UltBarId ProcessUltId',
     'KernelObject': 'ProcessKernelObjectId ProcessId KernelObjectId sKernelObjectName',
-    'SyscallBar': 'SyscallBarId Start Stop ProcessThreadId SyscallId ReturnValue ArgValue0 ArgValue1 ArgValue2 ArgValue3',
+    'SyscallBar': 'Start Stop SyscallBarId ProcessThreadId SyscallId ReturnValue ArgValue0 ArgValue1 ArgValue2 ArgValue3',
     'ThreadPriorityChange': 'ThreadPriorityChangeId ProcessThreadId TimeStamp NewPriority OldPriority',
-    'UserMarkerBar': 'UserMarkerBarId Start Stop sUserMarkerName ScheduledObjectTypeId ScheduledObjectId StackLevel CycleCount',
+    'UserMarkerBar': 'Start Stop UserMarkerBarId sUserMarkerName ScheduledObjectTypeId ScheduledObjectId StackLevel CycleCount',
     'UserMarkerBarPerformanceCounterDelta': 'UserMarkerBarPerformanceCounterDeltaId UserMarkerBarId PerformanceCounterId Delta',
     'UserMarkerRecord': ('UserMarkerRecordId ParentUserMarkerRecordId sObjectName ObjectTypeId ObjectId '
                          'ScheduledObjectTypeId ScheduledObjectId InclusiveTime ExclusiveTime InclusiveCallCount '
@@ -89,6 +90,16 @@ FIELDS = {
                        'ExclusiveInterruptCount InclusiveHitCount ExclusiveHitCount'),
     'TableDocumentation': 'sTableName sDescription',
     'FieldDocumentation': 'FieldDocumentationId sTableName sFieldName sDescription',
+}
+PRIMARY_KEYS = {
+    'CpuCapture': 'CaptureId',
+    'StaticAnalysisCapture': 'CaptureId',
+    'Frame': 'FrameId',
+    'ThreadBar': 'ThreadBarId',
+    'FiberBar': 'FiberBarId',
+    'UltBar': 'UltBarId',
+    'SyscallBar': 'SyscallBarId',
+    'UserMarkerBar': 'UserMarkerBarId',
 }
 DOC_TABLES = ('TableDocumentation', 'FieldDocumentation')
 XML_GROUPS = {name + 's' for name in FIELDS}
@@ -121,6 +132,10 @@ def columns(table):
         else:
             kind = 'x' if field.endswith(('Id', 'Address')) or field in HEX_FIELDS else 'd'
             yield field, kind
+
+
+def primary_key(table):
+    return PRIMARY_KEYS.get(table) or next(columns(table))[0]
 
 
 def as_uint(text, base):
@@ -203,7 +218,10 @@ def read_sqlite(path):
 
 
 def write_xml(tables, output, *, stock_context_bars=False):
-    root = ET.Element('RazorExport')
+    root = ET.Element('RazorExport', {
+        'xmlns:xsi': 'http://www.w3.org/2001/XMLSchema-instance',
+        'xsi:noNamespaceSchemaLocation': 'RazorExport.xsd',
+    })
     capture_kind, header = capture_header(tables)
     parents = PARENTS
     empty_fibers = set()
@@ -220,7 +238,7 @@ def write_xml(tables, output, *, stock_context_bars=False):
     for table, rows in tables.items():
         if table in (*CAPTURE_TABLES, *DOC_TABLES):
             continue
-        key = next(columns(table))[0]
+        key = primary_key(table)
         for row in rows:
             address = table, row[key]
             if address in nodes:
@@ -235,7 +253,7 @@ def write_xml(tables, output, *, stock_context_bars=False):
     for table in FIELDS:
         if table in (*CAPTURE_TABLES, *DOC_TABLES):
             continue
-        key = next(columns(table))[0]
+        key = primary_key(table)
         for row in tables.get(table, ()):
             current = nodes[table, row[key]]
             parent = capture
@@ -267,7 +285,8 @@ def write_xml(tables, output, *, stock_context_bars=False):
                 ET.SubElement(doc_nodes[row['TableName']], 'AttributeDocumentation',
                               FieldDocumentationId=hex(row['FieldDocumentationId']), ElementName=row['TableName'],
                               AttributeName=row['FieldName'], Description=row['Description'])
-    ET.ElementTree(root).write(output, encoding='utf-8', xml_declaration=True)
+    output.write(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n')
+    ET.ElementTree(root).write(output, encoding='utf-8', xml_declaration=False)
 
 
 def signed(value):
@@ -294,7 +313,7 @@ def write_sqlite(tables, path, ddl=None):
                 decl = ', '.join(
                     f'"{name}" {"TEXT" if kind == "s" else "INTEGER"}'
                     for name, kind in types if name in names)
-                key = types[0][0]
+                key = primary_key(table)
                 db.execute(f'CREATE TABLE "{table}" ({decl}, PRIMARY KEY ("{key}"))')
                 quoted = ', '.join(f'"{name}"' for name in names)
                 params = ', '.join('?' for _ in names)
@@ -337,8 +356,9 @@ def write_schema(output):
                 'd': 'SQLite INTEGER, XML decimal', 'b': 'SQLite INTEGER, XML boolean'}
     for table in FIELDS:
         output.write(f'{table}\n')
-        for index, (name, kind) in enumerate(columns(table)):
-            key = ' (primary key)' if index == 0 else ''
+        pk = primary_key(table)
+        for name, kind in columns(table):
+            key = ' (primary key)' if name == pk else ''
             output.write(f'  {name} [{encoding[kind]}]{key}\n')
         if table in PARENTS:
             parent, field = PARENTS[table]
@@ -380,7 +400,7 @@ def schema_catalog(path, table):
         is_database = stream.read(16) == b'SQLite format 3\0'
     tables = (read_sqlite if is_database else read_xml)(path)
     export_capture(tables)
-    key = next(columns(table))[0]
+    key = primary_key(table)
     return {row[key]: row for row in tables.get(table, [])}
 
 
@@ -1114,7 +1134,9 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
              include_native_modules=False, include_native_functions=False, pft_stock_plot=None):
     """Project the decoded events available in a native PSP2 CPU dataset."""
     syscalls = syscalls if syscalls is not None else {}
-    perf_counters = perf_counters if perf_counters is not None else {}
+    counters_catalog = default_performance_counters()
+    if perf_counters:
+        counters_catalog.update(perf_counters)
     raw = path.read_bytes()
     capture = Document(raw)
     cpu = capture.find(CPU)
@@ -1148,7 +1170,9 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
             pft_module_report.update(module_history.provenance[index], index=index, pid=module_history.pid,
                                      capture_sha256=module_history.digest)
     # PSP2Razor 102BC9C0 emits these schema definitions independently of bars.
-    tables = defaultdict(list, CpuCapture=[metadata], ObjectType=indexed_types('ObjectType', OBJECT_TYPES),
+    tables = defaultdict(list, CpuCapture=[metadata],
+                         PerformanceCounter=[counters_catalog[cid] for cid in sorted(counters_catalog)],
+                         ObjectType=indexed_types('ObjectType', OBJECT_TYPES),
                          ThreadIncident=thread_incident_types())
     frame_types = dict(enumerate(CPU_FRAME_TYPES))
     for target in targets:
@@ -1225,7 +1249,7 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
             project_archived_modules(tables, images)
 
     syscall_rows = {}
-    counters = set()
+    counters = set(counters_catalog)
     fiber_spans = set()
     process_cores = defaultdict(set)
     known_threads = {row['ProcessThreadId'] for row in tables['Thread']}
@@ -1284,7 +1308,7 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
                              ProcessThreadId=thread, StartFiberUltIncidentId=event['start_incident'],
                              StopFiberUltIncidentId=event['stop_incident'], **ids))
         elif event['kind'] == 'user_marker':
-            add_marker(tables, event, counters, perf_counters)
+            add_marker(tables, event, counters, counters_catalog)
         else:
             skipped[event['kind']] += 1
     for (pid, address), name in context_names.items():
@@ -1301,14 +1325,15 @@ def read_rzr(path, syscalls=None, pft_paths=(), pft_cpu_hz=None, *,
         tables['Syscall'] = list(syscall_rows.values())
     # PSP2Razor 101A2420 uses the latest scheduling-bar stop for the model extent.
     metadata['CaptureLength'] = max((row['Stop'] for row in tables.get('ThreadBar', ())), default=0)
+    evaluated_warnings = evaluate_warnings(tables, info, utilization_threshold, settings=warning_settings)
     if warning_report is not None:
-        warning_report.update(evaluate_warnings(tables, info, utilization_threshold, settings=warning_settings))
-        if warning_count := len(tables.get('Warning', ())):
-            # The stock CPU visitor allocates warning IDs before source IDs.
-            for table in ('ModuleSource', 'FunctionSource'):
-                key = table + 'Id'
-                for row in tables.get(table, ()):
-                    row[key] += warning_count
+        warning_report.update(evaluated_warnings)
+    if warning_count := len(tables.get('Warning', ())):
+        # The stock CPU visitor allocates warning IDs before source IDs.
+        for table in ('ModuleSource', 'FunctionSource'):
+            key = table + 'Id'
+            for row in tables.get(table, ()):
+                row[key] += warning_count
     pft_selection = None
     if pft_window_query is not None:
         from cpu_hierarchy import PftWindow, function_thread_filter
@@ -1609,9 +1634,9 @@ def command(argv, options, *, elf_digests=None):
                               help='use stock section-relative symbol addresses in static OBJ XML or SQLite exports '
                                    '(default for relocatable ARM OBJ)')
     ap.add_argument('--evaluate-warnings', action='store_true',
-                    help='evaluate saved PSP2 CPU warning conditions and use schema 8 for export')
+                    help='include the schema-8 PSP2 CPU warning evaluation report in JSON output')
     ap.add_argument('--utilization-threshold', type=int, metavar='PERCENT',
-                    help='override the configured user-core threshold with --evaluate-warnings')
+                    help='override the configured user-core utilization warning threshold (0-100)')
     ap.add_argument('--range', type=window_arg, metavar='START:STOP', help='analysis window in PA ticks')
     ap.add_argument('--pid', type=lambda value: int(value, 0), help='limit analysis to a process ID')
     ap.add_argument('--tid', type=lambda value: int(value, 0), help='limit analysis to a thread ID')
@@ -1782,9 +1807,8 @@ def command(argv, options, *, elf_digests=None):
         ap.error('--limit requires a chart, ranking or marker/function search and a positive count')
     if args.disassemble and not args.drilldown:
         ap.error('--disassemble requires --drilldown')
-    if args.utilization_threshold is not None and (
-            not args.evaluate_warnings or not 0 <= args.utilization_threshold <= 100):
-        ap.error('--utilization-threshold requires --evaluate-warnings and a percentage from 0 to 100')
+    if args.utilization_threshold is not None and not 0 <= args.utilization_threshold <= 100:
+        ap.error('--utilization-threshold must be a percentage from 0 to 100')
     if explicit_export:
         if args.xml or args.sqlite:
             if args.output is not None:
@@ -1868,9 +1892,9 @@ def command(argv, options, *, elf_digests=None):
     return_started_source = None
     pft_module_report = {} if pft_module_window is not None else None
     warning_rules, threshold = None, DEFAULT_UTILIZATION_THRESHOLD
-    if args.evaluate_warnings and not magic.startswith(b'rzrA'):
-        ap.error('--evaluate-warnings requires a native PSP2 CPU RZR')
-    if args.evaluate_warnings:
+    if (args.evaluate_warnings or args.utilization_threshold is not None) and not magic.startswith(b'rzrA'):
+        ap.error('--evaluate-warnings and --utilization-threshold require a native PSP2 CPU RZR')
+    if magic.startswith(b'rzrA'):
         from occam_config import warning_settings
         warning_rules, threshold = warning_settings()
         if args.utilization_threshold is not None:
@@ -2131,25 +2155,40 @@ def command(argv, options, *, elf_digests=None):
         export_tables, stock_threads = stock_thread_projection(export_tables)
     use_xml_stock_context_bars = bool(
         args.xml_stock_context_bars or (args.xml is not None and 'CpuCapture' in export_tables))
+    reported_tables = export_tables
     if args.xml:
         export_start = monotonic()
         diagnostic(options, f'writing XML to {args.xml}')
+        xml_tables = export_tables
+        if magic.startswith(b'rzrA') or static_input:
+            doc_source = ({name: rows for name, rows in export_tables.items() if name != 'UltBar'}
+                          if use_xml_stock_context_bars else export_tables)
+            xml_tables = add_export_documentation(doc_source, FIELDS, columns, VIEWS,
+                                                  include_views=False, doc_tables=DOC_TABLES)
         # Construct the entire hierarchy before publishing the output.
         from io import BytesIO
         xml = BytesIO()
-        write_xml(export_tables, xml, stock_context_bars=use_xml_stock_context_bars)
+        write_xml(xml_tables, xml, stock_context_bars=use_xml_stock_context_bars)
         with args.xml.open('xb') as output:
             output.write(xml.getvalue())
+        reported_tables = xml_tables
         phase_time(options, 'export', export_start)
     if args.sqlite:
         export_start = monotonic()
         diagnostic(options, f'writing SQLite to {args.sqlite}')
-        write_sqlite(export_tables, args.sqlite, sql_script)
+        sqlite_tables = export_tables
+        if magic.startswith(b'rzrA') or static_input:
+            sqlite_tables = add_export_documentation(export_tables, FIELDS, columns, VIEWS,
+                                                     include_views=True, view_tables=VIEW_TABLES,
+                                                     doc_tables=DOC_TABLES)
+        write_sqlite(sqlite_tables, args.sqlite, sql_script)
+        reported_tables = sqlite_tables
         phase_time(options, 'export', export_start)
     diagnostic(options, f'loaded {len(tables)} tables containing {sum(map(len, tables.values()))} rows', level=2)
-    summary = dict(capture=capture, rows={name: len(export_tables[name]) for name in FIELDS if name in export_tables})
+    summary = dict(capture=capture, rows={name: len(reported_tables[name]) for name in FIELDS if name in reported_tables})
     if use_xml_stock_context_bars:
-        summary['xml_stock_context_bars'] = {'omitted_ult_bars': summary['rows'].pop('UltBar', 0)}
+        summary['xml_stock_context_bars'] = {'omitted_ult_bars': len(export_tables.get('UltBar', ()))}
+        summary['rows'].pop('UltBar', None)
     if stock_syscalls is not None:
         summary['stock_syscall_ids'] = stock_syscalls
     if stock_threads is not None:

@@ -64,15 +64,6 @@ wheels = [
 ]
 
 [[package]]
-name = "netfleece"
-version = "0.1.3.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7b/0b/3b5ae3cf93b261dd2637fc838ea0c7310daa6b7988d48257889fe0806197/netfleece-0.1.3.1.tar.gz", hash = "sha256:7f65f56c3ea54a766fdafe9aa9bb2bcc40bb1adcf64a006fea89bb34cb729a1b", size = 12497, upload-time = "2022-02-07T02:03:28.207Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ba/ed/a88902a6ab5ee813fcbc37d992aed5992cd2cfafff71b8c18adf99eb8e31/netfleece-0.1.3.1-py3-none-any.whl", hash = "sha256:8c6e31d85166b433a8c782decff333f14976ce739fe04117a81ce6cd2973bfea", size = 11919, upload-time = "2022-02-07T02:03:26.723Z" },
-]
-
-[[package]]
 name = "pillow"
 version = "12.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -416,6 +407,7 @@ source = { editable = "." }
 dependencies = [
     { name = "capstone" },
     { name = "libusb-package", marker = "sys_platform == 'darwin' or sys_platform == 'win32'" },
+    { name = "mfusepy", marker = "sys_platform == 'linux'" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pycryptodome" },
@@ -425,26 +417,11 @@ dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
-[package.optional-dependencies]
-all = [
-    { name = "mfusepy", marker = "sys_platform == 'linux'" },
-    { name = "netfleece", marker = "python_full_version < '3.11'" },
-]
-fuse = [
-    { name = "mfusepy", marker = "sys_platform == 'linux'" },
-]
-sulpha = [
-    { name = "netfleece", marker = "python_full_version < '3.11'" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "capstone", specifier = ">=5.0" },
     { name = "libusb-package", marker = "sys_platform == 'darwin' or sys_platform == 'win32'", specifier = ">=1.0.26" },
-    { name = "mfusepy", marker = "sys_platform == 'linux' and extra == 'all'", specifier = ">=3.0" },
-    { name = "mfusepy", marker = "sys_platform == 'linux' and extra == 'fuse'", specifier = ">=3.0" },
-    { name = "netfleece", marker = "python_full_version < '3.11' and extra == 'all'" },
-    { name = "netfleece", marker = "python_full_version < '3.11' and extra == 'sulpha'" },
+    { name = "mfusepy", marker = "sys_platform == 'linux'", specifier = ">=3.0" },
     { name = "pillow", specifier = ">=10.0" },
     { name = "pycryptodome", specifier = ">=3.19" },
     { name = "pyelftools", specifier = ">=0.30" },

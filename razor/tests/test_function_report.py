@@ -145,6 +145,33 @@ class FunctionReportTests(unittest.TestCase):
         self.assertEqual((record['ModuleId'], record['FunctionName'], record['HitCount']), (42, 'sampled', 27))
         self.assertEqual([image['id'] for _, image in images], [42])
 
+    def test_pc_sample_images_keep_archived_prx_modules_when_prx_name_differs_from_title_id(self):
+        base = 0x81000000
+        main_elf = Executable('razor_test.elf', 'razor_test.elf', 101, 1, ((base, bytes(64)),),
+                              ((base, 'hot_loop', 16),))
+        extra_prx = Executable('extra_module', '/extra_module', 102, 1, ((base + 0x2000, bytes(64)),),
+                               ((base + 0x2000, 'helper_fn', 12),))
+        config = dict(etmcr=0, mode=6, timestamp_period=0, counter_period=1000)
+        capture = cpu_document(0x50b24d1, 'NPXS10999', 100, 100, {}, config, (main_elf, extra_prx), 1,
+                               hits={base: 19, base + 0x2000: 7})
+        native_catalog = Document.cpu_executables
+
+        def with_prx_names(document):
+            mapping = {101: 'razor_test', 102: 'extra_module'}
+            for blob, image in native_catalog(document):
+                extra = dict(regions=()) if image['id'] == 102 else {}
+                yield blob, dict(image, process=mapping[image['id']], **extra)
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'official_style.rzr'
+            path.write_bytes(capture)
+            with patch.object(Document, 'cpu_executables', with_prx_names):
+                tables, _ = read_rzr(path)
+        self.assertEqual({row['FunctionName'] for row in tables['Function']}, {'hot_loop', 'helper_fn'})
+        ranking = function_ranking(tables, 'hits')
+        self.assertEqual([(row['FunctionName'], row['HitCount']) for row in ranking['functions']],
+                         [('hot_loop', 19), ('helper_fn', 7)])
+
     def test_symbol_only_catalog_never_shadows_another_images_mapped_code(self):
         def image(identity, name, symbols, regions=()):
             return b'', dict(id=identity, name=name, path=name, symbols=symbols, regions=regions,

@@ -53,13 +53,13 @@ STAT_FIELDS = (('mode', 'uint32'), ('deviceinfo', 'uint32'), ('nodeinfo', 'uint6
 
 def host_schema(common_fields=COMMON_FIELDS[:7]):
     def field(parent, name, kind, display=None):
-        node = ElementTree.SubElement(parent, 'field', name=name, type=kind)
+        node = ElementTree.SubElement(parent, 'field', name=name, type=kind, eng=name)
         if display or kind == 'string':
             node.set('display_as', display or 'cp_utf8')
         return node
 
     root = ElementTree.Element('root')
-    header = ElementTree.SubElement(root, 'header', id='0')
+    header = ElementTree.SubElement(root, 'header', id='0', eng='Header')
     for name, kind, display in common_fields:
         node = field(header, name, kind, display)
         if kind == 'array':

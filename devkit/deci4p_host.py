@@ -418,9 +418,9 @@ def drfp_string(payload, offset):
 class DrfpServer:
     """Serves one directory as host0:."""
 
-    def __init__(self, root, send, note, emit=None):
+    def __init__(self, root, send, note, emit=None, *, case_sensitive=False):
         self.root = Path(root).resolve()
-        self.case_sensitive = None
+        self.case_sensitive = case_sensitive
         self.send = send
         self.note = note
         self.files = {}
@@ -435,6 +435,10 @@ class DrfpServer:
             raise DrfpError(DRFP_ERROR_BASE | errno.EACCES)
         if self.case_sensitive is None:
             return self.root.joinpath(*parts)
+        if not self.case_sensitive:
+            exact = self.root.joinpath(*parts)
+            if os.path.lexists(exact):
+                return exact
         directory = self.root
         for part in parts:
             candidate = directory / part
@@ -2027,8 +2031,10 @@ class TargetManager:
         tmcp_registry = getattr(args, 'tmcp_registry', None)
         if tmcp_registry is None and getattr(args, 'registry', None) is not None:
             tmcp_registry = TargetRegistry(args.registry)
+        fscase = {'off': False, 'on': True, 'inherit': None}[getattr(args, 'fscase', 'off')]
         drfp = (DrfpServer(args.host0, self.sender(PROTOCOL_DRFP), stream.note,
-                           stream.emit if getattr(stream, 'events', None) is not None else None)
+                           stream.emit if getattr(stream, 'events', None) is not None else None,
+                           case_sensitive=fscase)
                 if args.host0 is not None else None)
         self.tmcp = TmcpServer(lambda: drfp.root if drfp is not None else None,
                                self.send_tmcp, stream.note, registry=tmcp_registry)
@@ -3233,6 +3239,9 @@ def main():
     parser.add_argument('--events', type=Path, help='write typed process, device, and file-serving events as JSON lines')
     parser.add_argument('--host0', type=Path,
                         help='directory served as host0: (required with --usb, --socket, and --network/--target)')
+    parser.add_argument('--fscase', choices=('off', 'on', 'inherit'), default='off',
+                        help='host0: filename case sensitivity (default off: case-insensitive fallback on '
+                             'case-sensitive filesystems)')
     parser.add_argument('--wait-for-ready', action='store_true',
                         help='do not send startup packets before a genuine manager announcement; '
                              'needed when retail DbgUsb configures before DfMgr binds')

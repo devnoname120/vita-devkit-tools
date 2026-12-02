@@ -130,13 +130,13 @@ if [ "$INSTALL_UDEV" -eq 1 ]; then
         echo "==> Writing udev rules to ${RULES_PATH}"
         $SUDO tee "$RULES_PATH" >/dev/null <<'EOF'
 # PS Vita DevKit CP mini-USB, Vita debug USB (UDC), and multi-use CMA USB
-SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0432", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="04cd", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="04e4", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0432", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="04cd", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="04e4", MODE="0666", TAG+="uaccess"
 EOF
         if command -v udevadm >/dev/null 2>&1; then
             $SUDO udevadm control --reload-rules
-            $SUDO udevadm trigger --attr-match=idVendor=054c || true
+            $SUDO udevadm trigger --subsystem-match=usb --attr-match=idVendor=054c || true
         fi
     fi
 fi

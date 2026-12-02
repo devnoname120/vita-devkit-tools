@@ -5222,7 +5222,8 @@ class NativeWorkflows(unittest.TestCase):
 
             for restored in (occam.read_sqlite(db_out), occam.read_xml(xml_out)):
                 self.assertEqual(restored['CpuCapture'][0]['ExportSchemaVersion'], 8)
-                self.assertEqual(restored['WarningType'][0]['Name'], 'Estimated PFT clock')
+                self.assertIn('Estimated PFT clock', [row['Name'] for row in restored['WarningType']])
+                self.assertEqual([row['WarningTypeId'] for row in restored['WarningType'][:4]], [1, 4, 6, 7])
                 leaf, = [row for row in restored['FunctionRecord'] if row['ObjectTypeId'] == 6]
                 self.assertEqual((leaf['InclusiveTime'], leaf['ExclusiveTime']), (9, 9))
                 self.assertIs(type(leaf['InclusiveTime']), int)
@@ -5338,6 +5339,97 @@ class NativeWorkflows(unittest.TestCase):
                 bound_fn, = occam.read_sqlite(elf_db)['Function']
                 self.assertEqual((bound_fn['FunctionAddress'], bound_fn['FunctionName'], bound_fn['FunctionSize']),
                                  (base, 'split', 20))
+
+    def test_occam_defaults_to_schema_eight_with_counters_warnings_docs_and_stock_columns(self):
+        from contextlib import redirect_stdout
+
+        pid, tid, fiber_id, ult_id, base = 0x10006, 0x40010001, 0x20000001, 0x20000002, 0x81000000
+        image = Executable('app.elf', 'app.elf', 1, 1, ((base, bytes(32)),), ((base, 'work', 8),))
+        config = dict(etmcr=0, mode=6, timestamp_period=0, counter_period=1000)
+        scheduled = [dict(kind='scheduled', start_ticks=100, stop_ticks=200, core=core, priority=64)
+                     for core in range(3)]
+        syscall = dict(kind='syscall', start_ticks=110, stop_ticks=120, entry_core=0, exit_core=0,
+                       nid=0xff082df0, args=[1, 2, 3, 4], return_registers=[0, 0])
+        fiber_run = dict(kind='fiber', pid=pid, tid=tid, object_id=fiber_id,
+                         start_ticks=150, stop_ticks=160, start_incident=2, stop_incident=3)
+        ult_run = dict(kind='ult', pid=pid, tid=tid, object_id=ult_id,
+                       start_ticks=170, stop_ticks=180, start_incident=6, stop_incident=8)
+        marker = dict(kind='user_marker', start_ticks=125, stop_ticks=145, cycle_delta_u32=62, depth=0,
+                      name='frame_marker', counter_event_ids=[0x68, 0x10], counter_deltas_u32=[123, 45])
+        raw_rzr = cpu_document(
+            pid, 'NPXS10999', 90, 200,
+            {tid: {2: scheduled, 3: [syscall], 4: [marker]}},
+            config, image, 1,
+            hits={base: 10},
+            contexts={fiber_id: ('WorkerFiber', {10: [fiber_run]}), ult_id: ('WorkerUlt', {10: [ult_run]})},
+            ult_names={ult_id: 'WorkerUlt'},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rzr = root / 'schema8.rzr'
+            rzr.write_bytes(raw_rzr)
+            db_out, xml_out = root / 'schema8.db', root / 'schema8.xml'
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--sqlite', str(db_out)])
+            with redirect_stdout(io.StringIO()):
+                occam.main([str(rzr), '--xml', str(xml_out)])
+
+            db_tables = occam.read_sqlite(db_out)
+            xml_tables = occam.read_xml(xml_out)
+            self.assertEqual(db_tables['CpuCapture'][0]['ExportSchemaVersion'], 8)
+            self.assertEqual(xml_tables['CpuCapture'][0]['ExportSchemaVersion'], 8)
+            # Built-in 58-row ARM Cortex-A9 PerformanceCounter catalog.
+            self.assertEqual(len(db_tables['PerformanceCounter']), 58)
+            counters = {row['PerformanceCounterId']: row for row in db_tables['PerformanceCounter']}
+            self.assertEqual(counters[0x68]['PerformanceCounterName'], 'Instructions executed')
+            self.assertEqual(counters[0x68]['Precision'], 'Approximate')
+            self.assertEqual(bool(counters[0x68]['IsCycleCount']), False)
+            self.assertEqual(bool(counters[0x60]['IsCycleCount']), True)
+            # Default warnings evaluated without --evaluate-warnings.
+            self.assertEqual([row['WarningTypeId'] for row in db_tables['WarningType']], [1, 4, 6, 7])
+            self.assertEqual([row['WarningTypeId'] for row in db_tables['Warning']], [1])
+            # Documentation tables present; SQLite covers tables + all 13 views, XML covers emitted XML elements only.
+            db_doc_tables = {row['TableName'] for row in db_tables['TableDocumentation']}
+            xml_doc_tables = {row['TableName'] for row in xml_tables['TableDocumentation']}
+            self.assertTrue(set(occam.VIEWS).issubset(db_doc_tables))
+            self.assertTrue(set(occam.VIEWS).isdisjoint(xml_doc_tables))
+            self.assertIn('UltBar', db_doc_tables)
+            self.assertNotIn('UltBar', xml_doc_tables)
+            self.assertGreater(len(db_tables['FieldDocumentation']), len(xml_tables['FieldDocumentation']))
+            # Exact Sony Schema-8 SQLite column ordering and primary keys.
+            expected_columns = {
+                'CpuCapture': (['ExportSchemaVersion', 'CaptureTitle', 'ExecutablePath', 'SessionKey', 'CaptureId',
+                                'CaptureFilePath', 'CaptureFileSize', 'CaptureFileCreationTime', 'CaptureAppVersion',
+                                'ComputerName', 'UserName', 'PlatformName', 'CaptureLength', 'KernelProcessId',
+                                'GameProcessId', 'ClockRate', 'CpuClockRate'], 'CaptureId'),
+                'Frame': (['Start', 'Stop', 'FrameId', 'FrameTypeId'], 'FrameId'),
+                'ThreadBar': (['Start', 'Stop', 'ThreadBarId', 'ProcessThreadId', 'CpuCoreId',
+                               'StartThreadIncidentPriority', 'StartThreadIncidentId', 'StopThreadIncidentId'],
+                              'ThreadBarId'),
+                'FiberBar': (['Start', 'Stop', 'ProcessThreadId', 'StartFiberUltIncidentId',
+                              'StopFiberUltIncidentId', 'FiberBarId', 'ProcessFiberId'], 'FiberBarId'),
+                'UltBar': (['Start', 'Stop', 'ProcessThreadId', 'StartFiberUltIncidentId',
+                            'StopFiberUltIncidentId', 'UltBarId', 'ProcessUltId'], 'UltBarId'),
+                'SyscallBar': (['Start', 'Stop', 'SyscallBarId', 'ProcessThreadId', 'SyscallId', 'ReturnValue',
+                                'ArgValue0', 'ArgValue1', 'ArgValue2', 'ArgValue3'], 'SyscallBarId'),
+                'UserMarkerBar': (['Start', 'Stop', 'UserMarkerBarId', 'UserMarkerName', 'ScheduledObjectTypeId',
+                                   'ScheduledObjectId', 'StackLevel', 'CycleCount'], 'UserMarkerBarId'),
+            }
+            with closing(sqlite3.connect(db_out)) as db:
+                for table, (cols, pk) in expected_columns.items():
+                    info = list(db.execute(f'PRAGMA table_info("{table}")'))
+                    self.assertEqual([row[1] for row in info], cols, table)
+                    self.assertEqual([row[1] for row in info if row[5]], [pk], table)
+                views = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='view'")}
+                self.assertEqual(views, set(occam.VIEWS))
+            # Sony Schema-8 XML prolog and XSI root attributes.
+            xml_text = xml_out.read_text(encoding='utf-8')
+            self.assertTrue(xml_text.startswith('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'))
+            self.assertIn(
+                '<RazorExport xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                'xsi:noNamespaceSchemaLocation="RazorExport.xsd">',
+                xml_text,
+            )
 
 
 if __name__ == '__main__':

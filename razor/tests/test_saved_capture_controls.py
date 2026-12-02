@@ -7568,6 +7568,107 @@ class SavedCaptureControlTests(unittest.TestCase):
         self.assertEqual(bindings['vitems'][4][(None,)], (0, layout, '__unnamed_type_1', ((3, 4),),
                                                           (1, False, False, False, True, False)))
 
+    def test_sulpha_nrbf_round_trips_datastore_profiles_snapshots_and_dotnet_records(self):
+        from sulpha import FRAME, datastore, datastore_header
+        from sulpha_nrbf import parse as parse_nrbf
+
+        def tlv(tag, payload):
+            size = len(payload)
+            if size < 0x80:
+                return bytes((tag, size)) + payload
+            width = (size.bit_length() + 7) // 8
+            return bytes((tag, 0x80 | width)) + size.to_bytes(width, 'big') + payload
+
+        def pkt(agent, body, req=1):
+            return FRAME.pack(agent, req, len(body)) + body
+
+        def prop(pid, kind, name, mn=None, mx=None):
+            body = tlv(129, bytes((pid,))) + tlv(131, bytes((kind,))) + tlv(143, name)
+            if mn is not None:
+                body += tlv(146, mn)
+            if mx is not None:
+                body += tlv(147, mx)
+            return tlv(48, body)
+
+        voice_props = (prop(1, 142, b'Name')
+                       + prop(2, 3, b'State', (0).to_bytes(4, 'big'), (2).to_bytes(4, 'big'))
+                       + prop(3, 7, b'Gain')
+                       + prop(4, 254, b'Blob'))
+        voice_ev = tlv(48, tlv(129, b'\x01') + tlv(140, b'\x01') + tlv(134, b'\x01')
+                       + tlv(143, b'Voice') + tlv(49, voice_props))
+        tick_ev = tlv(48, tlv(129, b'\x03') + tlv(143, b'Tick') + tlv(49, prop(1, 3, b'Count')))
+        cmd_ev = tlv(48, tlv(129, b'\x01') + tlv(143, b'Mute') + tlv(49, prop(1, 3, b'VoiceId')))
+        st_rows = (tlv(48, tlv(129, (0).to_bytes(4, 'big')) + tlv(143, b'Stopped'))
+                   + tlv(48, tlv(129, (1).to_bytes(4, 'big')) + tlv(143, b'Playing')))
+        st_item = tlv(48, tlv(129, b'\x01') + tlv(143, b'VoiceState') + tlv(152, b'\x00') + tlv(49, st_rows))
+        ver = tlv(164, tlv(129, b'\x01') + tlv(129, b'\x02') + tlv(129, b'\x03'))
+        agent = (tlv(143, b'NgsAgent') + tlv(144, b'Audio agent') + ver
+                 + tlv(177, voice_ev + tick_ev) + tlv(182, cmd_ev) + tlv(183, st_item))
+        guid_bytes = bytes.fromhex('112233445566778899aabbccddeeff00')
+
+        def ts_tlv(sec):
+            return tlv(96, tlv(128, int((1.0 + sec) * 1_000_000_000).to_bytes(8, 'big')))
+
+        raw = bytearray(struct.pack('<4sI', b'SULP', 1000))
+        raw.extend(pkt(1, tlv(100, tlv(131, guid_bytes) + tlv(123, agent))))
+        create_ev = (tlv(124, tlv(129, b'\x01') + tlv(49, tlv(1, b'Hero\x00') + tlv(2, (1).to_bytes(4, 'big'))
+                                                      + tlv(3, struct.pack('>f', 0.5)) + tlv(4, b'\xde\xad')))
+                     + tlv(125, tlv(138, (42).to_bytes(4, 'big')) + tlv(139, (0).to_bytes(4, 'big'))))
+        raw.extend(pkt(1, ts_tlv(0.0) + tlv(120, create_ev)))
+        raw.extend(pkt(1, ts_tlv(1.0) + tlv(120, tlv(124, tlv(129, b'\x03') + tlv(49, tlv(1, (7).to_bytes(4, 'big')))))))
+        raw.extend(pkt(1, ts_tlv(2.0) + tlv(120, tlv(124, tlv(129, b'\x03') + tlv(49, tlv(1, (9).to_bytes(4, 'big')))))))
+
+        full = BytesIO()
+        self.assertEqual(write_datastore(BytesIO(raw), full), 3)
+        full.seek(0)
+        trimmed = BytesIO()
+        self.assertEqual(select_datastore(full, trimmed, (1.0, 2.0), sdk_selection=True), 2)
+
+        trimmed.seek(0)
+        raw_header = parse_nrbf(trimmed)
+        self.assertEqual(trimmed.tell(), raw_header['EventsOffset'])
+        trimmed.seek(0)
+        meta = datastore_header(trimmed)
+        self.assertEqual(meta['Version'], '1.0.3')
+        self.assertGreater(meta['SnapshotSize'], 0)
+
+        trimmed.seek(0)
+        rows = list(datastore(trimmed, {}, include_snapshot=True))
+        profiles = {r['agent_id']: r for r in rows if r['kind'] == 'profile'}
+        self.assertEqual(profiles[1]['guid'], '11223344-5566-7788-99aa-bbccddeeff00')
+        self.assertEqual(profiles[1]['version'], '1.2.3')
+        self.assertEqual(profiles[1]['commands'][1]['name'], 'Mute')
+        self.assertEqual(profiles[1]['string_tables'][1]['entries'], {0: 'Stopped', 1: 'Playing'})
+        snaps = [r for r in rows if r['kind'] == 'snapshot']
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]['node'], 42)
+        self.assertEqual({p['name']: p['value'] for p in snaps[0]['properties']},
+                         {'Name': 'Hero\x00', 'State': 1, 'Gain': 0.5, 'Blob': b'\xde\xad'})
+
+        # Exercise .NET BinaryFormatter array & null-run records (0x0d, 0x0e, 0x0f, 0x10, 0x11) and UTF-8 Char.
+        nrbf = bytearray(struct.pack('<Biiii', 0, 1, -1, 1, 0))
+        nrbf.extend(struct.pack('<Bi', 4, 1))
+        nrbf.extend(net_string('Demo') + struct.pack('<i', 4))
+        for field_name in ('objs', 'strs', 'bytes', 'ch'):
+            nrbf.extend(net_string(field_name))
+        nrbf.extend(bytes((5, 6, 7, 0)))  # ObjectArray, StringArray, PrimitiveArray, Primitive
+        nrbf.extend(bytes((2, 3)))  # Byte primitive array, Char primitive
+        nrbf.extend(struct.pack('<BiBiBi', 9, 2, 9, 3, 9, 4))
+        nrbf.extend('é'.encode('utf-8'))
+        # Object array with ObjectNullMultiple256 (0x0d) + boxed Int32 (0x08) + ObjectNullMultiple (0x0e)
+        nrbf.extend(struct.pack('<BiiBBBBiBi', 16, 2, 5, 13, 2, 8, 8, 99, 14, 2))
+        # String array with BinaryObjectString (0x06), ObjectNull (0x0a), and MemberReference back to string (0x09)
+        nrbf.extend(struct.pack('<BiiBi', 17, 3, 3, 6, 5) + net_string('hi') + struct.pack('<BBi', 10, 9, 5))
+        # ArraySinglePrimitive of Byte (0x0f)
+        nrbf.extend(struct.pack('<BiiB', 15, 4, 3, 2) + b'\x01\x02\x03')
+        nrbf.append(11)  # MessageEnd
+        nrbf.extend(b'TAIL')
+        stream = BytesIO(nrbf)
+        parsed = parse_nrbf(stream)
+        self.assertEqual(parsed, {'objs': [None, None, 99, None, None], 'strs': ['hi', None, 'hi'],
+                                  'bytes': [1, 2, 3], 'ch': 'é'})
+        self.assertEqual(stream.read(), b'TAIL')
+
 
 if __name__ == '__main__':
     unittest.main()

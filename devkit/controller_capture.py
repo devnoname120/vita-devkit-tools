@@ -772,14 +772,19 @@ def live_command(args):
 def record_capture(args, options, stdout):
     interval = args.screenshot_interval
     sidecars = interval is not None or args.console_log or args.console_events
+    # Default to CTRL v1 for plain input captures: v1 streams records directly
+    # without buffering the full capture to build v3's up-front event table, and
+    # avoids a crash in Sony 3.60's psp2ctrl when replaying v3 bundles. Use
+    # --v3 (or sidecars) only when an explicit timestamped v3 bundle is wanted.
+    use_v3 = sidecars or args.v3
     with capture_interrupt() as stop, Pipe(args.socket, PROTOCOL) as pipe:
         controller = Controller(pipe)
         options = dict(options, stop=stop)
-        if stdout and not sidecars:
+        if stdout and not use_v3:
             controller.record(args.channels, args.seconds, sys.stdout.buffer, stream_output=True, **options)
             return
         with NamedTemporaryFile(dir=None if stdout else args.capture.parent, prefix='.ctrl-') as output:
-            if not sidecars:
+            if not use_v3:
                 controller.record(args.channels, args.seconds, output, **options)
             else:
                 with ThreadPoolExecutor(max_workers=1) as pool:
@@ -845,6 +850,9 @@ def main(argv=None):
                         help='select a stream from --console-events by name, number, user or stdonly')
     record.add_argument('--console-pid', type=integer, help='select a process ID from --console-events')
     record.add_argument('--console-process', help='select a process name from annotated --console-events')
+    record.add_argument('--v3', action='store_true',
+                        help='emit a timestamped CTRL v3 bundle even without screenshots or console logs '
+                             '(v1 is default: v1 streams live and avoids Sony 3.60 psp2ctrl v3 playback crashes)')
     record.add_argument('capture', type=Path, help='new capture file, or - for stdout')
     play = commands.add_parser('play', help='replay captured buttons, sticks, and touch using device timestamps')
     play.add_argument('--socket', type=Path, required=True)
@@ -862,6 +870,8 @@ def main(argv=None):
     generator.add_argument('--touch', action='append', type=touch_probability, default=[], metavar='PANEL=PROB')
     generator.add_argument('--seed', type=integer, help='make generated input reproducible')
     generator.add_argument('--capture', type=Path, help='save the generated controller records as a native CTRL file')
+    generator.add_argument('--v3', action='store_true',
+                           help='save --capture as a timestamped CTRL v3 bundle instead of streamable CTRL v1')
     ports = commands.add_parser('ports', help='list native controller port and device types')
     panel = commands.add_parser('panel-info', help='read native active area, display area and force range')
     panel.add_argument('--panel', type=int, choices=(0, 1), help='select the front (0) or rear (1) panel')
@@ -913,6 +923,8 @@ def main(argv=None):
             parser.error('Specify a positive duration and rate within the CTRL timestamp and sample bounds')
         if not (args.button or args.axis or args.touch):
             parser.error('Specify at least one --button, --axis or --touch rule')
+        if args.v3 and args.capture is None:
+            parser.error('--v3 requires --capture')
         if args.capture is not None and args.capture.exists():
             parser.error(f'Capture already exists at {args.capture}')
         with Pipe(args.socket, PROTOCOL) as pipe:
@@ -923,8 +935,14 @@ def main(argv=None):
             controller.play(entries)
         if args.capture is not None:
             with NamedTemporaryFile(dir=args.capture.parent, prefix='.ctrl-') as output:
-                output.write(FILE_HEADER.pack(b'CTRL', 1))
-                output.writelines(entries)
+                if args.v3:
+                    # CTRL v3 buffers all events to build its up-front table and is not supported
+                    # by Sony 3.60 psp2ctrl playback; keep v1 as the default unless requested.
+                    events = [(RECORD.unpack_from(row)[2] / 1_000_000, 0, row) for row in entries]
+                    write_bundle(output, events)
+                else:
+                    output.write(FILE_HEADER.pack(b'CTRL', 1))
+                    output.writelines(entries)
                 output.flush()
                 os.link(output.name, args.capture)
         return

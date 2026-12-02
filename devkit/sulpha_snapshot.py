@@ -3,13 +3,7 @@ from io import BytesIO
 
 
 def snapshot_records(stream, header, profiles, *, include_records=False):
-    from netfleece.netfleece import DNBinary, RecordStream
-
-    class SnapshotRecordStream(RecordStream):
-        def datetime(self):
-            # DateTime stores its Kind in the high two bits. Older
-            # PrimitiveStream implementations mask the low bits instead.
-            return self.uint64()
+    from sulpha_nrbf import parse
 
     offset, size = header['SnapshotOffset'], header['SnapshotSize']
     if not size:
@@ -20,14 +14,7 @@ def snapshot_records(stream, header, profiles, *, include_records=False):
     stream.seek(offset)
     snapshot = BytesIO(stream.read(size))
 
-    def parse():
-        decoder = DNBinary(snapshot, expand=True)
-        decoder.f = SnapshotRecordStream(snapshot, expand=True)
-        decoder.parse()
-        decoder.backfill()
-        return decoder.crunch()
-
-    root = parse()
+    root = parse(snapshot)
     if root.get('<Version>k__BackingField') != '1.0.1':
         raise ValueError('Unsupported Sulpha context snapshot version')
     mask = (1 << 62) - 1
@@ -43,7 +30,7 @@ def snapshot_records(stream, header, profiles, *, include_records=False):
         if count < 0 or snapshot.tell() >= size:
             raise ValueError('Invalid Sulpha snapshot node count')
         parents[-1] = parent, count - 1
-        item = parse()
+        item = parse(snapshot)
         if item.get('<Version>k__BackingField') != '1.0.2':
             raise ValueError('Unsupported Sulpha trace-node snapshot version')
         node = item['<ObjectId>k__BackingField']
@@ -62,10 +49,10 @@ def snapshot_records(stream, header, profiles, *, include_records=False):
         if schema is None or not schema['node_type']:
             raise ValueError(f'Sulpha snapshot has no node schema for {agent_id}:{event_id}')
         props = []
-        for pair in item['<PropertyValues>k__BackingField'].get('KeyValuePairs', []):
+        for pair in (item['<PropertyValues>k__BackingField'].get('KeyValuePairs') or ()):
             identifier, value = pair['key'], pair['value']
             prop = schema['properties'][identifier]
-            if prop['type'] == 254:
+            if prop['type'] == 254 and value is not None:
                 value = bytes(value)
             props.append(dict(id=identifier, name=prop['name'], value=value))
         row = dict(kind='snapshot', agent_id=agent_id, agent=agent['name'], event_id=event_id, event=schema['name'],

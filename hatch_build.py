@@ -21,6 +21,7 @@ class RuntimeFilesHook(BuildHookInterface):
             for path in sorted((root / directory).glob(pattern)):
                 rel = path.relative_to(root).as_posix()
                 force_include[str(path)] = f"vita_devkit_tools/_runtime/{rel}"
-        stage = root / "devkit" / "vpk_promoter" / "stage.py"
-        if stage.is_file():
-            force_include[str(stage)] = "vita_devkit_tools/_runtime/devkit/vpk_promoter/stage.py"
+        for name in ("stage.py", "main.c", "CMakeLists.txt"):
+            promoter_file = root / "devkit" / "vpk_promoter" / name
+            if promoter_file.is_file():
+                force_include[str(promoter_file)] = f"vita_devkit_tools/_runtime/devkit/vpk_promoter/{name}"

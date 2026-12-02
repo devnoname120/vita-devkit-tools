@@ -611,7 +611,21 @@ class DevKitFormats(unittest.TestCase):
             host.servers = {PROTOCOL_DRFP: server}
             host.stream = SimpleNamespace(emit=events.append)
             try:
-                self.assertEqual(host.command('fscase'), 'ok inherit')
+                self.assertEqual(host.command('fscase'), 'ok off')
+                # Default mode falls back case-insensitively on case-sensitive filesystems.
+                real_lexists = os.path.lexists
+                exact_entries = {
+                    (original / 'MixedDir').resolve(),
+                    (original / 'MixedDir' / 'Mixed.TXT').resolve(),
+                }
+                def case_sensitive_lexists(path):
+                    resolved = Path(path)
+                    if resolved == original.resolve():
+                        return True
+                    return resolved in exact_entries and real_lexists(path)
+                with patch('deci4p_host.os.path.lexists', side_effect=case_sensitive_lexists):
+                    self.assertEqual(server.host_path('mixeddir/mixed.txt'),
+                                     original.resolve() / 'MixedDir' / 'Mixed.TXT')
                 self.assertEqual(host.command('fscase on'), 'ok on')
                 server.receive(struct.pack('<4I', 4, 1, 1, 0x80) + encode_string('mixeddir/mixed.txt'))
                 self.assertEqual(struct.unpack_from('<I', replies[-1], 8)[0], 0x11002)
@@ -622,8 +636,10 @@ class DevKitFormats(unittest.TestCase):
                 self.assertEqual(host.command(f'file-serving-root {alternate}'), f'ok {alternate.resolve()}')
                 self.assertEqual(server.host_path('mixeddir/mixed.txt').read_bytes(), b'second')
                 self.assertEqual(os.read(server.file(handle)[0], 8), b'first')
+                self.assertEqual(host.command('fscase inherit'), 'ok inherit')
                 self.assertEqual([row['kind'] for row in events], ['file_serving_case_changed',
-                                 'file_serving_case_changed', 'file_serving_root_changed'])
+                                 'file_serving_case_changed', 'file_serving_root_changed',
+                                 'file_serving_case_changed'])
             finally:
                 server.close()
 

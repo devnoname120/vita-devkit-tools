@@ -13,24 +13,42 @@ Core Dump Viewer, Event Viewer, Battery Monitor, Sulpha audio, CPU profiling (`p
 Occam/PFT), Sony Razor GPU capture/replay and SGX543 ShaderPerf, and clang profile-guided builds.
 Each tool's `--help` (or its header) says how to use it; `examples/` has worked runs.
 
+## Quick Install
+
+Install all CLIs (`vita-devkit`, `vita-retail`, `vita-analyze`, `psp2ctrl`, `vita-gdb`, etc.) globally onto your `PATH` with [`uv`](https://docs.astral.sh/uv/) (Linux, macOS, and Windows):
+
+```sh
+# Directly from GitHub:
+uv tool install git+https://github.com/devnoname120/vita-devkit-tools.git
+
+# Or from a local clone (add -e for an editable install that tracks local changes):
+uv tool install .
+```
+
+If `uv`'s tool bin directory isn't on your `PATH` yet, run `uv tool update-shell` once. Then call the tools directly from anywhere:
+
+```sh
+vita-devkit doctor --usb                                  # verify deps, libusb backend, and USB devices
+vita-devkit power state                                   # live DevKit operations (power, ctrl, host, gdb, prof, ...)
+vita-devkit promote --power-on --launch app.vpk           # stage + promote a VPK (or app folder) on a DevKit
+vita-retail get ur0:data/retail-debug/cp.txt              # live retail Vita over USB (Linux/macOS/Windows)
+vita-analyze pftrace cpu.rzr gpu.rzlv -o unified.pftrace  # unified Perfetto timeline (CPU + GPU + battery + events)
+vita-analyze flamegraph cpu.rzr -o flame.speedscope.json  # Speedscope & Firefox Profiler flame graphs
+vita-devkit list                                          # list all 60+ tools and verbs
+```
+
+Other install / checkout options:
+- **Repo checkout without global install:** run `uv sync` and prefix commands with `uv run` (e.g. `uv run vita-devkit ...`).
+- **Linux / macOS helper script:** `./install.sh` (add `--fuse` on Linux for `mfusepy`/`libfuse3`, `--udev` for non-root USB rules, or `--tool` to run `uv tool install`).
+- **Windows (PowerShell) helper script:** `.\install.ps1` (bundles `libusb-1.0.dll` via `libusb-package` and `tzdata`; add `-Tool` for global `PATH` shims; bind WinUSB with Zadig for direct USB).
+
+## Overview & Requirements
+
 - **Platforms:** Linux, macOS, and Windows (direct USB via `pyusb` with automatic `libusb-package`
   fallback on Windows/macOS, TCP relay/client, built-in macOS NFSv3 mounts via
   `pfs_mount.py --backend nfs`, and offline analysis). Linux-only extras are `libfuse3` FUSE
   mounts, `libdw.so.1` CFI unwinding, `perf`/V4L2/ALSA HDMI capture, and the `libdtrace` C
   compiler/formatter adapters.
-- **Quick install (`uv`):**
-  - Linux / macOS: `./install.sh` (add `--fuse` on Linux for `mfusepy`/`libfuse3`, `--udev` for
-    non-root USB rules, or `--tool` to put `vita-*` shims globally on `PATH`).
-  - Windows (PowerShell): `.\install.ps1` (bundles `libusb-1.0.dll` via `libusb-package` and
-    `tzdata`; add `-Tool` for global `PATH` shims; bind WinUSB with Zadig for direct USB).
-  - Run any tool with `uv` directly:
-    ```sh
-    uv sync
-    uv run vita-devkit doctor --usb     # verify Python deps, libusb backend, and USB DevKits
-    uv run vita-devkit list             # list all 60+ tools and aliases
-    uv run vita-console --state         # shorthand console script (also vita-host, vita-ctrl, psp2ctrl, vita-gdb, ...)
-    uv run devkit/devkit_console.py --state
-    ```
 - Tested on PDEL-1000 DevKits with firmware 3.65, Ensō and taiHEN (unsafe homebrew enabled).
 - Full DevKit setup connects the CP board's mini-USB (`054c:0432`), the Vita's debug USB port
   (`054c:04cd`), and optionally the multi-use USB cable (`054c:04e4`, for CMA savedata) and HDMI
@@ -61,7 +79,7 @@ Each tool's `--help` (or its header) says how to use it; `examples/` has worked 
 | `controller_capture.py` | Record and replay SDK controller captures (CTRL v1–v3, screenshots and console output) and pair DualShock 3 |
 | `event_capture.py` | Record typed CP and host file-serving events, read and write native Event Viewer files, and decode provider properties |
 | `tmcp_host_exec.py` | TMCP (`0x0002E000`) host-process execution service for `EnableHostExec` over CP-SDIO |
-| `battery_monitor.py` | Read the CP's SDK battery, current, voltage, and thermal channels and control battery emulation |
+| `battery_monitor.py` | Read the CP's SDK battery, current, voltage, and thermal channels, control battery emulation, and export PlotJuggler CSV |
 | `cp_firmware.py` | Inspect a CP recovery package or send it through the native local CP update protocol |
 | `system_update.py` | Inspect an SDK PUP and supervise its native VitaOS updater over a registered DevKit connection |
 | `gdb_bridge.py` | Attach GNU GDB to one or more debuggable DevKit processes (`--also-pid`), or run parallel bridges across multiple DevKits simultaneously |
@@ -73,8 +91,9 @@ Each tool's `--help` (or its header) says how to use it; `examples/` has worked 
 | `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, export PCM to WAV, and write v1.0.3 `.sulpha` datastores |
 | `vcp_capture.py` | Screenshot of what VitaOS displays (VCP), standalone or through a running `deci4p_host.py` |
 | `session.sh` | One boot: power up, optional VPK install, launch apps with timed HDMI grabs, audio, input and commands, power off |
-| `vpk_promoter/`, `power_probe/` | On-device VitaSDK utilities: VPK installation over `host0:` (`stage.py`) and periodic `ScePower` battery/clock probing |
-| `retail_vita.sh` | Retail Vita only: copy files on and off, list directories, reset, and uninstall `retail-cp` over the USB link alone |
+| `vpk_promote.py` (`vita-devkit promote`, `vita-retail promote`) | Extract a `.vpk` or unpacked app folder, synthesize a clean-room debug `head.bin` (no VitaShell template needed), and promote it over an existing `--socket` or standalone USB/TCP link (optional `--launch`, `--power-on`/`--power-off`, `--via-rdrfp`) |
+| `vpk_promoter/`, `power_probe/` | On-device VitaSDK utilities: VPK promoter (`main.c`, `stage.py` with clean-room `head.bin` synthesis) and periodic `ScePower` battery/clock probing |
+| `retail_vita.py` (`vita-retail`, `retail_vita.sh`) | Retail Vita only (Linux, macOS, Windows): copy files on and off, list directories, reset, and uninstall `retail-cp` over the USB link alone |
 
 For live debugging, get the process ID from the native process snapshot or
 the LOADP log. The snapshot queries the process list without attaching.
@@ -2362,8 +2381,8 @@ capacity before querying the arena size with `sceSulphaGetNeededMemory()`.
 Keep that arena alive from `sceSulphaInit()` to `sceSulphaShutdown()` and
 call `sceSulphaUpdate()` while recording. The native Vita service uses
 DECI4p protocol `0x2a000` for any value of the generic config `port` field.
-Install `netfleece` for type information embedded in saved `.sulpha`
-datastores. The raw capture contains its agent profiles.
+Saved `.sulpha` datastores (including embedded agent registries and snapshots)
+are parsed natively in pure Python; raw `.sul` captures also carry their agent profiles.
 
 Use `--write-sulpha` to convert a raw capture into a v1.0.3 datastore
 that opens in Sony's Sulpha analyzer. The exporter writes the captured
@@ -2405,6 +2424,7 @@ output module and voice. Pass the sink's `SinkId` to `--sink` for WAV export.
 | `unwind_snapshots.py` | Unwinds `vita_prof.py`'s snapshots with the ELF's DWARF CFI (libdw); `arm32_cfi.py` and `elf32.py` are its parts |
 | `leaf_callers.py` | Callers of samples DWARF CFI cannot unwind (Sony's modules, asm memcpy/memset, divisions), from DTrace or psp2prof snapshots; moves psp2prof's to their callers for `unwind_snapshots.py` |
 | `perf_data.py` | Turns psp2prof captures or DTrace samples (with stacks) into perf.data for hotspot and perf |
+| `flamegraph_export.py` | Exports CPU `.rzr`, `.p2pf`, and DTrace `.samples` captures to Speedscope (`.speedscope.json`) and Firefox Profiler (`.json`/`.json.gz`) flame graphs |
 
 Build an app you profile with `-g` and its SELF with `vita-make-fself -na` (`NOASLR` in
 `vita_create_self`). `unwind_snapshots.py` walks the ELF's `.debug_frame`, which only `-g`
@@ -2871,6 +2891,8 @@ on the PC turns one or more of those files into the profile for `-fprofile-instr
 | `pc_samples.py`, `rzr.py`, `rzr_write.py`, `occam.py`, `occam_cli.py` | Decode native Function Sampling, read and write CPU RZR, export Occam-schema-compliant SQLite/XML/CSV (Sony stock projections by default, including per-carrier Fiber/ULT charts), and run Occam CLI queries (`plot-function`, `function-chart`, `find-function`) |
 | `function_report.py`, `heatmap.py` | Per-function disassembly/timing drilldown and timeline heatmaps |
 | `rep.py`, `replay.py`, `player/` | Compile and relocate native `.rep` replay images (including later-frame vertex output), run the VitaSDK-built replay player on the DevKit and retrieve surfaces |
+| `geometry.py` | Inspect draw vertex inputs/outputs and export single draws or combined scenes as Wavefront OBJ, CSV, or glTF 2.0 binary (`.glb`) |
+| `pftrace_export.py` | Unified native binary Perfetto `.pftrace` exporter merging CPU `.rzr`, GPU `.rzlv`/`.pmon`, `psp2prof` `.p2pf`, `.psp2battery`, and `.psp2event` captures into one timeline |
 
 [Razor capture and analysis](razor/README.md) has commands and prerequisites.
 [SDK operation inventory](razor/parity/README.md) (**1,949 of 1,969** in-scope rows

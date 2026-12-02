@@ -1001,7 +1001,7 @@ def datastore_profiles(registry):
                     for cmd in children(agent, 'CommandProfiles')}
         tables = {}
         for table in children(agent, 'StringTables'):
-            entries = {pair['key']: pair['value'] for pair in table['m_table'].get('KeyValuePairs', ())}
+            entries = {pair['key']: pair['value'] for pair in (table['m_table'].get('KeyValuePairs') or ())}
             tables[table[identity]] = dict(name=table[title], flags=bool(table.get('m_valuesAreFlags')), entries=entries)
         result[agent[identity]] = dict(name=agent[title], description=agent.get(description, ''),
                                        version=agent.get('<Version>k__BackingField', ''), events=events,
@@ -1014,12 +1014,9 @@ def datastore_profiles(registry):
 
 
 def datastore_header(stream):
-    try:
-        from netfleece import parse
-    except ImportError as error:
-        raise ValueError('.sulpha datastore headers require the optional netfleece package') from error
+    from sulpha_nrbf import parse
     # Parse data records only; never instantiate the serialized .NET classes.
-    header = parse(stream, crunch=True)
+    header = parse(stream)
     if not isinstance(header, dict) or header.get('Version') != '1.0.3':
         raise ValueError('Expected a version 1.0.3 .sulpha DataStore header')
     after_header = stream.tell()
@@ -1066,13 +1063,13 @@ def stock_event_block(times, target):
 def datastore(stream, profiles, *, first=0, limit=None, since=None, include_records=False, include_snapshot=False,
               timeline_only=False, stock_range=None):
     header = datastore_header(stream)
-    from netfleece import parse
     from sulpha_export import dotnet_ticks
+    from sulpha_nrbf import parse
     start, count = header['EventsOffset'], header['EventsCount']
     end, agents, bookmarks = header['EventOffsetsTableOffset'], header['AgentOffset'], header['BookmarkOffset']
     if not profiles and not timeline_only:
         stream.seek(agents)
-        registry = parse(BytesIO(stream.read(bookmarks - agents)), expand=True, backfill=True, crunch=True)
+        registry = parse(BytesIO(stream.read(bookmarks - agents)))
         profiles = datastore_profiles(registry)
     yield dict(kind='datastore', version=header['Version'], event_count=count)
     for agent_id, agent in profiles.items():
