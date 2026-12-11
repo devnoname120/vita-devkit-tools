@@ -22,7 +22,6 @@ target_link_libraries(${PROJECT_NAME}
   SceSysclibForDriver_stub
   SceIofilemgrForDriver_stub
   SceThreadmgrForDriver_stub
-  SceModulemgrForKernel_stub
   SceDebugForDriver_stub
 )
 

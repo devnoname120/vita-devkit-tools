@@ -129,6 +129,18 @@ int ksceKernelGetModuleInfo(SceUID pid, SceUID modid, SceKernelModuleInfo *info)
 	return -1;
 }
 
+int module_get_export_func(SceUID pid, const char *modname, uint32_t libnid, uint32_t funcnid, uintptr_t *func)
+{
+	(void)pid;
+	if (modname && strcmp(modname, "SceKernelModulemgr") == 0 &&
+	    ((libnid == 0x92C9FFC2u && funcnid == 0xDAA90093u) ||
+	     (libnid == 0xC445FA63u && funcnid == 0xD269F915u))) {
+		*func = (uintptr_t)ksceKernelGetModuleInfo;
+		return 0;
+	}
+	return -1;
+}
+
 int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset, uintptr_t *address)
 {
 	(void)pid;

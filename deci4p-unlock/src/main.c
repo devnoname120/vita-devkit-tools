@@ -84,6 +84,30 @@
 
 extern int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset,
 			     uintptr_t *address);
+extern int module_get_export_func(SceUID pid, const char *modname,
+				  uint32_t libnid, uint32_t funcnid,
+				  uintptr_t *func);
+
+typedef int (*get_mod_info_fn)(SceUID, SceUID, SceKernelModuleInfo *);
+static get_mod_info_fn g_get_mod_info;
+
+static int query_kernel_module_info(SceUID pid, SceUID modid, SceKernelModuleInfo *info)
+{
+	if (!g_get_mod_info) {
+		uintptr_t fn = 0;
+		/* 3.63+ (3.65/3.68/4.00) SceModulemgrForKernel NIDs, then 3.50-3.60 fallback. */
+		if (module_get_export_func(KERNEL_PID, "SceKernelModulemgr",
+					   0x92C9FFC2u, 0xDAA90093u, &fn) == 0 && fn) {
+			g_get_mod_info = (get_mod_info_fn)fn;
+		} else if (module_get_export_func(KERNEL_PID, "SceKernelModulemgr",
+						  0xC445FA63u, 0xD269F915u, &fn) == 0 && fn) {
+			g_get_mod_info = (get_mod_info_fn)fn;
+		} else {
+			return -1;
+		}
+	}
+	return g_get_mod_info(pid, modid, info);
+}
 
 #define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -1034,7 +1058,7 @@ static int try_install_rdrfp(void)
 		SceKernelModuleInfo kinfo;
 		rl_memset(&kinfo, 0, sizeof(kinfo));
 		kinfo.size = sizeof(kinfo);
-		if (ksceKernelGetModuleInfo(KERNEL_PID, info.modid, &kinfo) >= 0 &&
+		if (query_kernel_module_info(KERNEL_PID, info.modid, &kinfo) >= 0 &&
 		    kinfo.segments[0].memsz > 0)
 			seg0_sz = kinfo.segments[0].memsz;
 		else
@@ -1309,7 +1333,7 @@ static void reset_dtracep_qaf_cache(SceUID modid, uint32_t module_nid)
 
 	rl_memset(&kinfo, 0, sizeof(kinfo));
 	kinfo.size = sizeof(kinfo);
-	if (ksceKernelGetModuleInfo(KERNEL_PID, modid, &kinfo) < 0)
+	if (query_kernel_module_info(KERNEL_PID, modid, &kinfo) < 0)
 		return;
 	if (kinfo.segments[0].memsz < fn_off + 24 || kinfo.segments[1].memsz < 4)
 		return;
