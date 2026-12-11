@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from difflib import get_close_matches
 import errno
 from functools import partial
 from hashlib import sha256
@@ -195,6 +196,41 @@ ROSTER_REPORTS = frozenset(
 HELP = frozenset(('help', 'interactive'))
 COMMAND_NAMES = frozenset(entry.name for entry in COMMANDS)
 ALIASES = {alias: entry.name for entry in COMMANDS for alias in entry.aliases if alias not in COMMAND_NAMES}
+PUBLIC_COMMAND_NAMES = tuple(sorted(entry.name for entry in COMMANDS if not entry.hidden))
+UNKNOWN_COMMAND_HINTS = {
+    'ps': ('plist', 'list processes'),
+    'launch': ('spawn-app', 'launch an installed title'),
+    'run': ('spawn-app', 'launch an installed title'),
+    'start': ('spawn-app', 'launch an installed title'),
+    'stop': ('kill-app', 'terminate an installed title, or pkill for a process'),
+    'threads': ('threadlist', 'list threads'),
+    'dir': ('ls', 'list files'),
+    'pull': ('cp', 'copy files between host and DevKit'),
+    'push': ('cp', 'copy files between host and DevKit'),
+    'get': ('cp', 'copy files between host and DevKit'),
+    'put': ('cp', 'copy files between host and DevKit'),
+    'install': ('pkg-install', 'install a package'),
+    'uninstall': ('pkg-uninstall', 'uninstall a title'),
+    'poweroff': ('off', 'power off a DevKit'),
+    'shutdown': ('off', 'power off a DevKit'),
+    'poweron': ('on', 'power on a DevKit'),
+    'restart': ('reboot', 'reboot a DevKit'),
+    'shot': ('screenshot', 'capture a screenshot'),
+    'dump': ('pdump', 'capture a process core dump'),
+}
+
+
+def unknown_command_message(name):
+    hint = UNKNOWN_COMMAND_HINTS.get(name)
+    if hint is not None:
+        target, description = hint
+        return f"Unknown command {name!r} (use '{target}' to {description}). Run 'tm_reports.py help'."
+    if name not in COMMAND_NAMES:
+        matches = get_close_matches(name, PUBLIC_COMMAND_NAMES, n=3, cutoff=0.6)
+        if matches:
+            suggestions = ', '.join(repr(match) for match in matches)
+            return f"Unknown command {name!r}. Did you mean {suggestions}? Run 'tm_reports.py help'."
+    return f"Unknown command {name!r}. Run 'tm_reports.py help'."
 
 
 def canonical(name):
@@ -2594,7 +2630,7 @@ def dispatch(args, socket, *, sdk_quoting=False, sdk_fs_text=False, target_socke
             return 255
     report = REPORTS.get(name)
     if (report is None and name not in HELP) or name in (*FILE_SETTINGS, *PACKAGE_COMMANDS):
-        print(f"Unknown command {name!r}. Run 'tm_reports.py help'.", file=sys.stderr)
+        print(unknown_command_message(name), file=sys.stderr)
         return 255
     option_r = name in FILE_R_FLAGS and len(operands) == len(report.operands) + 1
     if option_r:

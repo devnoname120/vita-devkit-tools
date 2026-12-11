@@ -3111,6 +3111,32 @@ SWINFO
                     stop.set()
                     thread.join(timeout=2)
 
+    def test_unknown_command_prints_curated_or_fuzzy_hints_without_aliasing(self):
+        import tm_reports
+
+        real_names = tm_reports.COMMAND_NAMES | set(tm_reports.ALIASES)
+        self.assertTrue(set(tm_reports.UNKNOWN_COMMAND_HINTS).isdisjoint(real_names))
+        for target, _description in tm_reports.UNKNOWN_COMMAND_HINTS.values():
+            self.assertIn(target, tm_reports.COMMAND_NAMES)
+
+        for cmd, expected in (('ps', "use 'plist'"), ('stop', "use 'kill-app'"), ('launch', "use 'spawn-app'")):
+            with redirect_stderr(StringIO()) as err:
+                self.assertEqual(main([cmd]), 255)
+            self.assertIn(f'Unknown command {cmd!r}', err.getvalue())
+            self.assertIn(expected, err.getvalue())
+
+        with redirect_stderr(StringIO()) as err:
+            self.assertEqual(main(['plst']), 255)
+        self.assertIn("Unknown command 'plst'. Did you mean 'plist'", err.getvalue())
+
+        with redirect_stderr(StringIO()) as err:
+            self.assertEqual(main(['zzzzzz']), 255)
+        self.assertEqual(err.getvalue(), "Unknown command 'zzzzzz'. Run 'tm_reports.py help'.\n")
+
+        with redirect_stderr(StringIO()) as err:
+            self.assertEqual(main(['fsroot']), 255)
+        self.assertEqual(err.getvalue(), "Unknown command 'fsroot'. Run 'tm_reports.py help'.\n")
+
 
 if __name__ == '__main__':
     unittest.main()
