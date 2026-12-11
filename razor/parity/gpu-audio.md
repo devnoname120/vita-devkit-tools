@@ -401,8 +401,7 @@ construction region, including `PSP2Razor.dll:0x10435140` and its builder
 at `0x10458870`. Razor reconstructs these operations from captured state.
 The Linux comparison reruns `sgx_api.api_view()` over saved SGX.
 Offline rows establish the emitted operation and captured fields.
-Partial rows identify missing arguments or stock call boundaries.
-[Saved SGX command witness](/private/tmp/psp2-parity-gpu-audio.3BL7c8/sdk-gxm-methods-linux-witnesses.json)
+The local SGX comparison used `sdk-gxm-methods-linux-witnesses.json`.
 
 | SDK operation and reference in PSP2Razor.dll 3.60.0.5 | Coverage | Linux equivalent and evidence |
 |---|---|---|
@@ -465,7 +464,7 @@ the module can record VDM labels independently of active capture.
 `PSP2Razor.dll:0x104441F0` resolves the extended link tags. Immediate
 labels use the scene-local range from SGX tag `0x0D`. Deferred labels
 use bounded inline strings. The API formatter at `0x104290F0` emits the
-marker call names. [DevKit verification](../PARITY.md#L1189)
+marker call names. [DevKit verification](../PARITY.md#gxm-markers)
 
 | SDK operation and native variant | Coverage | Linux equivalent and evidence |
 |---|---|---|
@@ -616,21 +615,19 @@ Numeric comparisons are recorded in `gpu/native-shader-analysis.0ReSlf/verificat
 
 | SDK operation and source | Coverage | Linux entry point and evidence |
 |---|---|---|
-| Open a standalone GPU core dump `.bin` and summarize engines, Razor 160 | Offline | `devkit/parse_core.py GPU.bin --details` identifies and dispatches the native sidecar parser. The saved real DevKit sidecar yields four GPU cores and the checked depth/stencil fault. The public CLI also matches the source hashes, process tables and raw firmware text for 13 distinct retained sidecars. All report four GPU cores. Evidence `core/native-gpu-pair-retained-census.d5LXlC/cli-verification.json`. |
-| Recognize embedded `GPU_INFO` in `.psp2dmp` or gzip-compressed renamed dump, Razor 160 | Offline | `parse_core.py DUMP --details --json REPORT` identifies GPU notes. Controlled notes and a real CPU-only process dump exercise the dispatch boundary. |
-| Analyze a matching GPU process core and its sidecar, Razor 160 | Live | `parse_core.py DUMP --gpu-dump GPU.bin` and `--gpu-dump-dir` verify consistency and select a unique candidate. Controlled matching and mismatch cases pass offline. The parity archive contains two original sidecars and 48 distinct usable process dumps, with no pair matching ownership and capture time. Evidence `core/native-gpu-pair-inventory.6jSN8G/pair-verification.json`. The supplemental search located one additional original DevKit sidecar and no matching process core in the examined filenames or prior metadata index. Evidence `core/native-gpu-pair-supplement.9ijk3qhs/verification.json`. The supplemental scan examined 359 local dump paths, found two distinct original GPU_INFO snapshots, and verified two additional standalone sidecars against their console records. All eight comparisons between those snapshots and the four available sidecars mismatched. Evidence `core/additional-gpu-sidecars.y5xpmh/verification.json`. The expanded 104-way comparison across eight distinct GPU-note process dumps and 13 sidecars identifies the two authored pairing controls and no genuine pair. The public directory selector accepts both controls and refuses the other six. Evidence `core/native-gpu-pair-retained-census.d5LXlC/{verification,cli-verification}.json`. A read-only audit of 19 remote test archive candidates adds one native sidecar. The public CLI decodes all four core reports. The new sidecar mismatches all three genuine process dumps. Evidence `offline-parity-native-evidence.EYkoWe/remote-gpu-verification.json`. A live GPU fault on `memoryhunter` captured a genuine same-crash pair (`psp2core-1796142413-GPUCRASH.psp2dmp`, 103,088 B, plus three 17,504-byte `gpu_core_dump_*.bin` sidecars). `parse_core.py --details --gpu-dump` reports `status: "consistent"`, `fault_signature_match: true`, `core_count_match: true`, and `soc_revision_match: true` for PID `339071` (`NPXS10999`); single-sidecar `--gpu-dump-dir` matches direct pairing, multi-sidecar directory refuses ambiguity, and baseline COREDUMP settings were verified restored. Evidence `gpu/live-gpu-crash-and-salvage/verification.json`. |
+| Open a standalone GPU core dump `.bin` and summarize engines, Razor 160 | Offline | `vita-analyze gpucrash gpu-dump GPU.bin` reads the native sidecar. The saved real DevKit sidecar yields four GPU cores and the checked depth/stencil fault. The public CLI also matches the source hashes, process tables and raw firmware text for 13 distinct retained sidecars. All report four GPU cores. Evidence `core/native-gpu-pair-retained-census.d5LXlC/cli-verification.json`. |
+| Recognize embedded `GPU_INFO` in `.psp2dmp` or gzip-compressed renamed dump, Razor 160 | Offline | `vita-analyze gpucrash analyze DUMP --notes --json` includes the note inventory. Controlled notes and a real CPU-only process dump exercise the dispatch boundary. |
+| Analyze a matching GPU process core and its sidecar, Razor 160 | Live | Use `vita-analyze gpucrash analyze DUMP --gpu-dump GPU.bin` for an explicit pair. The directory-selection tests below used the original parser. Controlled matching and mismatch cases pass offline. The parity archive contains two original sidecars and 48 distinct usable process dumps, with no pair matching ownership and capture time. Evidence `core/native-gpu-pair-inventory.6jSN8G/pair-verification.json`. The supplemental search located one additional original DevKit sidecar and no matching process core in the examined filenames or prior metadata index. Evidence `core/native-gpu-pair-supplement.9ijk3qhs/verification.json`. The supplemental scan examined 359 local dump paths, found two distinct original GPU_INFO snapshots, and verified two additional standalone sidecars against their console records. All eight comparisons between those snapshots and the four available sidecars mismatched. Evidence `core/additional-gpu-sidecars.y5xpmh/verification.json`. The expanded 104-way comparison across eight distinct GPU-note process dumps and 13 sidecars identifies the two authored pairing controls and no genuine pair. The public directory selector accepts both controls and refuses the other six. Evidence `core/native-gpu-pair-retained-census.d5LXlC/{verification,cli-verification}.json`. A read-only audit of 19 remote test archive candidates adds one native sidecar. The public CLI decodes all four core reports. The new sidecar mismatches all three genuine process dumps. Evidence `offline-parity-native-evidence.EYkoWe/remote-gpu-verification.json`. A live GPU fault on `memoryhunter` captured a genuine same-crash pair (`psp2core-1796142413-GPUCRASH.psp2dmp`, 103,088 B, plus three 17,504-byte `gpu_core_dump_*.bin` sidecars). `parse_core.py --details --gpu-dump` reports `status: "consistent"`, `fault_signature_match: true`, `core_count_match: true`, and `soc_revision_match: true` for PID `339071` (`NPXS10999`); single-sidecar `--gpu-dump-dir` matches direct pairing, multi-sidecar directory refuses ambiguity, and baseline COREDUMP settings were verified restored. Evidence `gpu/live-gpu-crash-and-salvage/verification.json`. |
 | View a GPU core from firmware before 1.650, Razor 160 | SDK limit | Stock documentation places native GPU information in process core dumps from 1.650 onward. |
 | Request a GPU-side fault dump through the live HUD API name | SDK limit | The audited 3.65 `sceRazorGpuLiveTriggerDebugDump` writes a PMON buffer. The standalone fault sidecar is a separate native diagnostic path. |
 
-## Verification gates for incomplete operations
+## Remaining GPU comparisons
 
-| Operation | Required comparison |
-|---|---|
-| GXM marker and context reconstruction | Capture nested push, set and pop around known draws in one immediate scene and in deferred command lists. Compare label resolution in both encodings, context identity, command-list transitions and reconstructed draw ordering against stock API and VDM output. Check the separately recognized `sceGxmVertexFence` label. |
-| PMON acquisition settings and cancellation | The three presets, automatic startup stop and restoration to HUD mode are verified. Compare single acquisition modes and restoration to TTY or live mode separately. |
-| Shader analyzer result differences | Feed the identical GXP to the standalone stock analyzer and the wrapper. Check individual nondependent and dependent counts, loop start/cost association, parallel flag, locale and source/debug output separately. |
-| Sulpha event/property filtering | Verify individual filters against the full device stream. Compare the configured event/property IDs and exact retained payloads, including the dependency between selected PCM streams and their voice/output schema. |
-| Sulpha circular capture and selection/export | Compare the retained time window and initial graph state after rollover, exact PCM samples, typed bookmark identity and seek-table consistency against stock. Verify a stock CSV export independently of the current JSONL output. |
+The three partial rows cover the ShaderPerf disassembly command and
+the error message and disassembly result fields. See the [verified input
+sets and remaining comparisons](REMAINING.md#gpu-shader-analysis).
+The individual GXM, PMON and Sulpha rows above and below record the
+scope of their live and offline checks.
 
 ### Deprecated capture names in the Razor target headers
 
@@ -689,7 +686,7 @@ These names and values are read from the installed `Sulpha_Comms.dll`
 3.0.0.0 metadata. The SDK `BinarySerializer.Serialize` dispatch proves
 which listed request kinds it actually emits. Stock protocol declarations
 contain eleven request enumerants and twelve response enumerants.
-[Managed metadata readback](/private/tmp/psp2-parity-gpu-audio.3BL7c8/managed-method-audit/metadata.txt)
+The local metadata readback is `managed-method-audit/metadata.txt`.
 
 | SDK request and wire opcode | Coverage | Linux equivalent and evidence |
 |---|---|---|

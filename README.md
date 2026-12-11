@@ -6,12 +6,19 @@
 > `retail-cp/`, `psp2prof`, `vita_prof.py`, `pgo/`, and the initial Razor recorder and analysis
 > tooling.
 
-Host tools for working with PS Vita DevKits (and retail Vitas via `retail-cp/`): Target Manager
-(`psp2ctrl` CLI, 101-verb interactive prompt, multi-DevKit network relays, packages, savedata,
-HostExec, and RDRFP filesystem mounting), console and power, input, live GNU GDB debugging and
-Core Dump Viewer, Event Viewer, Battery Monitor, Sulpha audio, CPU profiling (`psp2prof`, DTrace,
-Occam/PFT), Sony Razor GPU capture/replay and SGX543 ShaderPerf, and clang profile-guided builds.
-Each tool's `--help` (or its header) says how to use it; `examples/` has worked runs.
+Use the host tools to run, debug and profile PS Vita applications, or analyze saved
+captures on a PC. Start with the command for your target.
+
+| Target | Command | Scope |
+|---|---|---|
+| PDEL-1000 DevKit | `vita-devkit` | Console and power through the CP board, application control, GDB, CPU and GPU profiling, network relays and SDK-compatible tools |
+| [Retail Vita](#retail-vita) | `vita-retail` | DECI4p through the normal Vita USB port with `retail-cp`. Tested on a PCH-2000 with firmware 3.65, Ensō and taiHEN. [Hardware results and limitations](RETAIL.md#status) |
+| Saved captures | `vita-analyze` | CPU and GPU traces, Perfetto and flame graphs, crash dumps, shaders, audio, events and power data. No connected Vita required |
+
+For a first run, see the [Linux session guide](AGENTS.md), [worked examples](examples/),
+[CPU profiling](#profile), [GPU recording and analysis](razor/README.md) and
+[crash analysis](#core-dumps-and-controller-captures). Use `vita-devkit list` for
+the tool catalog and `--help` on a command for its options.
 
 ## Quick Install
 
@@ -21,7 +28,8 @@ Install all CLIs (`vita-devkit`, `vita-retail`, `vita-analyze`, `psp2ctrl`, `vit
 # Directly from GitHub:
 uv tool install git+https://github.com/devnoname120/vita-devkit-tools.git
 
-# Or from a local clone (add -e for an editable install that tracks local changes):
+# Or from a local clone. Initialize both dump parser submodules first.
+git submodule update --init --recursive
 uv tool install .
 ```
 
@@ -32,35 +40,45 @@ vita-devkit doctor --usb                                  # verify deps, libusb 
 vita-devkit power state                                   # live DevKit operations (power, ctrl, host, gdb, prof, ...)
 vita-devkit promote --power-on --launch app.vpk           # stage + promote a VPK (or app folder) on a DevKit
 vita-retail get ur0:data/retail-debug/cp.txt              # live retail Vita over USB (Linux/macOS/Windows)
-vita-analyze pftrace cpu.rzr gpu.rzlv -o unified.pftrace  # unified Perfetto timeline (CPU + GPU + battery + events)
-vita-analyze flamegraph cpu.rzr -o flame.speedscope.json  # Speedscope & Firefox Profiler flame graphs
-vita-devkit list                                          # list all 60+ tools and verbs
+vita-analyze pftrace gpu.rzlv -o gpu.pftrace              # binary Perfetto trace
+vita-analyze flamegraph cpu.rzr --speedscope flame.speedscope.json --firefox flame.json.gz
+vita-devkit list                                          # list commands by workflow
 ```
 
-Other install / checkout options:
-- **Repo checkout without global install:** run `uv sync` and prefix commands with `uv run` (e.g. `uv run vita-devkit ...`).
+These are independent examples. The retail file commands leave a managed USB host
+running. Use `vita-retail stop` before opening the same port with another host or
+`session.sh`. See [combining captures](razor/README.md#combining-captures-in-perfetto)
+before using a merged timeline to investigate stalls.
+
+For development from a checkout, initialize the submodules, run `uv sync` and use
+`uv run vita-devkit doctor`. Use the checkout for `devkit/session.sh`, the examples
+and device builds. The wheel bundles the host commands and both dump parsers.
+
+### Installation helpers
+
 - **Linux / macOS helper script:** `./install.sh` (add `--fuse` on Linux for `mfusepy`/`libfuse3`, `--udev` for non-root USB rules, or `--tool` to run `uv tool install`).
 - **Windows (PowerShell) helper script:** `.\install.ps1` (bundles `libusb-1.0.dll` via `libusb-package` and `tzdata`; add `-Tool` for global `PATH` shims; bind WinUSB with Zadig for direct USB).
 
 ## Overview & Requirements
 
-- **Platforms:** Linux, macOS, and Windows (direct USB via `pyusb` with automatic `libusb-package`
+- **Platforms.** Linux, macOS and Windows (direct USB via `pyusb` with automatic `libusb-package`
   fallback on Windows/macOS, TCP relay/client, built-in macOS NFSv3 mounts via
-  `pfs_mount.py --backend nfs`, and offline analysis). Linux-only extras are `libfuse3` FUSE
-  mounts, `libdw.so.1` CFI unwinding, `perf`/V4L2/ALSA HDMI capture, and the `libdtrace` C
-  compiler/formatter adapters.
+  `pfs_mount.py --backend nfs`, and offline analysis). Linux-specific workflows
+  include `session.sh`, `libfuse3` mounts, `libdw.so.1` unwinding, `perf` reports,
+  V4L2/ALSA capture and the `libdtrace` C compiler/formatter adapters.
 - Tested on PDEL-1000 DevKits with firmware 3.65, Ensō and taiHEN (unsafe homebrew enabled).
 - Full DevKit setup connects the CP board's mini-USB (`054c:0432`), the Vita's debug USB port
   (`054c:04cd`), and optionally the multi-use USB cable (`054c:04e4`, for CMA savedata) and HDMI
   capture (MacroSilicon MS2109). Sony Target Manager must not run against the same DevKit.
-- **Dependencies:** Python 3 with `pyusb` (plus `capstone` for single-step/disassembly/pipeline,
-  `pyelftools` for DWARF/ELF inspection, and `pycryptodome` for crypto/PUP checks); VitaSDK
-  (`$VITASDK`) for on-device utilities and symbolization; elfutils `libdw` (Linux) for CFI
-  unwinding; `perf` or [hotspot](https://github.com/KDAB/hotspot) for profiles; `ffmpeg`/`arecord`
-  for HDMI.
-- **SDK parity:** [razor/parity/README.md](razor/parity/README.md) tracks **1,949 of 1,969**
-  in-scope SDK operations verified (**98.98%**, 0 Missing). See also
-  [razor/parity/REMAINING.md](razor/parity/REMAINING.md) and [razor/PARITY.md](razor/PARITY.md).
+- **Dependencies.** Use Python 3.10 or newer. `uv` installs the Python packages
+  in [pyproject.toml](pyproject.toml). Device builds and symbolization use VitaSDK
+  (`$VITASDK`). Linux users can view profiles in `perf` or
+  [Hotspot](https://github.com/KDAB/hotspot). HDMI capture uses `ffmpeg` and `arecord`.
+- The [DevKit SDK inventory](razor/parity/README.md) records **1,949 of 1,969**
+  in-scope rows verified (98.98%). Of these, 1,255 have live evidence and 694 have
+  offline evidence. [11 partial and 9 blocked rows](razor/parity/REMAINING.md)
+  remain. These counts describe the listed DevKit operations. Retail testing has
+  [separate coverage](RETAIL.md#status).
 
 ## devkit/
 
@@ -90,7 +108,8 @@ Other install / checkout options:
 | `crash_server.py`, `collect_crash.py` | Store native dumps and ELF symbols locally, collect live DBGP crash dumps, query reports, and unwind saved stacks |
 | `sulpha.py` | Record Sulpha over DECI4p, inspect NGS routing and voice state, export PCM to WAV, and write v1.0.3 `.sulpha` datastores |
 | `vcp_capture.py` | Screenshot of what VitaOS displays (VCP), standalone or through a running `deci4p_host.py` |
-| `session.sh` | One boot: power up, optional VPK install, launch apps with timed HDMI grabs, audio, input and commands, power off |
+| `session.sh` | Linux boot and launch automation with timed actions and optional VPK installation. A DevKit powers off at the end. `RETAIL=1` leaves a retail Vita running. |
+| `retail_vita.py` (`vita-retail`, `retail_vita.sh`) | Manage retail files, resets, diagnostics and uninstall over USB on Linux, macOS and Windows |
 | `vpk_promote.py` (`vita-devkit promote`, `vita-retail promote`) | Extract a `.vpk` or unpacked app folder, synthesize a clean-room debug `head.bin` (no VitaShell template needed), and promote it over an existing `--socket` or standalone USB/TCP link (optional `--launch`, `--power-on`/`--power-off`, `--via-rdrfp`) |
 | `tai_install.py` (`vita-devkit plugin`) | Install, remove, or inspect `ur0:tai/` `.skprx`/`.suprx` plugins and `config.txt` without Unsafe Homebrew (atomic apply + backup via `tai_installer/`) |
 | `vpk_promoter/`, `tai_installer/`, `power_probe/` | On-device VitaSDK utilities: VPK promoter (`main.c`, `stage.py`), `ur0:tai/` plugin installer, and periodic `ScePower` battery/clock probing |
@@ -101,7 +120,6 @@ Other install / checkout options:
 > (`ur0:`, `os0:`, `vs0:`, …), non-debuggable LOADP/DBGP targets, and kernel DTrace. See
 > [`deci4p-unlock/README.md`](deci4p-unlock/README.md) (works with both `vita-devkit` and official
 > Sony Neighborhood / Target Manager).
-| `retail_vita.py` (`vita-retail`, `retail_vita.sh`) | Retail Vita only (Linux, macOS, Windows): copy files on and off, list directories, reset, and uninstall `retail-cp` over the USB link alone |
 
 For live debugging, get the process ID from the native process snapshot or
 the LOADP log. The snapshot queries the process list without attaching.
@@ -1678,10 +1696,19 @@ standalone `.caf` files, partial/truncated dumps, and `SYSTEM_INFO2` screenshot 
 ```sh
 uv run vita-analyze core analyze dump.psp2dmp --image APP.elf
 uv run vita-analyze core info dump.spsp2dmp
+uv run vita-analyze core threads dump.psp2dmp
+uv run vita-analyze core waits dump.psp2dmp
+uv run vita-analyze core map dump.psp2dmp
 uv run vita-analyze gpucrash gpu-dump gpu_core_dump_example.bin
 uv run vita-analyze gpucrash analyze dump.psp2dmp --gpu-dump gpu_core_dump_example.bin
 uv run vita-coreview -q --script commands.txt --elf APP.elf dump.psp2dmp
 ```
+
+The project now routes dump analysis through these two parsers. For saved
+screenshots, application callback bytes or a synchronization-object summary,
+use `psp2ctrl snapshot DUMP OUTPUT.png`, `psp2ctrl extract-userdata DUMP OUTPUT`
+or `psp2ctrl coredump-object-summary DUMP`. The first two require fresh output
+paths. The interactive saved-dump workflow uses `vita-coreview`.
 
 For a saved DWARF 5 frame, supplying the exact packed VitaSDK ELF with
 `--elf` lets the private GDB core fill selected missing instruction bytes
@@ -1717,12 +1744,10 @@ payload. Add `--schema FILE` with matching Event Viewer XML to decode
 payloads such as process lifecycle and device events. The command
 preserves the original buffer and reports the saved clock fields as recorded.
 
-Use `--gpu-dump-dir` when a process dump contains a `GPU_INFO` note and
-the capture directory contains one or more GPU sidecars. The analyzer
-compares the note with the sidecars, counts byte-identical copies as one
-candidate, and selects a sidecar only if it is the sole consistent
-candidate and all other distinct candidates mismatch. Ambiguous or
-inconclusive comparisons return an error with the candidate verdicts.
+For GPU crash diagnosis, supply the matching sidecar explicitly with
+`vita-analyze gpucrash analyze DUMP --gpu-dump FILE`. Inspect a standalone
+sidecar with `vita-analyze gpucrash gpu-dump FILE`. The directory selector
+in older verification logs belongs to the former parser.
 
 Core Dump Viewer scripts can use `corefile load`, `thread select id:TID`
 or `thread select #` for the SDK's exception thread. The SDK scans saved
@@ -2411,7 +2436,7 @@ output module and voice. Pass the sink's `SinkId` to `--sink` for WAV export.
 
 | Tool | What it does |
 |---|---|
-| `sampler/` | psp2prof: a taiHEN kernel plugin that samples every core's PC (CoreSight), its thread and process, a syscall's user caller, and optionally its PMU counters; `psp2prof.vpk` (PSP2PROF0) loads it |
+| `sampler/` | psp2prof samples selected cores through CoreSight, with thread, process and syscall context. Optional wait, PMU and stack records share the `.p2pf` file. `PSP2PROF0` loads the plugin. |
 | `psp2prof.py` | Asks the loaded plugin for a capture over host0: and waits for it; `--pmu` also counts up to six Cortex-A9 PMU events per core (cache refills, stall cycles, ...) next to each PC sample; the kernel keeps the PMU per thread, so `--pmu-pid` sets them in one process's threads |
 | `waits.py` | Summarizes per-thread running/ready/waiting time, wait objects, syscalls, and callers from a `psp2prof.py --waits` capture |
 | `pmu_attr.py` | Credits a `--pmu` capture's counts to the functions its PC samples landed in: rates per phase of a thread (cache refills and stall cycles per 1000 cycles) |
@@ -2419,7 +2444,7 @@ output module and voice. Pass the sink's `SinkId` to `--sink` for WAV export.
 | `dtrace_script.py` | Runs a compiled DTrace script on the DevKit and exports probe records and aggregates as JSON Lines, with optional native formatting and destructive `-w` `system()` support |
 | `dtrace_link.py` | Generates Vita USDT provider headers, patched ARM/Thumb objects, and registration ELF/DOF objects (`-G`) validated against Vita 3.65 `dtrace_difo_validate` |
 | `patches/` | `oracle-libdtrace-1.2.1-linkmode-primary.patch`: adds `-x linkmode=primary`, `-x primarymods=...`/`DTRACE_PRIMARY_MODULES`, `DTRACE_KALLMODSYMS`, and fixes ILP32 `dt_symbol_to_elfsym()` in Oracle `libdtrace` 1.2.1 |
-| `unwind_snapshots.py` | Unwinds `vita_prof.py`'s snapshots with the ELF's DWARF CFI (libdw); `arm32_cfi.py` and `elf32.py` are its parts |
+| `unwind_snapshots.py` | Unwinds DTrace register snapshots (`--info`) or psp2prof stacks (`--p2pf` and `--pid`) with the exact ELF's DWARF CFI and Linux `libdw` |
 | `leaf_callers.py` | Callers of samples DWARF CFI cannot unwind (Sony's modules, asm memcpy/memset, divisions), from DTrace or psp2prof snapshots; moves psp2prof's to their callers for `unwind_snapshots.py` |
 | `perf_data.py` | Turns psp2prof captures or DTrace samples (with stacks) into perf.data for hotspot and perf |
 | `flamegraph_export.py` | Exports CPU `.rzr`, `.p2pf`, and DTrace `.samples` captures to Speedscope (`.speedscope.json`) and Firefox Profiler (`.json`/`.json.gz`) flame graphs |
@@ -2431,15 +2456,25 @@ emits: without it every snapshot stops at its first frame ("No DWARF information
 launched over LOADP at a new base each launch, and `unwind_snapshots.py` and
 `leaf_callers.py` read the ELF at its link address.
 
-Why psp2prof when the DevKit already has DTrace: DTrace's profile probe fires from each core's
-own timer interrupt, so a core running with interrupts masked is never sampled, and a sample
-taken in the kernel is a bare kernel PC with no module name and no link to the user code that
-made the syscall. psp2prof reads each core's PC from the outside (the Cortex-A9's CoreSight
-debug registers, from core 3), so every core is seen, and it records the kernel's and each
-process's module lists, the thread names, and for a sample inside a syscall the user PC and LR
-the SVC handler saved: kernel time shows up under its caller. DTrace stays for call stacks: its
-register and stack snapshots of user-mode samples are what `unwind_snapshots.py` walks, which
-psp2prof cannot take from another core.
+### Choosing a CPU capture
+
+| Question | Capture | Analysis |
+|---|---|---|
+| Which processes, kernel functions or syscalls use CPU time? | `vita-devkit psp2prof "$HOST0" --seconds 4 --name sys` after launching `PSP2PROF0` | `vita-analyze perf-data` or `vita-analyze flamegraph` |
+| Where is a thread blocked or waiting to run? | Add `--waits "$PID"` to psp2prof | `vita-analyze waits` reports observed states and wait sites |
+| Are cache misses or stalls concentrated in a phase? | Add `--pmu l1d-refill,l1d-access,dcache-stall-cycles --pmu-pid "$PID"` | `vita-analyze pmu` reports rates for valid intervals |
+| Who called a hot function? | DTrace `--registers --stack-bytes 2048` or psp2prof `--stack 2048` | `vita-analyze unwind` and the [call-stack workflow](AGENTS.md#8-analyze) |
+| Which functions ran in a measured interval on a DevKit? | [PA/PTM capture](razor/README.md#capture-and-decode-cpu-trace) | `vita-analyze pft` for measured timing bounds or `vita-analyze occam` for SDK-style reports |
+
+Use `vita-retail psp2prof` or `vita-retail prof` for the corresponding retail
+capture commands. The [session guide](AGENTS.md#5-profile-the-cpu) covers setup,
+the live host socket and output paths.
+
+DTrace samples on the target core's timer interrupt and misses time with interrupts
+masked. psp2prof reads PCs from another core. By default its sampler runs on core 3
+and observes cores 0–2. To include core 3, move the sampler, for example with
+`--sampler-core 0 --cores 0xE`. This changes the load on core 0. Stack snapshots
+briefly halt the sampled core. Use a separate run for timing comparisons.
 
 ### DTrace scripts
 
@@ -2900,22 +2935,20 @@ DevKit verification.
 
 ## Retail Vita
 
-`retail-cp/` makes a retail Vita a DevKit for these tools: a taiHEN kernel plugin stands in for
-the DevKit's CP board and loads the DevKit's own Target Manager modules, ported to retail. All
-of it over the Vita's USB port:
+[retail-cp](retail-cp/) runs the Target Manager services on VitaOS. The normal
+Vita USB port (`054c:04cd`) carries DECI4p directly to the host. A retail Vita
+has no CP board or CP mini-USB port. The setup requires a modified console and
+separately supplied DevKit modules.
 
-- launch, spawn and kill apps from the PC, with `host0:` files, console output, input
-  (buttons, sticks, touch), screenshots and VPK installs;
-- CPU profiling: DTrace sampling with call stacks (backtraces through DWARF CFI), and psp2prof's
-  whole-system profiles (every core, kernel and syscalls);
-- GPU: Razor live metrics (GPU jobs and counters) and Razor frame captures (.sgx);
-- hardware breakpoints and watchpoints in a process;
-- core dumps of crashed processes on demand (`pdump`), with backtraces;
-- resets, reboots and file copies without FTP or network.
+The [PCH-2000 hardware tests](RETAIL.md#status) cover launch, input, host files,
+VPK installation, screenshots, DTrace, whole-system CPU sampling, Razor live GPU
+metrics and snapshots, process dumps and resets. The [retail guide](RETAIL.md)
+describes memory costs, USB ownership and recovery limits. Review
+[what changes](#what-changes-on-the-vita) and [uninstall](#uninstall) before installation.
 
-Tested only on a PCH-2000 with firmware 3.65, Ensō and taiHEN: retail-cp patches 3.65 kernel
-code at fixed offsets, so other firmware versions will most likely not work. No kernel modules
-are provided, neither Sony's nor built plugins. [RETAIL.md](RETAIL.md) has per-tool details.
+Only firmware **3.65** with Ensō and taiHEN is supported. The plugin uses
+version-specific kernel offsets. The repository ships no Sony modules or
+prebuilt kernel plugins.
 
 ### What you need
 
@@ -2938,7 +2971,7 @@ yourself:
 | `deci4p_dtracep.elf` | DTrace |
 | `deci4p_vcp.elf` | screenshots (VCP) |
 
-Also VitaSDK (`$VITASDK`, with its taiHEN stubs) and Python 3.
+Also VitaSDK (`$VITASDK`, with its taiHEN stubs) and Python 3.10 or newer.
 
 ### Build and install
 
@@ -2977,14 +3010,16 @@ It behaves like a DevKit in development mode:
 With the Vita connected and retail-cp running:
 
 ```
-devkit/retail_vita.sh uninstall
+vita-retail uninstall
 ```
 
 It takes `retail-cp.skprx` out of `ux0:tai/config.txt` and `ur0:tai/config.txt`, then retail-cp
 clears development mode and hardware debug in Syscon's boot block, deletes the files it was
 installed with (`ur0:tai/retail-cp.skprx`, the `*-retail.skprx` files and
 `ur0:data/retail-debug/`) and restarts the Vita, which comes back as a retail Vita with MTP.
-Don't remove retail-cp from the config by hand first: without it nothing can clear the switches.
+Keep retail-cp active until uninstall clears the switches. The cleanup list in
+[power.c](retail-cp/power.c) covers the plugin and its ported services.
+Separately installed optional plugins and the Razor snapshot module are outside that list.
 
 ## retail-cp/
 

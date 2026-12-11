@@ -1,11 +1,27 @@
 # AGENTS.md
 
-How to debug and profile an app on a PS Vita DevKit, or a retail Vita with `retail-cp/`
-installed, from Linux with this repo's tools: power cycle, launch, profile the CPU and GPU,
-collect the results, analyze them. It applies to any app built with VitaSDK. Each tool's
-`--help` (or its header docstring) has every option; `examples/` has one script per workflow,
-and the steps below show what those scripts do so you can adapt them. Where a retail Vita
-differs, the step says so (**Retail:**); [Retail Vita](#retail-vita) collects it all.
+Use this guide to launch, debug and profile VitaSDK applications. The Python host
+commands run on Linux, macOS and Windows. The automated sessions below use Linux
+with Bash, GNU coreutils and `lsusb`. CFI unwinding needs elfutils `libdw`. HDMI
+and audio capture need a capture card, `ffmpeg` and `arecord` on the DevKit host.
+
+## Start from a checkout
+
+Run these from the repository root. The dump parsers are Git submodules.
+
+```sh
+git submodule update --init --recursive
+uv sync
+uv run vita-devkit doctor
+uv run vita-devkit list
+```
+
+Activate the checkout environment (`source .venv/bin/activate` in Bash) for the
+`python3` and shell examples below. Use `vita-devkit` for a DevKit, `vita-retail`
+for [a configured retail Vita](RETAIL.md) and `vita-analyze` for saved captures.
+`vita-devkit doctor --usb` checks the host and USB enumeration. Confirm the required services
+separately before a live run. See the [DevKit SDK inventory](razor/parity/README.md)
+and [retail hardware results](RETAIL.md#status) for their different test coverage.
 
 ## Tools by step
 
@@ -14,14 +30,17 @@ differs, the step says so (**Retail:**); [Retail Vita](#retail-vita) collects it
 | Power the Vita on, off, cycle; log the consoles | `devkit/devkit_console.py` | (inside `session.sh`) |
 | Serve `host0:`, launch and kill apps, input, a socket for the rest | `devkit/deci4p_host.py` | (inside `session.sh`) |
 | Commands to that socket from the shell | `devkit/psp2_input.py` | |
-| One whole boot: power up, launches, timed actions, power off | `devkit/session.sh` | every example |
-| Install a VPK | `devkit/vpk_promoter/` | `examples/install-and-run.sh` |
+| One boot with timed actions and cleanup | `devkit/session.sh` | `examples/call-stacks.sh` |
+| Install a VPK | `vita-devkit promote`, `vita-retail promote`, `devkit/vpk_promoter/` | `examples/install-and-run.sh` |
 | Screenshots: HDMI or the framebuffer | `session.sh` `GRAB=`, `devkit/vcp_capture.py` | `examples/install-and-run.sh` |
-| CPU, whole system (every core, kernel, syscalls) | `profile/sampler/`, `profile/psp2prof.py`, `profile/perf_data.py` | `examples/cpu-profile.sh` |
+| CPU, selected cores across processes, kernel and syscalls | `profile/sampler/`, `profile/psp2prof.py`, `profile/perf_data.py` | `examples/cpu-profile.sh` |
 | CPU, one process: flat and call stacks | `profile/vita_prof.py`, `profile/unwind_snapshots.py`, `profile/leaf_callers.py`, `profile/perf_data.py` | `examples/call-stacks.sh` |
+| Waits, PMU and sampled stacks | `vita-analyze waits`, `pmu`, `unwind` | [CPU profiling](#5-profile-the-cpu) |
+| DevKit CPU PA/PTM traces | `razor/pamp.py`, `vita-analyze pft`, `vita-analyze occam` | [Razor CPU guide](razor/README.md#capture-and-decode-cpu-trace) |
+| Perfetto, Speedscope, Firefox Profiler | `vita-analyze pftrace`, `vita-analyze flamegraph` | [Analysis](#8-analyze) |
 | GPU | `razor/recorder/`, `razor/rzlv.py`, `razor/sgx_capture.py` | `examples/razor.sh` |
 | Crashes | `psp2_input.py ... pdump`, `vita-analyze core` (`third_party/psp2_core_parse`), `vita-analyze gpucrash` (`third_party/psp2_gpucrash_parse`) | `examples/core-dump.sh` |
-| Retail: files, resets, reports and uninstall over USB | `devkit/retail_vita.sh` | |
+| Retail files, resets, reports and uninstall over USB | `vita-retail` or `devkit/retail_vita.sh` | [Retail workflow](RETAIL.md#running-the-tools) |
 
 Names used below:
 
@@ -54,13 +73,16 @@ OUT/console.log, OUT/deci4p.log      OUT/launch-N/, HOST0/psp2prof/, HOST0/*.rzl
 port (`NORESET=1` keeps the running boot), step 2 has no CP console (the console is
 `OUT/tty.log`), launches wait until LOADP is announced, and step 4 leaves the Vita on.
 
-The analysis happens on Linux after the boot. A boot costs about a minute before the app
-starts, so plan what to measure, when (seconds after the launch) and for how long first.
+Plan the launch and measurement windows before booting. Timed actions run for
+each launch. `LAST_EVENT_TIMEOUT=SECONDS` can end a launch after a period without
+console or loader activity. A quiet application may still be running.
 
 ## Rules
 
 - **One owner.** Only one session drives the DevKit at a time. Two `deci4p_host.py` on the
-  same link, or a second `session.sh`, break both.
+  same link, or a second `session.sh`, break both. Reuse the running host's socket.
+  After managed retail file or reset commands, run `vita-retail stop` with the same
+  `--work` directory before starting a separate session.
 - **Always power off.** Ctrl-C `session.sh` (or kill the PID in `OUT/session.pid`); it powers
   the Vita off. Never leave the Vita on a static screen while you work something out: the
   OLED burns in. Power off and relaunch later.
@@ -71,14 +93,14 @@ starts, so plan what to measure, when (seconds after the launch) and for how lon
   most. Larger stack copies and deeper USTACK walks overrun the stack and freeze the whole
   console. A thread that runs near its stack top needs 1024.
 - **The exact ELF.** The profilers need the unstripped ELF of the same build as the
-  `eboot.bin` that ran. Another build's ELF gives wrong symbols without an error, except in
-  `unwind_snapshots.py`, which checks the ELF's SHA-256 against the capture. Keep it beside
-  the run.
+  `eboot.bin` that ran. Keep it beside the run. The DTrace `--info` unwinder checks
+  the recorded ELF hash. A `.p2pf` file carries no independent ELF hash, so record
+  the matching build yourself.
 - **Absolute paths.** `RUN=` commands run inside `OUT/launch-N/`: a relative `HOST0` or ELF
   path there points nowhere. The examples take `HOST0` from their first argument, so give
   them an absolute one.
-- **Short socket paths.** AF_UNIX paths are at most 108 bytes; `session.sh` puts its socket
-  in `$XDG_RUNTIME_DIR`. Do the same for a manual `--control`.
+- **Short socket paths.** Keep Unix socket paths under 100 characters.
+  `session.sh` uses `$XDG_RUNTIME_DIR` or falls back to `/tmp`.
 - **Console first.** When the app dies, hangs or a profile comes back empty, read
   `OUT/console.log` and `OUT/tty.log` before anything else (see Crashes).
 
@@ -86,9 +108,9 @@ starts, so plan what to measure, when (seconds after the launch) and for how lon
 
 - **Setup the tools were tested with:** firmware 3.65 with Ensō and taiHEN, unsafe homebrew
   enabled. psp2prof depends on 3.65's kernel layout.
-- **Connections:** the CP board's mini-USB, the Vita's USB port, and HDMI into a USB capture
-  card that Linux sees as a V4L2 video device and an ALSA sound card. Target Manager must
-  not run.
+- **Connections.** `session.sh` uses both the CP board's mini-USB and the Vita's USB
+  port. Only `GRAB` and `AUDIO` need HDMI capture. Keep Sony Target Manager
+  disconnected from the same target.
 - **Permissions:** Linux needs read/write access to `054c:0432` and `054c:04cd` (the udev
   rule is in `devkit_console.py`'s header). `python3 devkit/devkit_console.py --state` checks
   the CP link.
@@ -99,7 +121,9 @@ starts, so plan what to measure, when (seconds after the launch) and for how lon
 - **psp2prof:** build and install it once. The first half of `examples/cpu-profile.sh` builds
   `profile/sampler` (`psp2prof.vpk`, title `PSP2PROF0`) and `devkit/vpk_promoter`, and
   installs the VPK. It has to be installed: taiHEN gives the kernel-module load only to
-  installed unsafe apps, not to a SELF launched from `host0:`.
+  installed unsafe apps, not to a SELF launched from `host0:`. To install without
+  a template, build the VPK and use the appropriate `promote` command in step 1
+  with `build/psp2prof/psp2prof.vpk`.
 - **Recommended `deci4p-unlock`:** `deci4p-unlock/` (formerly `rdrfp-unlock`) builds
   `deci4p_unlock.skprx` to unlock all 16 RDRFP partitions (`ur0:`, `os0:`, `vs0:`, …),
   non-debuggable LOADP/DBGP targets, and kernel DTrace across DevKit firmware 3.50–4.00.
@@ -110,11 +134,12 @@ starts, so plan what to measure, when (seconds after the launch) and for how lon
 
 ## Once per retail Vita
 
-- **Install retail-cp** as the README says (Retail Vita: what you need, build and install).
+- **Install retail-cp** following the [retail prerequisites and setup](README.md#retail-vita).
   The first copy needs VitaShell or FTP; from then on `devkit/retail_vita.sh put FILE PATH`
   copies over USB.
-- **Connection:** only the Vita's USB port. **Permissions:** read/write access to `054c:04cd`.
-  `devkit/retail_vita.sh word memory` checks the link (a `memory:` line in its `tty.log`).
+- Connect the normal Vita USB port with read/write access to `054c:04cd`. Check
+  [the boot report and USB owner](RETAIL.md#running-the-tools). A successful
+  reconnect alone does not confirm that DTrace or the Performance Analyzer started.
 - **psp2prof** installs the same way as on a DevKit (`examples/cpu-profile.sh`, `RETAIL=1`).
 - **Razor snapshots** need an fSELF of the decrypted `librazorcapture_es4` in `ur0:data/`
   (`razor/recorder/razor.h`).
@@ -128,24 +153,37 @@ Vita can't reach outside it (`..` is refused).
 
 ```
 HOST0=$PWD/host0
-mkdir -p $HOST0/app && cp build/eboot.bin $HOST0/app/
+mkdir -p "$HOST0/app" runs
+cp build/eboot.bin "$HOST0/app/"
 cp build/APP.elf runs/APP.elf          # the ELF of this exact build
 ```
 
-To run an installed title instead, install the VPK once:
+For a VPK or unpacked app directory, use one of these commands with a powered
+target and a free USB link. Supply `--socket "$SOCK"` to reuse an existing host.
 
-```
-examples/install-and-run.sh APP.vpk VITASHELL_HEAD_BIN TITLEID
+```sh
+vita-devkit promote APP.vpk
+vita-retail promote APP.vpk
 ```
 
-- `devkit/vpk_promoter/stage.py` unpacks the VPK (it needs `sce_sys/param.sfo` and
-  `eboot.bin`) into a new `--out` directory with `promoter.bin`, and writes the package
-  header from VitaShell's `head.bin`. Without the header the promotion fails with
-  `0x8010111C`.
-- `session.sh` with `INSTALL=1` runs `host0:/promoter.bin` first and checks for
-  `[vpk-promoter] promote: 0x00000000` on the console.
-- To update an installed app, unzip the new VPK over `HOST0/package` and stage again: the
-  header must stay.
+The command builds the promoter when VitaSDK and CMake are available, or accepts
+an existing binary via `--promoter FILE`. Add `--launch` to start the installed title. The staging tool
+keeps an existing `sce_sys/package/head.bin` by default and generates one if
+absent. `--head-template` is optional. The example scripts
+`examples/install-and-run.sh APP.vpk VITASHELL_HEAD_BIN TITLEID` and
+`examples/cpu-profile.sh` still take an explicit template argument.
+
+To install and run inside a Linux session, stage into a fresh directory with
+the built promoter. Replace `TITLEID` with the package's title ID.
+
+```sh
+python3 devkit/vpk_promoter/stage.py --vpk APP.vpk \
+    --promoter build/promoter/promoter.bin --out "$PWD/host0-install"
+HOST0="$PWD/host0-install" OUT=runs/install INSTALL=1 devkit/session.sh 60 TITLEID
+```
+
+Add `RETAIL=1` to the session command for retail. The session waits for
+`[vpk-promoter] promote: 0x00000000` before continuing.
 
 ### 2. Power cycle
 
@@ -161,12 +199,10 @@ Each request prints its status: `accepted`, or why it was refused (`0x2007` wron
 state, `0x2011` the Syscon link is gated, `0x2014` the Vita holds the power lock).
 `[POWER]` lines in the console show the CP's power events.
 
-**Retail:** there is no CP; retail-cp resets the Vita through Syscon:
-
-```
-devkit/retail_vita.sh reset                                   # waits for the next boot's report
-python3 devkit/devkit_console.py --retail --power reset --wait off --wait on --timeout 200
-```
+**Retail.** Use `vita-retail reset` to request a Syscon cold reset. Inspect
+`vita-retail get ur0:data/retail-debug/cp.txt` and then run `vita-retail stop`
+before using a standalone host. `RETAIL=1` sessions reset automatically unless
+`NORESET=1` is set.
 
 ### 3. Launch
 
@@ -186,7 +222,7 @@ HOST0=$HOST0 OUT=runs/look GRAB="30 60" STOP='assert' \
 For interactive work (look, poke, decide), run the pieces by hand:
 
 ```
-RUN=$PWD/runs/manual; SOCK=$XDG_RUNTIME_DIR/psp2.sock; mkdir -p $RUN
+RUN=$PWD/runs/manual; SOCK=${XDG_RUNTIME_DIR:-/tmp}/psp2.sock; mkdir -p "$RUN"
 python3 devkit/devkit_console.py --log $RUN/cp-console.log --follow --timeout 86400 > /dev/null &
 python3 devkit/deci4p_host.py --usb --host0 $HOST0 --control $SOCK --log-dir $RUN &
 python3 devkit/psp2_input.py $SOCK launch host0:/app/eboot.bin -titleid TITLEID
@@ -251,35 +287,39 @@ Text:
 
 | Question | Tools | Output |
 |---|---|---|
-| Where does the whole system spend its time: every core, the kernel, syscalls under their callers? | `psp2prof.py` (launch `PSP2PROF0` first in the same boot) | `HOST0/psp2prof/NAME.p2pf` |
+| Where do the selected cores spend time across processes and kernel syscalls? | `psp2prof.py` (launch `PSP2PROF0` first in the same boot) | `HOST0/psp2prof/NAME.p2pf` |
 | Where are a process's threads blocked, on which object, in which syscall? | `psp2prof.py --waits PID`, `waits.py` | `HOST0/psp2prof/NAME.p2pf` |
+| Which phases incur cache refills or stalls? | `psp2prof.py --pmu l1d-refill,l1d-access,dcache-stall-cycles --pmu-pid PID` | PMU readings in `.p2pf` |
+| Which callers appear on a selected core? | `psp2prof.py --stack 2048 --stack-hz 100 --stack-cores 0x4` | `STAK` records in `.p2pf` |
 | Which functions of the app are hot, per thread? | `vita_prof.py` (Sony's DTrace; nothing to install) | `OUT.txt`, `OUT.samples` |
 | Who calls them (inclusive cost)? | `vita_prof.py --registers --stack-bytes 2048` | `OUT.register-info.json`, `.registers.jsonl`, `.stack.bin` |
 
 What each one misses:
 
-- psp2prof's sampler runs on core 3, so the default mask `--cores 0x7` covers cores 0-2: a
-  thread pinned to core 3 needs DTrace. Its PC samples see running threads only: blocked
-  time needs `--waits`. Call stacks need `--stack`, which halts the cores it copies (their
-  shares shift). Its rings hold the capture until the window ends, because each host0: write
-  stalls the app's own host0: I/O for about 0.2 s; a ring 3/4 full and stack snapshots are
-  written during the window (`KiB written during the window` on the TTY), and samples that
-  find a ring full are `dropped`.
+- psp2prof defaults to sampling cores 0–2 from core 3. To study core 3, use
+  `--sampler-core 0 --cores 0xE` in a separate run. Exclude the sampler's core.
+  Stack snapshots halt the selected cores briefly and affect their timing.
+- `--waits PID` tracks up to 32 threads observed running in that process. Its
+  default 200 Hz reads are samples, so a short wait can be missed. PMU attribution
+  estimates rates over valid intervals. Avoid running competing PMU users together.
+- Watch for drops and `KiB written during the window` on the TTY. The sampler
+  drains 75%-full rings and writes stack snapshots during capture. A 64 KiB
+  `host0:` write held up application I/O for about 0.2 s in one measured setup.
 - DTrace samples from each core's timer interrupt: a core with interrupts masked is never
   sampled, and kernel samples are bare PCs (`[kernel]` in the report). Use it for one
   process's code and its stacks.
-- A crashed process has no samples.
+- A stopped or exited process contributes no new running samples. Check the
+  console and PID if the selected interval is empty.
 
-Profilers run as `RUN="T=CMD"`, T seconds after the launch. Pick T and the length so the
-window covers only what you are measuring (not a loading screen) and add a `GRAB` at the
-same T to see it. One profiler per launch; keep T and the length the same across runs you
-compare.
+Use `RUN="T=CMD"` to start the profiler T seconds after launch. Confirm the scene
+in a separate pass or before the timed window. Use one profiler per launch and
+keep input, clocks, warm-up and measurement length consistent between runs.
 
 Whole system (`examples/cpu-profile.sh HOST0 TITLEID APP.elf VITASHELL_HEAD_BIN` builds and
 installs psp2prof, then does this):
 
 ```
-HOST0=$HOST0 OUT=runs/sys GRAB=60 \
+HOST0=$HOST0 OUT=runs/sys \
 RUN='60=python3 $TOOLS/profile/psp2prof.py $HOST0 --seconds 4 --name sys' \
     devkit/session.sh 90 PSP2PROF0 TITLEID
 ```
@@ -354,6 +394,9 @@ SGX's performance counters on, as the HUD does.
 - `capture=host0:/frame.sgx,capture-frame=N` saves one frame's snapshot (draws, programs,
   memory; call `register_buffer()` for every `sceGxmMapMemory` buffer). It pauses the GPU:
   never in a run you measure.
+- Optional `cpu` and `scenes` records can write at every heartbeat. When using
+  `host0:`, compare against a capture with those options disabled. On retail
+  check [contiguous memory](RETAIL.md#memory) before increasing the trace buffer.
 - The recorder prints its status to stderr, with the app's output:
   - `razor: <operation> = <status>` for each Razor call;
   - a full trace buffer ends the window early: raise `trace-mib=` (default 8, about 2 s of
@@ -367,7 +410,9 @@ SGX's performance counters on, as the HUD does.
 | `OUT/tty.log` | The kernel's console writes and each process's output |
 | `OUT/deci4p.log` | Every DECI4p packet decoded: LOADP replies and events (pids, exits, the main module's segments), host0: file requests |
 | `OUT/launch-N/` | That launch's slice of `console.log` and `deci4p.log`, `actions.log` (when each grab, press and command ran, and their output), `grab-T.png`, `audio-T.wav`, `RUN` outputs |
-| `OUT/cp-off.log`, `OUT/deci4p-off.log` | The power-off |
+| `OUT/cp-off.log`, `OUT/deci4p-off.log` | DevKit shutdown logs when present |
+| `OUT/power-events.jsonl` | DevKit forced power-off fallback after unconfirmed graceful shutdown |
+| `OUT/reset.log`, `OUT/reset.out` | Retail boot reset unless `NORESET=1` |
 | `HOST0/psp2prof/NAME.p2pf` | psp2prof captures (`NAME.part` while streaming) |
 | `HOST0/gpu.rzlv`, `HOST0/frame.sgx` | Razor metrics and snapshots |
 | `HOST0/psp2core-*.psp2dmp` | Core dumps written with `pdump` (see Crashes) |
@@ -394,7 +439,7 @@ hotspot runs/sys/sys.perf.data
 psp2prof, blocked time (`--waits PID`):
 
 ```
-python3 profile/waits.py $HOST0/psp2prof/sys.p2pf --elf runs/APP.elf [--kelf MODULE=MODULE.elf]
+vita-analyze waits "$HOST0/psp2prof/sys.p2pf" --elf runs/APP.elf
 ```
 
 - Per thread of PID: the share of reads that found it running, ready or waiting, then its
@@ -405,6 +450,22 @@ python3 profile/waits.py $HOST0/psp2prof/sys.p2pf --elf runs/APP.elf [--kelf MOD
   each sampled thread's pid.
 - If the app's samples stay hex, its module name on the Vita differs from the ELF's file
   name: pass `--module NAME`.
+
+For the optional PMU and stack records, use the matching capture and the PID
+from that run. Select only the commands that apply to your capture.
+
+```sh
+CAP="$HOST0/psp2prof/sys.p2pf"
+vita-analyze pmu "$CAP" --elf runs/APP.elf --pid "$PID"
+vita-analyze unwind --p2pf "$CAP" --pid "$PID" --elf runs/APP.elf --out runs/sys/cfi
+vita-analyze flamegraph "$CAP" --elf runs/APP.elf --speedscope runs/sys/sys.speedscope.json
+vita-analyze pftrace "$CAP" --elf runs/APP.elf -o runs/sys/sys.pftrace
+```
+
+Check the sampler's drop counts and the recorded window before comparing
+results. [Perfetto exports](razor/README.md#combining-captures-in-perfetto)
+align each source independently by default. Never infer a CPU/GPU dependency
+from the visual alignment of different launches.
 
 DTrace, flat:
 
@@ -452,8 +513,9 @@ python3 razor/sgx_capture.py $HOST0/frame.sgx --json runs/gpu/frame.json --extra
   TA and 3D jobs, counter metrics, native bookmarks and correlated draw/tile intervals on
   the kernel clock. `--counter-csv FILE` exports signals and metrics; `--event-csv FILE`
   exports native draw/tile correlation. Missing native identities remain unknown.
-- **Reading it.** A GPU busy for nearly the whole frame means GPU-bound; long gaps mean
-  the CPU isn't feeding it.
+- **Reading it.** Compare TA/3D activity with submissions, waits, flips and
+  VSync. Long idle gaps can also come from pacing, I/O or synchronization.
+  A GPU job interval alone cannot prove which frame appeared on screen.
 
 ### 9. Power off
 
@@ -517,15 +579,15 @@ session a fresh boot. `power off` is a real power off that only the power button
    `third_party/psp2_gpucrash_parse` (run `git submodule update --init --recursive` after a
    plain clone). Interactive GDB/Watch inspection of saved dumps is available via
    `uv run vita-coreview --elf APP.elf psp2core-X.psp2dmp`.
-4. **Stop at asserts.** Set `STOP` to the assert's text: the session ends at the message and
-   powers off. A process stopped in an assert can block the normal shutdown, so
-   `session.sh` kills it.
+4. **Stop at asserts.** Set `STOP` to the assert's text. On a match the
+   session tries to kill the process, then forces a DevKit off or requests a
+   retail reset. A retail reset still needs the USB link and kernel.
 
 ## Retail Vita
 
-The same workflow runs on a retail Vita (PCH-2000, firmware 3.65 only) with `retail-cp/`
-installed (README: what to provide, build and install, what changes on the Vita; RETAIL.md:
-per-tool details). What differs from a DevKit:
+The [retail setup](README.md#retail-vita) was tested on a PCH-2000 with
+firmware 3.65, Ensō and taiHEN. The [ported services](RETAIL.md#how-the-usb-link-works)
+run on VitaOS and use the standard USB connector.
 
 - **Only the Vita's USB port.** There is no CP board, mini-USB console or HDMI: the console is
   the TTY text `deci4p_host.py` receives (`OUT/tty.log`, kernel lines prefixed `[kernel]`), and
@@ -550,13 +612,16 @@ per-tool details). What differs from a DevKit:
 - **Retail-only words** through `psp2_input.py SOCK power ...`: `threads` (every thread's
   state to `tty.log`), `memory` (free kernel memory), `hwbp`/`hwwp PID ADDRESS` (a hardware
   breakpoint or watchpoint in a process; ADDRESS may be `MODULE+OFFSET`).
-- **psp2prof** works as on a DevKit (install `PSP2PROF0` once). **Razor snapshots** need an
-  fSELF of the decrypted `librazorcapture_es4` in `ur0:data/` (razor.h).
+- **Profiling.** The retail tests cover psp2prof on cores 0–2, DTrace register
+  snapshots, GPU live metrics and frame snapshots. Install `PSP2PROF0` once for
+  psp2prof. Only the frame snapshot path needs the additional compatible
+  `librazorcapture_es4` fSELF in `ur0:data/`.
 - **Uninstall** with `devkit/retail_vita.sh uninstall` (README): it is the only way to clear
   development mode and hardware debug from Syscon; never take retail-cp out of `config.txt` by
   hand.
-- **One owner** applies to the USB port too: stop any `deci4p_host.py` (`retail_vita.sh`
-  starts one and leaves it running) before `session.sh` or `devkit_console.py --retail`.
+- **One owner.** Run `vita-retail stop` to release the managed host before starting
+  `session.sh` or standalone `devkit_console.py --retail`. When a session already
+  owns the link, use its socket for commands.
 
 ## Troubleshooting
 
@@ -569,11 +634,11 @@ per-tool details). What differs from a DevKit:
 | `the Vita's USB (054c:04cd) did not appear` | The Vita didn't boot, or the cable or permissions are wrong. Check with `devkit_console.py --state`. |
 | `launch refused` | The `LOADP reply` line names the result, for example `no such file, or the path is not allowed` or `no such process or title`. |
 | A power request refused with `0x2014` | The Vita holds the power lock, often a running app. Start `deci4p_host.py`, `psp2_input.py SOCK kill TITLEID`, then `--power force-off --wait off`. |
-| The console freezes during a profile | Register snapshots or stack depth too big. Force off and rerun with `--stack-bytes 2048` and `--stack-depth 0`. |
+| The console freezes during a profile | Check the last console messages. If stack capture was enabled, retry with `--stack-bytes 2048 --stack-depth 0`. On retail, reset if the link responds. A full kernel hang requires the power button. |
 | `vita_prof.py`: `no pid` | Give `--deci-log` (with a successful launch in it), `--pid` or `--all`. |
 | `unwind_snapshots.py`: `Recorded/local ELF SHA-256 mismatch` or `Relocated/unknown ET_EXEC load base` | A different ELF from the one given to `vita_prof.py`, or the capture had no `--elf` or `--deci-log`. |
 | A profile without the app's samples | It crashed (see Crashes), the pid came from another launch, or psp2prof never printed `ready`. |
 | Wrong or missing symbols | Not the ELF of this build. For psp2prof, the module name differs from the ELF's file name: pass `--module`. |
 | `psp2prof.py`: `no ... after N s; the request was not taken` | `PSP2PROF0` wasn't launched this boot, or `HOST0` isn't the directory `deci4p_host.py` serves. With `was taken`, the capture failed: see the `[psp2prof]` lines. |
 | A black or old HDMI grab | The app wasn't up at T, `CAPDEV` isn't the capture card, or the card can't deliver MJPEG 1280x720 at 60 fps. |
-| Promotion fails with `0x8010111C` | The package has no header. Stage it with `vpk_promoter/stage.py`. |
+| Promotion fails with `0x8010111C` | Check `sce_sys/package/head.bin`. Use `vita-devkit promote` or `vita-retail promote` to generate a missing header. `--rebuild-head` replaces an existing header in the staged copy. |

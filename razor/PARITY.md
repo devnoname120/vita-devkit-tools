@@ -1,15 +1,15 @@
-# Razor and Occam parity checklist
+# Razor and Occam verification log
 
-The target is Linux capture and analysis on the PS Vita DevKit. Native
-capture files are the interchange format for Sony's modules. The existing
-recorder also supports applications that embed it. Windows GUI and Visual
-Studio integration are outside this scope.
+For current coverage, see the [DevKit SDK inventory](parity/README.md) and
+[remaining work](parity/REMAINING.md). The [retail test results](../RETAIL.md#status)
+cover a separate target. Use the [Razor guide](README.md) for current commands.
 
-Each parent item requires the listed verification. Host fixtures and saved
-captures can be checked independently of the DevKit.
+This log preserves the original tests, tool versions and evidence paths.
+An unchecked entry records the state of that investigation at the time.
+Later tests can resolve the same question elsewhere in this file.
 
-The [SDK operation inventory](parity/README.md) maps individual commands,
-API methods and capture options to their Linux equivalents and evidence.
+Historical dump commands have [new entry points](../README.md#core-dumps-and-controller-captures).
+Some evidence paths refer to local captures outside this checkout.
 
 - [x] Verify two-DevKit target selectors (`*`/`@`/lists), multi-target `pkg-install`/`pkg-uninstall`, and simultaneous dual-DevKit GNU GDB debugging across two distinct physical PDEL-1000 units.
   Live Boot 7 ran simultaneously across the local USB DevKit (`b691be004512c804324731441501004d`)
@@ -4503,7 +4503,7 @@ API methods and capture options to their Linux equivalents and evidence.
     do PDS hit counts and times, USSE percentages and ISP flush counts across
     5,752 tile rows. `--tile-heatmap` exports these values and PNG grids.
 - [x] Retain the existing DTrace and psp2prof statistical profiling workflows.
-- [x] Verify CPU Full Instrumentation on a controlled DevKit workload.
+- [x] <a id="cpu-instrumentation"></a>Verify CPU Full Instrumentation on a controlled DevKit workload.
   - [x] Implement native PAMP acquisition and stream transfer, PA/TPIU
     deframing, and extraction of saved RZR PFT segments.
   - [x] Decode PTM instructions with OpenCSD and observe call/return pairs
@@ -4512,7 +4512,7 @@ API methods and capture options to their Linux equivalents and evidence.
     PTM with exact code. Verify the same 24 timed returns from a matching
     raw/RZR excerpt and 13,126 timed returns across the full saved RZR
     segment. Report the 1,029 incomplete calls separately.
-  - [x] Capture native PAMP PFT on the remote DevKit. Decode the Core 2
+  - [x] <a id="pft-full-buffer"></a>Capture native PAMP PFT on the remote DevKit. Decode the Core 2
     stream using the exact SDK test ELF at its recorded load base. Match
     its 13-call sequence for 101 iterations and recover 1,153 timed
     returns. The trace filled its buffer and reported 160 incomplete
@@ -4638,7 +4638,7 @@ API methods and capture options to their Linux equivalents and evidence.
     saved capture's matching ELF and raw module records.
   - [x] Capture live Function Sampling with native mode 6. Decode 56
     sampled addresses and 244,136 hits in a 750 ms DevKit window.
-  - [x] Listen for the title's start and stop calls, and stop after a
+  - [x] <a id="title-start-stop"></a>Listen for the title's start and stop calls, and stop after a
     frame count. The DevKit fixture stopped on its explicit stop call
     and in a separate run on sync five, closing four complete frames.
   - [x] Capture and export Occam's optional first and last screenshots.
@@ -5052,11 +5052,11 @@ API methods and capture options to their Linux equivalents and evidence.
       decoder gap in that window. The rate split stays unknown.
       Stock Razor's disassembly shows that its rate estimate changes
       after drift exceeds ten PA ticks.
-- [x] Implement a GDB bridge over the existing DBGP transport. Verify an
+- [x] <a id="gdb-bridge"></a>Implement a GDB bridge over the existing DBGP transport. Verify an
   attach, thread and module enumeration, register and memory inspection,
   Thumb single-step, software breakpoint, hardware watchpoint, and clean
   detach on a known DevKit process.
-- [x] Start a SELF suspended at entry using the AppMgr form of native
+- [x] <a id="entry-stop"></a>Start a SELF suspended at entry using the AppMgr form of native
   LOADP create-only. IDA confirms the SDK's `0x03` request flags. On
   `memoryhunter`, GDB 15.2 reads the same entry PC as LOADP and the
   fixture's heartbeat starts after detach. The bare-process request
@@ -5155,7 +5155,7 @@ API methods and capture options to their Linux equivalents and evidence.
   `debug/ordinary-thread-waits.XtQ2Ny/offline-verification.json`
   `debug/ordinary-thread-waits.XtQ2Ny/live-ordinary-stock-converter.json`
   `debug/final-ordinary-wait-fixture.QKN39F/stock-target-verification.json`
-- [x] Suspend and resume one OS thread through native DBGP. In GDB 15.2
+- [x] <a id="thread-suspend"></a>Suspend and resume one OS thread through native DBGP. In GDB 15.2
   on `memoryhunter`, a held worker remains at 234 iterations while its
   peer advances from 206 to 295. After clearing the hold both advance.
   Detach releases a second explicit hold, and the fixture independently
@@ -5163,11 +5163,11 @@ API methods and capture options to their Linux equivalents and evidence.
   reports 256 software breakpoints, zero hardware instruction
   breakpoints, and three hardware watchpoints. IDA confirms that the
   3.65 DBGP dispatch has no hardware instruction breakpoint setter.
-- [x] Verify Thumb IT stepping and VFP writes at a live software breakpoint.
+- [x] <a id="thumb-stepping"></a>Verify Thumb IT stepping and VFP writes at a live software breakpoint.
   The DevKit fixture stops on all 12 expected instruction boundaries and
   follows both the taken and untaken branch. The bridge changes D0 from
   1.0 to 5.0 and preserves D1. The resumed fixture stores 5.0 from D0.
-- [x] Verify debugger registers and synchronization objects. Device tests verify
+- [x] <a id="sync-objects"></a>Verify debugger registers and synchronization objects. Device tests verify
   core register and memory writes, saved fiber contexts, and a live mutex
   with its owning thread ID. VFP access requires a thread with an inspectable
   VFP context.
@@ -5177,7 +5177,7 @@ API methods and capture options to their Linux equivalents and evidence.
     RWLock wait queues, and the ULT semaphore waiter. Check lightweight
     condition work addresses, timer and message-pipe event fields, and
     the byte contents of two ULT queue items.
-  - [x] Run the full VFP and NEON static timing model from
+  - [x] <a id="pipeline"></a>Run the full VFP and NEON static timing model from
     `PSP2DebugServer_x64.exe` 3.60.1.2 through Unicorn. Compare the Linux
     CLI and live GDB output against the SDK formatter on the same ARM
     and Thumb code. Match all 132 annotations, including 24 dependencies,
@@ -5341,7 +5341,7 @@ API methods and capture options to their Linux equivalents and evidence.
 - [x] Run core dump scripts, export an ARM core for GDB and use the two
   format-specific analyzers. Verify CPU analysis and GDB on a real DevKit
   dump. Verify GPU dispatch using a GPU dump format fixture.
-- [x] Run PSP2CoreView scripting commands for thread and module selection,
+- [x] <a id="saved-core"></a>Run PSP2CoreView scripting commands for thread and module selection,
   fault analysis, saved console output and raw memory export. Verify the
   shipped 3.60.1.2 command handlers in IDA. Export four ranges totaling
   20,624 bytes and match them byte for byte against the saved full DevKit
@@ -5349,7 +5349,7 @@ API methods and capture options to their Linux equivalents and evidence.
   with leading zero padding. Match the crash PC and undefined-instruction
   code from the saved minidump, resolve `report_test_fault`, and verify
   the `udf` opcode against its exact ELF.
-- [x] Take native mini and full snapshots of a running process, report
+- [x] <a id="live-snapshots"></a>Take native mini and full snapshots of a running process, report
   progress and cancel by the native task ID. On `memoryhunter`, write a
   named mini dump and a full dump beneath `host0:`. Match the PID and
   thread records in both, and match every byte of the full dump's 24 MiB
@@ -5363,7 +5363,7 @@ API methods and capture options to their Linux equivalents and evidence.
   under `ux0:data/`. The resumed fixture reads both native completion
   paths and their gzip signatures. Confirm power off.
   `core/native-destinations-live.cfVe7k/retrieved/verification.json`
-- [x] Detect and analyze a standalone DevKit GPU sidecar. A native dump
+- [x] <a id="gpu-sidecar"></a>Detect and analyze a standalone DevKit GPU sidecar. A native dump
   from the remote DevKit yields four GPU cores and the same depth/stencil
   fault report as the firmware console and the upstream analyzer.
 - [x] Identify GPU process dumps by the firmware's `GPU_INFO` ELF note.
@@ -5380,7 +5380,7 @@ API methods and capture options to their Linux equivalents and evidence.
 - [x] Collect and retrieve a real DevKit minidump through the local crash
   service. Read back identical bytes and group the crash by its module,
   segment and offset.
-- [x] Collect automatically from a native DBGP crash notice on
+- [x] <a id="automatic-dump"></a>Collect automatically from a native DBGP crash notice on
   `memoryhunter`. Upload a 67,056-byte minidump to the local service,
   retrieve identical bytes and match the grouped module offset to the
   fixture's fault PC. Upload the exact ELF for the same title and version
@@ -5549,12 +5549,12 @@ API methods and capture options to their Linux equivalents and evidence.
     Stock `psp2ctrl connect` succeeds on `memoryhunter` and `plist` returns
     the running `SceShell` over DBGP. Release the connection and restore the
     SDK target list.
-  - [x] Expose native process snapshots from Linux without a preselected
+  - [x] <a id="process-snapshots"></a>Expose native process snapshots from Linux without a preselected
     PID. Match the four-byte stock request and decode the saved 148-byte
     response. On `memoryhunter` over the shared TCP relay, list SceShell
     and match the fixture's PID, path and entry to LOADP. Observe the
     fixture while debug-suspended and running, then verify its removal.
-  - [x] Expose native AppMgr application suspend and resume as managed
+  - [x] <a id="app-suspend"></a>Expose native AppMgr application suspend and resume as managed
     operations over DBGP. On `memoryhunter`, the fixture's heartbeat
     stayed at sample 22 across suspend and debugger detach, then advanced
     to 32 on the same PID after resume. Observe the firmware's application
@@ -5701,7 +5701,7 @@ API methods and capture options to their Linux equivalents and evidence.
     CP queries with the same client tag receive their own replies.
   - [ ] Serve multiple DevKits on one SDK TCP relay and verify that
     unit selection, protocol ownership and events stay scoped to each kit.
-  - [x] Register the TCP debug host's core and on-demand protocols with
+  - [x] <a id="network-pamp"></a>Register the TCP debug host's core and on-demand protocols with
     the SDK connection manager. On `memoryhunter`, launch through LOADP
     while the Event Viewer client records on the shared relay. Open PAMP
     through the debug host and decode 1,660 scheduled intervals and
@@ -5817,7 +5817,7 @@ API methods and capture options to their Linux equivalents and evidence.
   indices, name and XML bytes from both authored archives.
   `gpu/cg-association-authoring.a12tiY/verification.json`
 
-- [x] Verify protocol registration ages and forced disconnection on the
+- [x] <a id="protocol-owners"></a>Verify protocol registration ages and forced disconnection on the
   `memoryhunter` relay. NETMP 8 reports the two TTY registrations and the
   DBGP registration with the expected protocol IDs and owners. All three
   ages advance from zero to one second over 1.25 seconds. NETMP 12 leaves
@@ -5828,7 +5828,7 @@ API methods and capture options to their Linux equivalents and evidence.
   after release. Verify DevKit power off.
   `network/method-verification.0HDymp/verification.json`
 
-- [x] Verify GXM markers and deferred command-list inspection on
+- [x] <a id="gxm-markers"></a>Verify GXM markers and deferred command-list inspection on
   `memoryhunter`. The 6,751,512-byte SGX contains 43 draws and 11 marker
   calls. Two scenes reuse the same immediate string-table address with
   different contents. The deferred list contains two draws, one inline
@@ -5854,7 +5854,7 @@ API methods and capture options to their Linux equivalents and evidence.
   Verify DevKit power off.
   `gpu/replay-controls.SqZ5oY/display-final.vv44x2/verification.json`
 
-- [x] Stop an untimed PAMP capture manually and save its prefix.
+- [x] <a id="manual-stop"></a>Stop an untimed PAMP capture manually and save its prefix.
   On `memoryhunter`, start native events mode with `--seconds 0` and send
   SIGINT after 1.2 s. The stop returns code 0 with a clear full-buffer flag.
   Download 1,601,664 bytes and decode 65,918 records. Confirm DevKit power
@@ -8456,7 +8456,7 @@ API methods and capture options to their Linux equivalents and evidence.
   `debug/final-ordinary-wait-fixture.QKN39F/stock-target-verification.json`
   `debug/final-ordinary-waits-live.qxZWbV/special-waits-stock-verification.json`
 
-- [x] Verify Occam's per-core thread priority change tracks against
+- [x] <a id="priority-tracks"></a>Verify Occam's per-core thread priority change tracks against
   three retained captures and the stock chart core-selection path.
   All 1,122 emitted points retain their original ticks and priority
   values. Changes without one observed running owner stay on the

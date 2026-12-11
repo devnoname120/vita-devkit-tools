@@ -99,7 +99,10 @@ patched; an unrecognised module is left untouched.
 
 ## Firmware & retail Vita coverage
 
-Covers **3.500–4.00** across 24 verified decrypted images:
+The **3.500–4.00** range describes offline checks of 24 decrypted firmware
+images. For retail hardware, see the [separate support matrix](../RETAIL.md#status).
+The retail port supports firmware 3.65 and was tested on a PCH-2000.
+The module counts below describe the offline checks.
 - **RDRFP (3 layouts, 18 NIDs):** Layout 0 (3.510–4.00 active, 16 NIDs),
   Layout 1 (3.500.011, `0x535A1D0E`), Layout 2 (4.00 INAI `os0_inactive`
   debug build, `0x5C1AB2D0`).

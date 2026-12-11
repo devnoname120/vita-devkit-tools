@@ -1,9 +1,10 @@
 # Remaining parity work
 
-The [operation inventory](README.md) counts whole rows. The tables below
-show the verified scope and the remaining gates for every **Partial** and
-**Missing** row. Fractions describe the named mode set or corpus in that
-cell. Open-ended input families are tracked by named cases.
+The [DevKit inventory](README.md) has **11 partial and 9 blocked rows**.
+The partial rows cover CPU timing and DTrace (5), shader analysis (3) and
+debugger expressions (3). The [live acceptance table](#live-devkit-acceptance)
+groups the nine blocked rows by hardware or fixture requirement. Fractions
+below describe the named modes or corpus within a row.
 
 ## CPU capture and DTrace
 
@@ -40,7 +41,9 @@ comparisons. `gpu/sgx543-native-vdual.1nD3sI/native-census.json`
 
 ## Target Manager
 
-None. All **0** Partial rows remain in [target.md](target.md); `interactive` is **Live** (all 101 stock prompt verbs dispatched), and all 7 savedata / `mount-fs ux0` rows are now **Live**.
+The 101 prompt verbs and the seven savedata and mount rows have live evidence.
+Eight rows remain blocked on controller pairing and playback or firmware
+operations. No Target Manager rows are partial.
 
 [Target Manager operation evidence](target.md)
 
@@ -56,7 +59,8 @@ None. All **0** Partial rows remain in [target.md](target.md); `interactive` is 
 
 ## Missing operations
 
-None. All **0** Missing rows remain across the four inventories; the two former HostExec rows are now implemented and verified (**Offline** for `IPSP2TMAPI5.EnableHostExec`/`HostExecEnabled` and **Live** for `hostexec`).
+No rows are classified as Missing. The two former HostExec gaps have
+offline evidence for the API and live evidence for the prompt command.
 
 ## Recently verified gates
 
@@ -75,7 +79,7 @@ None. All **0** Missing rows remain across the four inventories; the two former 
 | `IPSP2TMAPI5.EnableHostExec`, `IPSP2TMAPI5.HostExecEnabled` | Now **Offline**. Server-wide persisted `TargetRegistry` `EnableHostExec` (default `False`), DECI4p TMCP (`0x0002E000`) host-process service (`devkit/tmcp_host_exec.py`), CP-SDIO `0xA000` relay routing, and `tm_network.py host-exec` pass 336 offline wire/relay/registry/CLI tests, with live `0x0002E000` SDIO announcement and `DCMP 0/4` connect verified on `memoryhunter` (target-initiated `sceKernelDeci4pCreateHostProcess` execution remains offline-simulated). |
 | `hostexec` | Now **Live**. `tm_reports.py hostexec [enable\|disable]` and the interactive prompt match `psp2ctrl.exe` 3.60.0.2 text and exit codes offline and live on `memoryhunter`, including registry persistence, live `deci4p_host.py` socket sync, invalid-argument exit 255, and native TMCP (`0x0002e000`) SDIO announcement. |
 | `sceRazorGpuCaptureEnableSalvage` | Now **Live**. Live GPU-fault capture on `memoryhunter` produced a 19,985,140-byte loss-path `salvage.sgx` alongside its 17,504-byte `.bin` sidecar and 1,027,600-byte `.pmon`. Stock `PSP2Razor.dll` parses all bytes (10 scenes, 109 draws), Linux `sgx_capture` + `shader_perf` match 218/218 vertex+fragment draw GXPs (0 mismatches), `rep.py` cleanly refuses unmapped faulting depth `0x70ab8000`, and `pmon.read_pmon` decodes the crash-time PMON. |
-| Analyze a matching GPU process core and its sidecar / Native GPU exception artifact pair | Now **Live**. Live GPU fault on `memoryhunter` captured same-crash `psp2core-1796142413-GPUCRASH.psp2dmp` (103,088 B) and three 17,504-byte `gpu_core_dump_*.bin` sidecars. `parse_core.py --details --gpu-dump` confirms `status: "consistent"`, `fault_signature_match: true`, `core_count_match: true`, and `soc_revision_match: true` for PID `339071` (`NPXS10999`), single-sidecar `--gpu-dump-dir` matches direct pairing, and multi-sidecar directory refuses ambiguity. |
+| Analyze a matching GPU process core and its sidecar / Native GPU exception artifact pair | Now **Live**. Live GPU fault on `memoryhunter` captured same-crash `psp2core-1796142413-GPUCRASH.psp2dmp` (103,088 B) and three 17,504-byte `gpu_core_dump_*.bin` sidecars. The original parser confirmed `status: "consistent"`, `fault_signature_match: true`, `core_count_match: true`, and `soc_revision_match: true` for PID `339071` (`NPXS10999`), single-sidecar `--gpu-dump-dir` matches direct pairing, and multi-sidecar directory refuses ambiguity. |
 | `proc:::exec-failure` | Now **Live**. Valid fSELF `exec_oom.self` (512 MiB `.bss` exceeding physical memory) fired native `proc:SceProcessmgr::exec-failure` (`probe_id: 7`, `pid: 0x10005`, loader error `0x80024302`) alongside `proc:::exec` (`count: 1`) on `memoryhunter` with 0 errors and 0 drops. |
 | `proc_game` | Now **Live**. fSELF built with `paid=0x2100000000000001` bypassed HENkaku Unsafe Homebrew's `0x2F -> 0x28` rewrite and returned native `proc_game: 1, proc_system: 0` on `proc:::exit` (`pid=467787`, plus two additional confirmations `pid=729245` and `pid=2238669`) on `memoryhunter`. |
 | `breakpoint` | Now **Live**. On `memoryhunter`, `game_brk_long.self` (`paid=0x2100000000000001`, `pid=0x52c73`, `attributes=0x10007`) under `syscall:SceThreadmgr:sceKernelDelayThread:return` (`probe_id: 3768`, action `0x206`, `-w`) delivered native DBGP `0x10/0xc0` stop `reason=0x20007` (`STOP_REASON_DTRACE_BRKPT`) at `pc=0xe0013d54` (`thumb=False`), restored original `0xe12fff1e` (`bx lr`), exited DTrace with 0 errors/drops/faults, and detached+resumed cleanly (`0x00000000`). |
@@ -110,7 +114,9 @@ listed once here.
 
 ## Native artifacts still needed
 
-None. All formerly pending native artifacts (including Event Viewer XMLChanged offline controlled replay and CMA/raw savedata backups) are verified.
+The prior Event Viewer definition-change comparison used controlled offline
+replay. CMA and raw savedata backups have been verified. The separate live
+checks above still need their stated devices and inputs.
 
 ## Native host dependencies
 

@@ -1,15 +1,28 @@
 # vita-devkit-tools on a retail Vita
 
-The DevKit tools also run on a retail Vita, with the DevKit's Target Manager modules ported to
-it. They were tested on a real PCH-2000, firmware 3.65 with Ensō and taiHEN; only 3.65 is
-supported. The [status table](#status) says which. The README lists the
-decrypted DevKit modules you have to provide and what changes on the Vita.
+The [hardware results](#status) cover a **PCH-2000 running firmware 3.65,
+Ensō and taiHEN**. This is the only supported retail configuration. The
+[setup instructions](README.md#retail-vita) list the separately supplied
+DevKit modules and [persistent changes](README.md#what-changes-on-the-vita).
+Review [uninstall](README.md#uninstall) before installing.
+
+## How the USB link works
+
+The PC runs `deci4p_host.py --usb`. It uses the vendor bulk interface on the
+Vita's **normal USB port** (`054c:04cd`). On VitaOS, `dbgusb` and DfMgr carry
+DECI4p to the [ported services](retail-cp/services.c). A DevKit also offers
+a separate CP mini-USB route (`054c:0432`, `--cp-usb`) over debug SDIO.
+Retail uses the direct route.
+
+DECI4p uses the system core (core 3). The [power command thread](retail-cp/words.c)
+and [crash recorder](retail-cp/crash.c) deliberately run recovery work on core 0.
+USB control still needs a responsive kernel and USB stack. There is no independent
+CP to power on a fully off console, recover a complete hang, collect the CP UART
+or measure DevKit power rails.
 
 ## What it takes
 
-A DevKit has a CP board that relays DECI4p (the Target Manager protocol) and holds the debug
-switches the kernel's DevKit modules check. A retail Vita has neither. `retail-cp/` stands in
-for both:
+The retail setup consists of two parts.
 
 - `retail-cp.skprx`, a taiHEN `*KERNEL` plugin (`retail-cp/`; `cmake -S retail-cp -B
   build/retail-cp && cmake --build build/retail-cp`). It:
@@ -74,7 +87,7 @@ tools open the vendor interface. A plugin listed above retail-cp does not join: 
 keeps the port and the plugin's takeover fails.
 
 retail-cp also boots 3.65's shell straight to the home screen without the lock screen, as a
-DevKit does. `devkit/retail_vita.sh uninstall` undoes all of it (README, Uninstall).
+DevKit does. See [uninstall](README.md#uninstall) for the cleanup scope.
 
 Connect only the Vita's USB port. There is no CP mini-USB, and a PCH-2000 has no HDMI, so
 anything that grabs HDMI does not apply. MTP and USB charging-only mode are gone while
@@ -90,26 +103,55 @@ then `retail_vita.sh reset`. For anything else, hold the power button until the 
 then turn it on;
 `cp-prev.txt` is the report of the boot that hung, and it ends at the step that never finished.
 
-A hang outside those steps needs an L-held boot, which skips every taiHEN plugin. Then remove
-`ur0:tai/retail-cp.skprx` or its config line.
+An L-held boot skips taiHEN plugins for diagnosis. Removing the plugin or
+its config line by hand leaves the boot settings in place. Once the link
+works again, use the [uninstall procedure](README.md#uninstall) for a full
+return to retail operation.
 
 ## Running the tools
 
-`deci4p_host.py` and `devkit_console.py` drive the Vita's USB device directly:
+Install the [host tools](README.md#quick-install). Choose a short local work
+directory for the managed host. With the Vita powered on and no other USB owner,
+run these commands in Bash.
 
-- They need write access to it (root or a udev rule) and pyusb.
-- `deci4p_host.py --control` takes a Unix socket path, which must stay under about 100
-  characters.
+```sh
+vita-retail doctor --usb
+WORK_DIR="${TMPDIR:-/tmp}/vita-check"
+vita-retail --work "$WORK_DIR" get ur0:data/retail-debug/cp.txt
+vita-retail --work "$WORK_DIR" word memory
+# Check the report at the printed download path and the reply in "$WORK_DIR/tty.log".
+vita-retail --work "$WORK_DIR" stop
+```
+
+- `doctor --usb` checks dependencies and enumeration. The host needs permission
+  to claim the vendor interface. The file and `word` commands start or reuse a
+  managed host. `--work` selects its socket and logs, while `--host0` selects
+  the served directory. Place these options before the managed command.
+- Check `complete=0`, `service-failures`, `report-io-error` and the load/start
+  records for the services you need in `cp.txt`. A completed setup can have
+  optional service failures. `vita-retail reset` reports elapsed time even if
+  its boot-report checks time out or find a nonzero completion value.
+- A successful `word` send only confirms submission. Look for the reply in
+  `tty.log`. The `memory` probe allocates and frees blocks, so use it outside
+  a timed profile.
+- Keep one owner on the USB link. Release the managed host with `stop` before
+  a standalone connection or a [Linux session](AGENTS.md#how-a-session-runs).
+  With a host already running, reuse its control socket for compatible tools.
+  Keep the full Unix socket path under 100 characters.
 
 | Tool | On retail |
 |---|---|
-| `deci4p_host.py`, `psp2_input.py`, `vpk_promote.py` (`vita-retail promote`), `vpk_promoter/`, `vcp_capture.py`, `vita_prof.py` | As on a DevKit. App and console output arrive over TTYP, in deci4p_host's `tty.log`, and so does the kernel console (`[kernel] ` lines: retail-cp restores SceSysmem's printf and forwards it). |
-| `psp2prof` | As on a DevKit (pamgr runs in development mode; CoreSight on cores 0-2). |
+| `vita-retail host --host0 DIR --control SOCKET` | Serve `host0:` over USB. Add `--log-dir DIR` for `deci4p.log` and `tty.log`. Kernel lines use the `[kernel]` prefix. |
+| `vita-retail input SOCKET COMMAND` | Send input, launch titles and request dumps through the running host. |
+| `vita-retail screenshot --socket SOCKET screen.png` | Capture the framebuffer over VCP. |
+| `vita-retail promote APP.vpk` | Stage and install a VPK or unpacked directory. Add `--socket SOCKET` to reuse a host. The promoter can generate a missing package header. |
+| `vita-retail prof` | Sample a process via DTrace. See [register snapshots](AGENTS.md#5-profile-the-cpu) for stack and buffer limits. |
+| `vita-retail psp2prof` | Launch the installed `PSP2PROF0` once per boot. The default sampler runs on core 3 and observes cores 0–2. See [capture options](AGENTS.md#5-profile-the-cpu). |
 | `devkit_console.py` | `--retail` (USB product 04CD): the TTY channels, `--power reset\|reboot\|off`, `--wait off\|on`, `--state`. `reset` is a Syscon cold reset and works with the shell wedged. `reboot` and `off` go through the shell. `deci4p_host.py`'s `power reset\|reboot\|off` does the same, and `power qaf\|scratch\|threads\|memory\|debugmem\|suspend\|wake`, `power copy SRC DST`, `power list DIR`, `power hwbp PID ADDRESS [CONTROL]` and `power hwwp PID ADDRESS [CONTROL]` pass retail-cp's other TTYP7 words (hardware breakpoint slot 2 and watchpoint slot 1 of a process, through ProcessMgr; ADDRESS may be MODULE+OFFSET; a hit with no debugger on the process stops it, and `pdump` writes its core file) (`threads` writes every thread's state to `tty.log`, `memory` KD's and PhyCont's free space). |
 | `retail_vita.py` (`vita-retail`, `retail_vita.sh`) | `get PATH`, `put FILE PATH`, `list DIR`, `reset`, `word WORD...`, `uninstall`, `stop`: cross-platform (Linux, macOS, Windows) files and resets over the USB link alone, through host0: and retail-cp's `copy` (no FTP or network server on the Vita). `put` writes `PATH.new`, checks its size and renames it over `PATH`. |
 | `session.sh` | `RETAIL=1`. Turn the Vita on yourself. `boot` and `force_off` reset it through retail-cp (a Syscon cold reset; it comes back in development mode), and `boot` launches once LOADP is announced: retail-cp loads the Target Manager services after the shell has started. `NORESET=1` skips the reset at `boot`. GRAB needs HDMI. |
-| `vita-analyze core` / `vita-analyze gpucrash` (`psp2-core-parse`, `psp2-gpucrash-parse`) | `pdump` writes a crashed process's dump to host0: (development mode writes none by itself, as on a DevKit). Both parsers are submoduled under `third_party/` and handle plain `.psp2dmp`, encrypted `.spsp2dmp`/`.psp2kerndmp`, `.caf`, and GPU crash dumps. |
-| `examples/` | Run with `RETAIL=1`. |
+| `vita-analyze core`, `vita-analyze gpucrash` | Use [offline dump analysis](README.md#core-dumps-and-controller-captures) after `pdump`. The retail result below covers a process dump. GPU sidecar capture has separate DevKit evidence. |
+| [Linux session examples](examples/) | Use `RETAIL=1` for scripts that launch `session.sh`. Omit HDMI `GRAB` and `AUDIO` actions, including the hard-coded grab in `install-and-run.sh`. VCP can capture the framebuffer. |
 
 ## Building apps
 
@@ -140,9 +182,11 @@ which runs in development mode, and switches the SGX counters on as the HUD does
 
 ## Memory
 
-Measured on a PCH-2000 by listing every kernel memory block (heap sizes come from the modules'
-code; the kernel's own messages confirm DTrace's). With retail-cp and the 12 DevKit modules the
-kernel holds about 8.1 MiB more, in KiB:
+The table records a PCH-2000 measurement with **12 DevKit modules**. The
+[current service list](retail-cp/services.c) has **13**, including RDRFP.
+The historical 8,320 KiB total excludes RDRFP and the optional plugin.
+The measurement listed kernel blocks and used module heap sizes, with kernel
+logs confirming DTrace's heap. All table values are in KiB.
 
 | Module | Code + data (KD) | Buffers, thread stacks | Heap (PhyCont) | Total |
 |---|---|---|---|---|
@@ -161,10 +205,12 @@ kernel holds about 8.1 MiB more, in KiB:
 | userp | 16 | | | 16 |
 | **Total** | **900** | **3112** | **4308** | **8320** |
 
-- **By partition:** 976 KiB in KD (kernel RW, 1.6 MiB still free after boot); 5080 KiB cached
+- **By partition in that run:** 976 KiB in KD (kernel RW, 1.6 MiB still free after boot); 5080 KiB cached
   and 2264 KiB uncached in PhyCont (18.7 MiB still free, 18 MiB of it in one block).
-- **Shared with apps:** apps get their physically contiguous memory from the same PhyCont, so
-  an app can get at most about 18 MiB of it.
+- Applications and profiler buffers share PhyCont. Check the current largest
+  block before choosing a trace size. The [sampler](profile/sampler/psp2prof.c)
+  allocates 2 MiB each for the PC, wait and PMU rings when requested, plus
+  about 1 MiB for stack snapshots. Allocated rings persist until the module stops.
 - **Allocated at boot even when unused:** DTrace's 4-MiB heap and VCP's 2-MiB frame, about
   three quarters of the total. retail-cp's setup thread keeps its 36-KiB stack after it ends.
 - **Profiling** (`vita_prof.py`, the call-stacks settings): about 320 KiB more PhyCont while
@@ -179,9 +225,15 @@ kernel holds about 8.1 MiB more, in KiB:
 
 ## Status
 
-On a real PCH-2000, firmware 3.65, development mode (which retail-cp keeps on). The test apps
-are small homebrew SELFs: a CPU spin loop with a named caller, a crash in a named function, and
-a GXM app with the Razor recorder.
+The recorded tests used small homebrew SELFs on a real PCH-2000 in development
+mode on firmware 3.65. They exercised a CPU spin loop with a named caller,
+a crash in a named function and a GXM application with the Razor recorder.
+
+The [CLI](vita_devkit_tools/cli.py) also exposes live GDB, process inspection
+and DTrace scripts. The tests below do not establish every debugger operation,
+sampler wait or PMU mode, full CPU PAMP/PTM tracing, all 54 GPU trace groups,
+GPU replay or Sulpha on retail. The [SDK inventory](razor/parity/README.md)
+tracks DevKit coverage separately.
 
 | What | Result |
 |---|---|
@@ -195,7 +247,7 @@ a GXM app with the Razor recorder.
 | `psp2prof` | works: 10812 samples of the whole system at 1000 Hz, 0 dropped |
 | Core dumps + `psp2-core-parse` | work: a crashed app stays stopped, as on a DevKit in development mode; `pdump` writes its dump to host0: (75 KB, with DBGP's progress notices), `vita-analyze core analyze --image APP.elf` names the faulting function and its caller, and after `kill` the next launch runs. A crashed shell stops the same way; `pdump` wrote its 1.1 MB core file and `reset` brought the Vita back |
 | Power reset/reboot/off | `reset` restarts the Vita in about 18 s and keeps development mode (retail-cp retries a load the secure loader refuses with 0x800F0029). An OS reboot (`reboot`, the shell's restart) comes back in one boot (about 10 s to USB): Ernie would leave a development-mode Vita off after ScePower's cold reset (on a DevKit the CP powers it back), so retail-cp syncs the filesystems and sends the Syscon reset instead. Development mode is always on: a boot without it re-arms 0x9F and reboots, and nothing clears it |
-| `examples/install-and-run.sh` | passes (no HDMI, so no GRAB): VPK install, RZRA00001 runs; VCP gives 960x544 |
+| `examples/install-and-run.sh` | Passed with the HDMI grab omitted. VPK installation and launch succeeded, and VCP returned 960×544. |
 | `examples/cpu-profile.sh` | passes: PSP2PROF0 installed, the test app profiled, perf.data written |
 | `examples/core-dump.sh` | passes |
 | `examples/call-stacks.sh` | passes: 1998 snapshots, 1996 unwound from the spin loop to its caller, 0 capture errors or drops |

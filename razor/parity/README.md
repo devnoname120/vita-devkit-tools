@@ -4,24 +4,28 @@ This inventory maps DevKit SDK commands, API methods, capture options and
 native protocol requests to their Linux entry points and evidence. It uses
 the SDK 3.570 distribution, the shipped tools and their guides, and results
 from the 3.65 DevKit. Each inventory lists its source versions. The
-[parity checklist](../PARITY.md) records fixture results and implementation
-work that remains.
-The [remaining work audit](REMAINING.md) shows the verified scope and
-open gates for every Partial and Missing row, with counts for defined mode
-sets and corpora.
+[verification log](../PARITY.md) preserves individual investigations, including
+earlier unsuccessful attempts. Use the operation tables and the [remaining
+work audit](REMAINING.md) for current classifications. See [retail hardware
+tests](../../RETAIL.md#status) for the separate PCH-2000 results.
 
-| Inventory | Rows | Missing | Partial | Unverified | Blocked |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [CPU Razor, Occam and DTrace](cpu.md) | 648 | 0 | 5 | 0 | 0 |
-| [Razor GPU and Sulpha](gpu-audio.md) | 587 | 0 | 3 | 0 | 0 |
-| [Target Manager, controllers, Event Viewer and Battery Monitor](target.md) | 474 | 0 | 0 | 0 | 8 |
-| [Debugger and crash handling](debug.md) | 479 | 0 | 3 | 0 | 1 |
-| Total | 2,188 | 0 | 11 | 0 | 9 |
+| Inventory | Rows | Live | Offline | Partial | Blocked | SDK limit | Excluded |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [CPU Razor, Occam and DTrace](cpu.md) | 648 | 407 | 148 | 5 | 0 | 73 | 15 |
+| [Razor GPU and Sulpha](gpu-audio.md) | 587 | 251 | 289 | 3 | 0 | 34 | 10 |
+| [Target Manager, controllers, Event Viewer and Battery Monitor](target.md) | 474 | 347 | 99 | 0 | 8 | 13 | 7 |
+| [Debugger and crash handling](debug.md) | 479 | 250 | 158 | 3 | 1 | 29 | 38 |
+| Total | 2,188 | 1,255 | 694 | 11 | 9 | 149 | 70 |
 
-**1,949 of 1,969 in-scope rows verified (98.98%).** Live and Offline count as verified. Blocked rows stay in the denominator. SDK limit and Excluded rows are outside it.
+**1,949 of 1,969 in-scope rows verified (98.98%).** Live and Offline both
+count as verified. Partial and Blocked stay in the denominator. SDK limit and
+Excluded are outside it. All four tables have zero Missing and zero Unverified
+rows. Individual rows can group aliases or related operations.
 
-Each operation is named in the table. Aliases and operations that share
-behavior and evidence can appear together. The counts describe table rows.
+For current [dump analysis commands](../../README.md#core-dumps-and-controller-captures),
+use `vita-analyze core`, `vita-analyze gpucrash`, `vita-coreview` or `psp2ctrl`.
+The historical evidence includes results from the former `parse_core.py`
+reader. Its flags and output fields are specific to those runs.
 
 The Target Manager cross-check maps all 352 methods and callbacks in the
 shipped interop assembly to rows in the target, debugger and CPU inventories.
@@ -37,7 +41,7 @@ headers. The CPU inventory checks the stock Occam command and option
 descriptors, 32 DTrace CLI switch forms and 68 DTrace option names. The
 debugger inventory checks the Core Dump Viewer's command dispatch and the
 75 Core File API members it references.
-The [Target Manager live check](../PARITY.md#L1178) records protocol owner
+The [Target Manager live check](../PARITY.md#protocol-owners) records protocol owner
 names, registration ages and forced disconnects on `memoryhunter`.
 
 Read each state at the scope described in its evidence column.

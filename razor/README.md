@@ -1,8 +1,22 @@
 # Razor capture and analysis
 
-[PARITY.md](PARITY.md) tracks the Linux workflows and their verification. The
-DevKit's native capture services use the existing `deci4p_host.py` control
-socket. The CP board handles console and power operations.
+Choose the capture path by target and available modules. Run the examples
+from the repository root. For installed host commands, see `vita-devkit list`
+and `vita-analyze --help`.
+
+| Goal | Capture route | Read the result |
+|---|---|---|
+| DevKit GPU counters and frame snapshots | [Loaded native modules](#use-sonys-modules-on-a-devkit) through the running debug host | `vita-analyze rzlv` for PMON, `vita-analyze sgx` for snapshots |
+| GPU metrics in a GXM application on DevKit or configured retail | [Embed the recorder](#embed-the-recorder) and record to `.rzlv` | [Decode and export](#decode-and-export) |
+| CPU scheduler, syscalls, PC samples or PTM on a DevKit | [PAMP capture](#capture-and-decode-cpu-trace) through the host socket | `vita-analyze cpu-trace`, `pft` or `occam` |
+| CPU profiling on retail | [psp2prof or DTrace](../AGENTS.md#5-profile-the-cpu) | `vita-analyze perf-data`, `unwind`, `flamegraph` or `pftrace` |
+
+Check [retail hardware results](../RETAIL.md#status) separately from the
+[DevKit SDK inventory](parity/README.md). Retail live metrics use resident
+pamgr without a Razor HUD. A retail snapshot requires the additional
+[compatible capture module](../RETAIL.md#razor). Full DevKit PAMP/PTM,
+GPU replay and all 54 trace configurations have no equivalent retail
+coverage claim.
 
 ## Use Sony's modules on a DevKit
 
@@ -214,6 +228,19 @@ PERF is loaded when available, following the native HUD setup. An already
 loaded PERF module is left owned by its caller. With retail-cp's resident
 pamgr, recording can also proceed when the user PERF module is unavailable.
 The PA registration/start results determine whether the capture succeeded.
+
+With the recorder's `cpu` option, bracket the game or render thread's work
+with `begin_cpu_work()` and `end_cpu_work()` on one thread. CPUX intervals
+measure wall time, including waits and preemption. The `scenes` option records
+application scene and draw metadata through the scene hooks in
+[razor.h](recorder/razor.h). Use `--scene-csv` for those SCNE records.
+Application ordinals can differ from native PA scene IDs.
+
+The recorder saves the main PA buffer after the window. Optional CPUX and
+SCNE records can write to the output file every heartbeat. Check for I/O
+overhead when saving to `host0:`, and take GPU snapshots in a separate run.
+On retail the trace buffer shares [PhyCont](../RETAIL.md#memory) with the
+application and other profilers.
 
 ## Decode and export
 
@@ -459,6 +486,43 @@ The recorder's optional `scenes` records are application annotations. They
 remain separate from the native scene groups under `gpu_instrumentation`.
 Application heartbeat numbers and SCNE ordinals are never substituted for
 native GPU frame or scene identities.
+
+## Combining captures in Perfetto
+
+```sh
+vita-analyze rzlv gpu.rzlv --trace gpu.json
+vita-analyze pftrace gpu.rzlv -o gpu.pftrace
+vita-analyze pftrace sys.p2pf --elf APP.elf -o sys.pftrace
+```
+
+Use `rzlv --trace` for title CPUX spans and the native display event details.
+If the capture contains native libgxm or display bookmarks, run
+`vita-analyze rzlv gpu.rzlv --cpu-events display.json` for a separate event
+report. The command returns an error if those bookmarks are absent. A GPU
+job trace can still be usable in that case.
+
+The binary `pftrace` exporter includes GPU jobs, metrics and native PA tracks,
+but omits CPUX and some display annotations. A P2PF wait slice is an estimate.
+Its display width uses the PC sampling rate even when waits were sampled
+less often. Use `vita-analyze waits` to inspect observed state counts.
+
+For several inputs, `pftrace` aligns each source to its own start by default.
+This removes real start offsets. Only compare events across sources when
+they cover the same run and you can establish a common clock and epoch.
+For example, with a clock-anchored RZLV and a P2PF whose kernel timestamps
+are in the same 32-bit epoch as the RZLV kernel clock, use
+
+```sh
+vita-analyze pftrace gpu.rzlv sys.p2pf --elf APP.elf --raw-timestamps -o same-run.pftrace
+```
+
+RZLV uses CLCK anchors to map PA ticks to kernel microseconds. P2PF records
+the low 32 bits of kernel microseconds, which wrap about every 71.6 minutes.
+The exporter handles observed wraps inside a sample stream but cannot infer
+earlier wraps from a P2PF alone. PMON, CPU archives and host telemetry may
+use other time origins. `--raw-timestamps` disables per-source alignment.
+It cannot establish clock equivalence. Check input loss and completeness
+before export, since a partial P2PF can still produce a trace.
 
 ## Completeness and boundaries
 
@@ -1677,23 +1741,19 @@ XML and SQLite conversions preserve the input's `CaptureId`.
 Native XML and SQLite include the standard `ObjectType`, `FrameType`, and
 `ThreadIncident` definitions even when a capture has no scheduled runs or
 frame boundaries. Recorded intervals still require their source records.
-The Linux XML and SQLite exports both preserve ULT intervals. Stock Occam
-3.60 schema-8 SQLite carries the intervals, while its XML visitor skips
-the children of ULT records. Add `--xml-stock-context-bars` to `--xml` to
-match the observed stock interval layout. This nests each FiberBar under
-its Fiber and omits UltBar rows while keeping the ULT identities. The
-projection also preserves explicitly empty native Fiber labels. The export
-summary reports the number of omitted intervals.
+Native CPU XML uses the stock context layout by default. Each FiberBar is
+nested under its Fiber. XML keeps ULT identities and omits UltBar interval
+children. Use schema-8 SQLite to keep the intervals. The explicit
+`--xml-stock-context-bars` option selects the same XML layout.
 Native exports include the stock 15-entry `FiberUltIncident` dictionary
 when the captured title has a typed Fiber or ULT context. Conversions
 retain the incident labels stored in the input.
 Pass `--syscall-catalog` with a schema-5 or schema-8 CPU export to supply
-syscall names and signatures. Add `--stock-syscall-ids` to an XML or SQLite
-export of a native capture to use the supplied stock catalog's definition IDs.
-The export includes that catalog and assigns an absent NID to its NID-zero
-Unknown row. The summary lists the original NIDs and the number of intervals
-assigned to Unknown for each one. Default exports and native lookups preserve
-the distinct identities from the capture.
+syscall names and signatures. For a native RZR exported to XML or SQLite,
+a catalog containing the NID-zero Unknown row selects stock definition IDs
+automatically. Unrecognized NIDs map to Unknown. The summary lists the
+original NIDs and affected interval counts. Without that catalog, native
+lookups keep distinct IDs.
 
 `--counter-catalog` supplies the CPU PMU names and precision from an export.
 Pass `--pft-calls` to import completed
@@ -1798,9 +1858,11 @@ a successful native ARM clock request
 can bound the interval if two adjacent PTM timestamp intervals in the same
 scheduled run corroborate its rate. A request in progress makes the rate
 unknown. Mixed-rate estimates retain quarter PA ticks until export.
-Use `occam.py --pft-estimated-time` to include these durations with a
-schema-8 warning. Calls with a fragment of unknown rate retain their call
-records with time unset.
+When using `--pft-decoder` or `--pft-calls`, Occam defaults to estimated
+timing unless you supply `--pft-cpu-hz` or `--pft-clock-markers`. The explicit
+`--pft-estimated-time` option requests estimates with a schema-8 warning.
+Calls with a fragment of unknown rate retain their records with time unset.
+Use `pft.py` directly for measured timing bounds.
 When the mapped self fragments are complete and each has an independently
 established rate, the inferred clock can convert self time even if an
 unmapped child leaves inclusive time unknown.
@@ -2066,11 +2128,10 @@ on which its threads had recorded running time. A process seen only on core
 3 has a count of one. A capture with no recorded running time for the process
 has a count of zero.
 
-Default exports preserve all saved thread identities. Add
-`--stock-thread-rows` to a native XML or SQLite export to omit metadata-only
-physical threads and their `ScheduledObject` rows, matching stock Occam's
-thread selection. A recorded event that references an otherwise unscheduled
-thread keeps its owner. The summary reports the omitted and retained counts.
+Native RZR exports to XML and SQLite omit metadata-only physical threads
+and the corresponding `ScheduledObject` rows by default. A recorded event
+referencing an unscheduled thread keeps its owner. The summary reports
+omitted and retained counts. `--stock-thread-rows` is accepted explicitly.
 
 The syscall summary lists the ten highest-runtime and ten highest-count
 syscall and thread pairs. Each call with positive overlap contributes one
@@ -2110,9 +2171,9 @@ DWARF extents. Install optional `pyelftools` for linked DWARF function
 and statement records. When function or ISA metadata is missing, use
 `--static-code` with an independently known range and instruction set.
 
-Placed OBJ analysis uses the executable sections' file-declared
-addresses. Use `--static-stock-obj-addresses` when an XML or SQLite
-report needs the SDK's section-relative addresses. Within a batch, the
+For a relocatable OBJ on its own, XML and SQLite exports use the SDK's
+section-relative addresses by default. `--static-stock-obj-addresses`
+requests this explicitly. Within a batch, the
 final sized symbol at each normalized address supplies that row. The option
 reports an error when parallel SDK batches can select different names
 or sizes for the same address.
@@ -2121,8 +2182,9 @@ or sizes for the same address.
 python3 razor/occam.py export placed.o stock.db --format sqlite --static-stock-obj-addresses
 ```
 
-Use `--static-stock-bounds` to report SDK min/max sizes for split
-DWARF-only functions in XML or SQLite. Those export sizes can include
+With pyelftools available, linked ELF and SELF exports to XML or SQLite
+default to SDK min/max sizes for split DWARF-only functions
+(`--static-stock-bounds`). Those export sizes can include
 gaps. Source ownership uses the recorded fragments, and disassembly
 uses its selected executable ranges.
 
@@ -2402,8 +2464,10 @@ When physical thread filters are active, a native range retains complete
 fiber and ULT calls whose possible endpoints all fit in the range and
 agree with recorded scheduler ownership. Time percentages count the
 clipped logical runtime and the selected physical runtime separately.
-By default, ranges that require timing inside a call or have an unproven
-boundary raise an error. Aggregate XML and SQLite function rows support the
+Outside the stock range mode, queries that need an unproven boundary
+or timing inside a call raise an error. Eligible ranged function charts
+using the native decoder and thread selection enable the stock mode
+automatically. Aggregate XML and SQLite function rows support the
 whole-capture and owner queries.
 
 Use `--stock-function-range` with a named `--forward-function`, `--range`,
@@ -2521,6 +2585,6 @@ correlation, loss boundaries and legacy input:
 python3 -m unittest discover -s razor/tests -v
 ```
 
-The [parity checklist](PARITY.md#razor-and-occam-parity-checklist) records the
+The [verification log](PARITY.md) records the
 DevKit validation of all 54 trace groups, the comparisons with the SDK's
 reader and metric evaluator, and the workload checks for native correlation.
