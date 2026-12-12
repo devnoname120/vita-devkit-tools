@@ -1,5 +1,10 @@
 # Razor capture and analysis
 
+For an existing capture, start with the [performance cheatsheet](../docs/performance.md)
+or the [slow-frame walkthrough](../docs/performance-cookbook.md#find-a-slow-frame).
+For a proposed rendering change, [measure the potential gain](../docs/performance-cookbook.md#test-the-potential-gain)
+and [check the resulting cadence and latency](../docs/performance-cookbook.md#check-motion-and-input-latency).
+
 Choose the capture path by target and available modules. Run the examples
 from the repository root. For installed host commands, see `vita-devkit list`
 and `vita-analyze --help`.
@@ -501,28 +506,51 @@ If the capture contains native libgxm or display bookmarks, run
 report. The command returns an error if those bookmarks are absent. A GPU
 job trace can still be usable in that case.
 
-The binary `pftrace` exporter includes GPU jobs, metrics and native PA tracks,
-but omits CPUX and some display annotations. A P2PF wait slice is an estimate.
-Its display width uses the PC sampling rate even when waits were sampled
-less often. Use `vita-analyze waits` to inspect observed state counts.
+The binary exporter preserves CPUX wall intervals, SCNE submissions, PA
+display annotations and GPU counters. WAIT records appear as timestamped
+thread-state observations. Two matching samples cannot establish what
+happened between them.
 
-For several inputs, `pftrace` aligns each source to its own start by default.
-This removes real start offsets. Only compare events across sources when
-they cover the same run and you can establish a common clock and epoch.
-For example, with a clock-anchored RZLV and a P2PF whose kernel timestamps
-are in the same 32-bit epoch as the RZLV kernel clock, use
+### Aligning CPU and GPU data
+
+For a P2PF and an RZLV recorded during the same launch, export the files
+together. Save the JSON summary for automated analysis.
 
 ```sh
-vita-analyze pftrace gpu.rzlv sys.p2pf --elf APP.elf --raw-timestamps -o same-run.pftrace
+vita-analyze pftrace gpu.rzlv sys.p2pf --elf APP.elf -o run.pftrace > run.json
 ```
 
-RZLV uses CLCK anchors to map PA ticks to kernel microseconds. P2PF records
-the low 32 bits of kernel microseconds, which wrap about every 71.6 minutes.
-The exporter handles observed wraps inside a sample stream but cannot infer
-earlier wraps from a P2PF alone. PMON, CPU archives and host telemetry may
-use other time origins. `--raw-timestamps` disables per-source alignment.
-It cannot establish clock equivalence. Check input loss and completeness
-before export, since a partial P2PF can still produce a trace.
+The default `auto` mode maps PA ticks through RZLV CLCK anchors and
+preserves offsets between sources on the Vita kernel clock. The exporter
+subtracts one common origin. CPUX and SCNE already use kernel time.
+Occam/CPU RZR, PMON, battery and Event Viewer sources have independent
+time origins. A warning marks these inputs in a combined trace.
+
+- To label a run, give the recorder `boot-id=12,run-id=42` and psp2prof
+  `--boot-id 12 --run-id 42`. Use the same positive 32-bit values on both
+  sides, changing the boot label on restart and the run label on each
+  launch. These are caller-supplied labels. Conflicting values block a
+  shared timeline. Missing labels leave the match unverified.
+- Rebuild the recorder and sampler for labels. The sampler adds a PCLK
+  record containing a wide kernel time reference, sampler core and wait
+  sampling stride. Older P2PF files contain only low 32-bit microseconds.
+  Auto mode infers a legacy epoch assuming capture starts less than half
+  a wrap apart (about 35.8 minutes). It warns on inference and rejects
+  ambiguous epochs. Samples, waits and PMU reads use the same epoch.
+- Use `--align-starts` for a relative comparison of different runs.
+  `--raw-timestamps` retains native clock values without inferring previous
+  wraps. Per-format offsets such as `--p2pf-offset-ms` still apply. If an
+  offset produces negative times the entire trace shifts together to
+  preserve relative timing.
+- Inspect `alignment.warnings`, `kernel_identity` and `common_window_ns`
+  under `alignment`. The common window uses the intersection of sampler
+  observation bounds and GPU clock brackets before manual offsets. It
+  cannot rule out holes inside the interval. The maximum clock bracket
+  reports the width of the kernel reads around a PA timestamp.
+- Inspect each entry in `sources` for completeness, drops, truncated jobs
+  and jobs outside the clock anchors. Perfetto also shows capture quality
+  events and warnings. A file with missing end records can be useful for
+  inspection even when it cannot support a timing comparison.
 
 ## Completeness and boundaries
 

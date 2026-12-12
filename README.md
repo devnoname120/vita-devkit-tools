@@ -15,6 +15,11 @@ captures on a PC. Start with the command for your target.
 | [Retail Vita](#retail-vita) | `vita-retail` | DECI4p through the normal Vita USB port with `retail-cp`. Tested on a PCH-2000 with firmware 3.65, Ensō and taiHEN. [Hardware results and limitations](RETAIL.md#status) |
 | Saved captures | `vita-analyze` | CPU and GPU traces, Perfetto and flame graphs, crash dumps, shaders, audio, events and power data. No connected Vita required |
 
+**Investigating a performance problem?** [Choose a command by question or file
+type](docs/performance.md), [follow a worked investigation](docs/performance-cookbook.md),
+[use the readers from Python](docs/analysis-api.md) or [train a release build
+with profile-guided optimization](pgo/README.md).
+
 For a first run, see the [Linux session guide](AGENTS.md), [worked examples](examples/),
 [CPU profiling](#profile), [GPU recording and analysis](razor/README.md) and
 [crash analysis](#core-dumps-and-controller-captures). Use `vita-devkit list` for
@@ -39,7 +44,8 @@ If `uv`'s tool bin directory isn't on your `PATH` yet, run `uv tool update-shell
 vita-devkit doctor --usb                                  # verify deps, libusb backend, and USB devices
 vita-devkit power state                                   # live DevKit operations (power, ctrl, host, gdb, prof, ...)
 vita-devkit promote --power-on --launch app.vpk           # stage + promote a VPK (or app folder) on a DevKit
-vita-retail get ur0:data/retail-debug/cp.txt              # live retail Vita over USB (Linux/macOS/Windows)
+vita-retail doctor --device --json                        # boot results and registered retail services
+vita-retail get ur0:data/retail-debug/cp.txt              # download the current boot report
 vita-analyze pftrace gpu.rzlv -o gpu.pftrace              # binary Perfetto trace
 vita-analyze flamegraph cpu.rzr --speedscope flame.speedscope.json --firefox flame.json.gz
 vita-devkit list                                          # list commands by workflow
@@ -2898,6 +2904,10 @@ native tuple bytes and expose the PID and address as separate fields.
 
 ## pgo/
 
+Follow the [Vita PGO runbook](pgo/README.md) to build the runtime, collect
+raw counts on the target, merge them on the host and compare two release
+builds. A reduction in CPU time may leave displayed FPS unchanged.
+
 | Tool | What it does |
 |---|---|
 | `build-profile-rt.sh` | Builds LLVM's profile runtime (compiler-rt) for the Vita, to link into an app compiled with clang's `-fprofile-instr-generate` |
@@ -2939,6 +2949,9 @@ DevKit verification.
 Vita USB port (`054c:04cd`) carries DECI4p directly to the host. A retail Vita
 has no CP board or CP mini-USB port. The setup requires a modified console and
 separately supplied DevKit modules.
+
+See the [retail verification checklist](TODO.md#retail-hardware-verification)
+for open tests, including the OLED PCH-1000 on 3.65.
 
 The [PCH-2000 hardware tests](RETAIL.md#status) cover launch, input, host files,
 VPK installation, screenshots, DTrace, whole-system CPU sampling, Razor live GPU

@@ -5,6 +5,26 @@ commands run on Linux, macOS and Windows. The automated sessions below use Linux
 with Bash, GNU coreutils and `lsusb`. CFI unwinding needs elfutils `libdw`. HDMI
 and audio capture need a capture card, `ffmpeg` and `arecord` on the DevKit host.
 
+## Start a performance investigation
+
+- [Find the command by question or capture type](docs/performance.md).
+  Check the saved files before starting another device run. Verify the PID,
+  scene and output freshness. Keep release timing separate from profiler runs.
+- [Follow a worked investigation](docs/performance-cookbook.md) for slow
+  frames, CPU hotspots, waits, GPU load or a build comparison. For a CPU
+  RZR, start with `vita-analyze occam capture.rzr --summary`. Reuse the
+  returned frame bounds with `--range START:STOP` in capture ticks. If the
+  frame list is empty, use the scheduler or marker timeline.
+- [Reuse the Python readers](docs/analysis-api.md) for custom queries.
+  Keep title-specific markers and workload checks in the port. Report
+  missing data and the time basis alongside any timing conclusion.
+- [Test the potential gain](docs/performance-cookbook.md#test-the-potential-gain)
+  before a costly rewrite. Check the same route with normal visuals after
+  the change. Track simulation advance, displayed cadence and input latency
+  separately when changing a frame limiter, thread layout or queue depth.
+- For [profile-guided optimization](pgo/README.md), collect on representative
+  scenes. Time the optimized release separately from the training build.
+
 ## Start from a checkout
 
 Run these from the repository root. The dump parsers are Git submodules.
@@ -19,8 +39,9 @@ uv run vita-devkit list
 Activate the checkout environment (`source .venv/bin/activate` in Bash) for the
 `python3` and shell examples below. Use `vita-devkit` for a DevKit, `vita-retail`
 for [a configured retail Vita](RETAIL.md) and `vita-analyze` for saved captures.
-`vita-devkit doctor --usb` checks the host and USB enumeration. Confirm the required services
-separately before a live run. See the [DevKit SDK inventory](razor/parity/README.md)
+Use `vita-devkit doctor --usb` to check the host and USB enumeration. On retail,
+`vita-retail doctor --device --json` checks boot and registration evidence.
+Release its managed host with `vita-retail stop` before starting a session. See the [DevKit SDK inventory](razor/parity/README.md)
 and [retail hardware results](RETAIL.md#status) for their different test coverage.
 
 ## Tools by step
@@ -79,6 +100,10 @@ console or loader activity. A quiet application may still be running.
 
 ## Rules
 
+- **Measure the cost of instrumentation.** Reproduce the scene with logging
+  off or reduced. Clock reads in a draw loop, TTY backpressure and in-window
+  file writes can create the stall under investigation. Keep short summaries
+  in memory and flush after the timed window. [Stall runbook](docs/performance-cookbook.md#catch-a-first-use-stall)
 - **One owner.** Only one session drives the DevKit at a time. Two `deci4p_host.py` on the
   same link, or a second `session.sh`, break both. Reuse the running host's socket.
   After managed retail file or reset commands, run `vita-retail stop` with the same
@@ -462,10 +487,11 @@ vita-analyze flamegraph "$CAP" --elf runs/APP.elf --speedscope runs/sys/sys.spee
 vita-analyze pftrace "$CAP" --elf runs/APP.elf -o runs/sys/sys.pftrace
 ```
 
-Check the sampler's drop counts and the recorded window before comparing
-results. [Perfetto exports](razor/README.md#combining-captures-in-perfetto)
-align each source independently by default. Never infer a CPU/GPU dependency
-from the visual alignment of different launches.
+For automated analysis, keep the [Perfetto export](razor/README.md#combining-captures-in-perfetto)
+JSON summary with the trace. Check `sources` for losses and `alignment` for
+warnings, matching labels and a common time window. RZLV and P2PF share
+kernel time by default. `--align-starts` compares independent runs. Never
+infer a dependency from coincident events in different launches.
 
 DTrace, flat:
 
@@ -627,6 +653,9 @@ run on VitaOS and use the standard USB connector.
 
 | Symptom | Cause and fix |
 |---|---|
+| FPS looks steady but motion judders or input feels late | Pair game time and input timestamps with the frames that reached the display. [Check pacing and latency](docs/performance-cookbook.md#check-motion-and-input-latency). |
+| A hitch occurs on the first visit or first draw | Compare cold and warm runs. Trace the first use back through the render queue, asset reads and shader creation. [Check first-use stalls](docs/performance-cookbook.md#catch-a-first-use-stall). |
+| Networking, audio or display callbacks lag after a thread change | [Check core 3](docs/performance-cookbook.md#check-system-core-contention) for competing work. The default psp2prof mask omits it. |
 | `waiting for 054c:0432` | The CP board's mini-USB isn't attached, Target Manager holds it, or permissions are missing. |
 | Retail: `retail: no reset (is retail-cp loaded?)` | retail-cp isn't under `*KERNEL` in `ur0:tai/config.txt`, or another `deci4p_host.py` holds the port. |
 | Retail: no DECI4p link (`no DECI4p link` from `retail_vita.sh`) | Another host holds the port, or the Vita hasn't finished booting (TTYP7 opens after the shell, about 30 s after a reset). |
