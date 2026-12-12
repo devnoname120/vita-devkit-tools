@@ -6,6 +6,9 @@ Combines any subset of CPU Razor (.rzr / Occam SQLite or XML), GPU Razor
 (.psp2battery / .xml), and Event Viewer (.psp2event) captures into one native
 Perfetto trace that opens directly in https://ui.perfetto.dev or trace_processor.
 
+RZLV and P2PF share a kernel-time origin by default. Check alignment.warnings
+in the JSON summary before joining events. Use --align-starts for separate runs.
+
     vita-analyze pftrace capture.rzr -o trace.pftrace
     vita-analyze pftrace cpu.rzr gpu.rzlv sys.p2pf batt.psp2battery ev.psp2event \\
         --elf app.elf -o combined.pftrace
@@ -174,14 +177,15 @@ class PftraceBuilder:
         return uuid
 
     def _append_event(self, ts_ns: int, sort_kind: int, track_event_bytes: bytes) -> None:
-        ts = max(0, int(ts_ns))
-        pkt = (
-            _pb_varint(8, ts)  # timestamp = 8
-            + _pb_varint(10, self.sequence_id)  # trusted_packet_sequence_id = 10
-            + _pb_bytes(11, track_event_bytes)  # track_event = 11
-        )
+        # Wait for all source clocks before serializing unsigned timestamps.
         self._seq += 1
-        self._events.append((ts, sort_kind, self._seq, pkt))
+        self._events.append((int(ts_ns), sort_kind, self._seq, track_event_bytes))
+
+    def shift(self, begin: int, end: int, delta_ns: int) -> None:
+        if delta_ns:
+            for i in range(begin, end):
+                ts, kind, seq, data = self._events[i]
+                self._events[i] = (ts + delta_ns, kind, seq, data)
 
     def _encode_track_event(
         self,
@@ -228,7 +232,7 @@ class PftraceBuilder:
         annotations: dict | None = None,
         callstack: list | None = None,
     ) -> None:
-        start = max(0, int(start_ns))
+        start = int(start_ns)
         end = max(start, int(end_ns))
         begin_ev = self._encode_track_event(
             track_uuid, TYPE_SLICE_BEGIN, name=name, category=category,
@@ -269,12 +273,18 @@ class PftraceBuilder:
     def event_count(self) -> int:
         return len(self._events)
 
+    def first_timestamp(self):
+        return min((event[0] for event in self._events), default=0)
+
     def build(self) -> bytes:
         out = bytearray()
         for pkt in self._descriptors:
             out.extend(_pb_bytes(1, pkt))  # Trace.packet = 1
         self._events.sort(key=lambda item: (item[0], item[1], item[2]))
-        for _, _, _, pkt in self._events:
+        shift = max(0, -self._events[0][0]) if self._events else 0
+        for ts, _, _, event in self._events:
+            pkt = (_pb_varint(8, ts + shift) + _pb_varint(10, self.sequence_id)
+                   + _pb_bytes(11, event))
             out.extend(_pb_bytes(1, pkt))
         return bytes(out)
 
@@ -564,7 +574,8 @@ def import_cpu_rzr(
                 builder.add_counter(pc_tracks[key], to_ns(ts), val)
                 counts['counters'] += 1
 
-    return dict(kind='cpu_rzr', path=str(path), clock_hz=clock_hz, counts=dict(counts))
+    return dict(kind='cpu_rzr', path=str(path), clock_hz=clock_hz, clock_domain='occam',
+                counts=dict(counts))
 
 
 def import_gpu_rzlv(
@@ -584,6 +595,9 @@ def import_gpu_rzlv(
     jobs = rzlv.own_jobs(capture, pid)
     instrumentation = capture.get('gpu_instrumentation', {})
     native_cpu = rzlv.cpu_events(capture, pid)
+    cpu_work = rzlv.own_cpu_intervals(capture, pid)
+    metadata = capture['metadata']
+    scenes = capture['native_scenes'] if pid is None or int(metadata.get('pid', '0'), 0) == pid else []
     if pid is None:
         jobs = list(jobs) + [job for job in capture.get('pa_jobs', []) if job['stage'] == 'firmware']
 
@@ -595,14 +609,22 @@ def import_gpu_rzlv(
         raw_us = rzlv.clock_mapper(capture)
 
     all_us = [raw_us(j['start_us']) for j in jobs]
-    all_us.extend(raw_us(e['start_us']) for e in instrumentation.get('events', ()))
+    # CPUX and SCNE are already in kernel microseconds. Do not convert twice.
+    all_us.extend(span['start_us'] for span in cpu_work)
+    all_us.extend(scene['submitted_us'] for scene in scenes)
+    gpu_events = [e for e in instrumentation.get('events', ()) if pid is None or e.get('pid') == pid]
+    all_us.extend(raw_us(e['start_us']) for e in gpu_events)
     all_us.extend(raw_us(s['start_us']) for s in instrumentation.get('metric_samples', ()))
     if pa_mhz:
         all_us.extend(raw_us(b['ticks'] / pa_mhz) for b in capture.get('pa_bookmarks', ()) if 'ticks' in b)
-    origin_us = min(all_us) if (align_start and all_us) else 0.0
+    first_us = min(all_us, default=0)
+    origin_us = first_us if align_start else 0
+
+    def kernel_ns(us):
+        return round((us - origin_us) * 1000) + offset_ns
 
     def to_ns(t_us: float) -> int:
-        return round((raw_us(t_us) - origin_us) * 1000.0) + offset_ns
+        return kernel_ns(raw_us(t_us))
 
     root = builder.add_track(f'GPU (Razor): {path.name}', rank=rank, explicit_child_ordering=True)
     counts = defaultdict(int)
@@ -625,7 +647,6 @@ def import_gpu_rzlv(
 
     # 2. Correlated draw / tile events
     ev_tracks: dict[tuple[str, str, int], int] = {}
-    gpu_events = [e for e in instrumentation.get('events', ()) if pid is None or e.get('pid') == pid]
     if gpu_events:
         ev_group = builder.add_track('Draw & Tile Events', parent=root, rank=1, explicit_child_ordering=True)
         for ev in sorted(gpu_events, key=lambda e: (e['start_us'], e['end_us'])):
@@ -687,12 +708,48 @@ def import_gpu_rzlv(
             start_ns = to_ns(span['start_ticks'] / pa_mhz)
             if 'end_ticks' in span:
                 builder.add_slice(disp_tracks[name], start_ns, to_ns(span['end_ticks'] / pa_mhz),
-                                  name, category='pa_cpu')
+                                  name, category='pa_cpu', annotations=span)
             else:
-                builder.add_instant(disp_tracks[name], start_ns, name, category='pa_cpu')
+                builder.add_instant(disp_tracks[name], start_ns, name, category='pa_cpu', annotations=span)
             counts['native_cpu'] += 1
 
-    return dict(kind='gpu_rzlv', path=str(path), counts=dict(counts))
+    work_tracks = {}
+    for span in cpu_work:
+        tid = span['thread_id']
+        if tid not in work_tracks:
+            work_tracks[tid] = builder.add_track(f'CPUX wall time TID {tid:#x}', parent=root, rank=5)
+        builder.add_slice(work_tracks[tid], kernel_ns(span['start_us']), kernel_ns(span['end_us']),
+                          'processing', category='cpux', annotations=span)
+        counts['cpu_intervals'] += 1
+    if scenes:
+        track = builder.add_track('Application scene submissions', parent=root, rank=6)
+        for scene in scenes:
+            builder.add_instant(track, kernel_ns(scene['submitted_us']), 'Scene submission',
+                                category='scene', annotations=scene)
+            counts['native_scenes'] += 1
+
+    summary = rzlv.summarize(capture, pid, source=path)
+    quality = {key: summary[key] for key in (
+        'collection_state', 'trace_complete', 'overflow_entries', 'batch_errors', 'pa_loss_records',
+        'truncated_jobs', 'cpu_work_dropped', 'native_scene_dropped', 'buffer_wrapped'
+    ) if key in summary}
+    quality.update(native_cpu['skipped'])
+    builder.add_instant(root, kernel_ns(first_us), 'GPU capture quality', category='capture',
+                        annotations=quality)
+    result = dict(kind='gpu_rzlv', path=str(path), counts=dict(counts), **quality)
+    if capture.get('format') == 'PMON':
+        return dict(result, clock_domain='pmon')
+    clocks = capture['clocks']
+    anchor_start = min(c['kernel_before_us'] for c in clocks)
+    anchor_end = max(c['kernel_after_us'] for c in clocks)
+    return dict(result, clock_domain='kernel', origin_ns=round(first_us * 1000),
+                clock_anchors=len(clocks),
+                max_clock_bracket_us=max(c['kernel_after_us'] - c['kernel_before_us'] for c in clocks),
+                anchor_start_us=anchor_start, anchor_end_us=anchor_end,
+                outside_anchor_jobs=sum(raw_us(j['start_us']) < anchor_start or raw_us(j['end_us']) > anchor_end
+                                        for j in jobs),
+                boot_id=int(metadata.get('boot_id', 0)) or None,
+                run_id=int(metadata.get('run_id', 0)) or None)
 
 
 def import_p2pf(
@@ -751,23 +808,22 @@ def import_p2pf(
     root = builder.add_track(f'CPU Sampler (psp2prof {hz} Hz): {path.name}', rank=rank, explicit_child_ordering=True)
     counts = defaultdict(int)
 
-    # Unwrap 32-bit microsecond timestamps cleanly across samples, waits & PMU.
-    samples = capture['samples']
-    first_us = samples[0][0] if samples else (capture['waits'][0][0] if capture['waits'] else 0)
+    # A capture lasts at most 600 s, less than half a 32-bit us epoch.
+    # Use the same reference even when the first WAIT follows a rollover.
+    samples, waits = capture['samples'], capture['waits']
+    reference = capture['reference_us']
+    first = next((rows[0][0] for rows in (samples, waits) if rows), 0)
+    anchor = first if reference is None else reference
+
+    def wide_us(low):
+        return anchor + ((low - anchor + (1 << 31)) % (1 << 32)) - (1 << 31)
+
+    first_us = min((wide_us(rows[0][0]) for rows in (samples, waits) if rows), default=anchor)
     origin_us = first_us if align_start else 0
 
     def unwrap_series(raw_rows):
-        epoch = 0
-        last = raw_rows[0][0] if raw_rows else 0
-        out = []
         for row in raw_rows:
-            when = row[0]
-            if when < last and last - when > 0x80000000:
-                epoch += 1 << 32
-            last = when
-            ts_ns = (epoch + when - origin_us) * 1000 + offset_ns
-            out.append((ts_ns, row))
-        return out
+            yield (wide_us(row[0]) - origin_us) * 1000 + offset_ns, row
 
     # 1. Sampled cores (coalesce consecutive samples of identical (core, thid, label) into slices)
     if samples:
@@ -819,34 +875,26 @@ def import_p2pf(
         for core in list(active):
             flush_core(core)
 
-    # 2. Blocked waits (if captured with --waits)
-    waits = capture.get('waits', ())
+    # A WAIT is an observation. Even adjacent identical reads cannot establish
+    # continuous ownership or the time of a state transition.
     if waits:
-        waits_group = builder.add_track('Thread Waits', parent=root, rank=1)
+        from waits import STATUS, wait_type_name
+
+        waits_group = builder.add_track('Thread state samples', parent=root, rank=1)
         wait_tracks: dict[int, int] = {}
-        active_wait: dict[int, list] = {}
         for ts_ns, row in unwrap_series(waits):
-            # P2PF_WAIT: when, thid, status, wait_type, wait_id, syscall_pc, user_lr, ...
-            thid = row[1]
-            status = row[2]
-            wait_type = row[3]
-            wait_id = row[4]
+            _, thid, status, wait_type, wait_id, svc, user_pc, user_lr = row[:8]
+            pid = capture['threads'].get(thid, (0, ''))[0]
             if thid not in wait_tracks:
-                pid_info = capture['threads'].get(thid, (0, ''))[0]
-                wait_tracks[thid] = builder.add_track(thread_label(thid, pid_info), parent=waits_group)
+                wait_tracks[thid] = builder.add_track(thread_label(thid, pid), parent=waits_group)
             obj = capture['wait_objects'].get((wait_id, wait_type))
             obj_name = obj[1] if obj and obj[1] else f'0x{wait_id:x}'
-            label = f'wait(type={wait_type}): {obj_name}' if wait_type else f'state={status:#x}'
-            cur = active_wait.get(thid)
-            if cur is not None and cur[2] == label and (ts_ns - cur[1]) <= period_ns * 4:
-                cur[1] = ts_ns
-            else:
-                if cur is not None:
-                    builder.add_slice(wait_tracks[thid], cur[0], cur[1] + period_ns, cur[2], category='wait')
-                    counts['waits'] += 1
-                active_wait[thid] = [ts_ns, ts_ns, label]
-        for thid, cur in active_wait.items():
-            builder.add_slice(wait_tracks[thid], cur[0], cur[1] + period_ns, cur[2], category='wait')
+            state = STATUS.get(status, f'state={status:#x}' if status else 'unread')
+            label = f'{wait_type_name(wait_type)}: {obj_name}' if status == 8 and wait_type else state
+            builder.add_instant(wait_tracks[thid], ts_ns, label, category='wait',
+                                annotations=dict(tid=thid, pid=pid, state=state, status=status,
+                                                 wait_type=wait_type, wait_id=wait_id, svc=svc,
+                                                 user_pc=user_pc, user_lr=user_lr, kcalls=[v for v in row[8:] if v]))
             counts['waits'] += 1
 
     # 3. PMU Counters (if captured with --pmu)
@@ -877,7 +925,22 @@ def import_p2pf(
             builder.add_counter(pmu_tracks[ckey], ts_ns, pmu[7])
             counts['pmu'] += 1
 
-    return dict(kind='p2pf', path=str(path), hz=hz, counts=dict(counts))
+    quality = {key: capture[key] for key in (
+        'complete', 'dropped', 'wait_dropped', 'pmu_dropped', 'pmu_failed', 'pmu_refused',
+        'stack_dropped', 'stack_skipped', 'watched', 'sampler_core', 'wait_stride'
+    )}
+    stride = capture['wait_stride']
+    quality['nominal_wait_hz'] = hz / stride if stride else None
+    quality['wait_representation'] = 'observations'
+    quality['loss_free'] = capture['complete'] and not any(
+        capture[key] for key in ('dropped', 'wait_dropped', 'pmu_dropped', 'stack_dropped'))
+    builder.add_instant(root, (first_us - origin_us) * 1000 + offset_ns, 'Sampler capture quality',
+                        category='capture', annotations=quality)
+    last_us = max((wide_us(rows[-1][0]) for rows in (samples, waits) if rows), default=anchor)
+    return dict(kind='p2pf', path=str(path), hz=hz, counts=dict(counts), clock_domain='kernel',
+                observed_duration_us=last_us - first_us,
+                origin_ns=first_us * 1000, reference_us=reference,
+                boot_id=capture['boot_id'], run_id=capture['run_id'], **quality)
 
 
 def import_battery(
@@ -911,7 +974,7 @@ def import_battery(
                 builder.add_counter(track, ts_ns, float(val))
                 counts['samples'] += 1
 
-    return dict(kind='battery', path=str(path), series=len(tracks), counts=dict(counts))
+    return dict(kind='battery', path=str(path), clock_domain='battery_elapsed', series=len(tracks), counts=dict(counts))
 
 
 def _event_schema_lookup(schemas):
@@ -982,7 +1045,7 @@ def import_events(
             builder.add_instant(title_tracks[title], ts_ns, label, category=cat_name, annotations=ann)
             counts['instants'] += 1
 
-    return dict(kind='events', path=str(path), counts=dict(counts))
+    return dict(kind='events', path=str(path), clock_domain='event_viewer', counts=dict(counts))
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1124,73 @@ def decode_proto_fields(data: bytes) -> list[tuple[int, int, object]]:
     return out
 
 
+def align_sources(builder, sources, bounds, mode):
+    """Apply one origin to kernel-clock sources. Other domains stay independent."""
+    kernel = [s for s in sources if s['clock_domain'] == 'kernel']
+    warnings = []
+    result = dict(mode=mode, warnings=warnings)
+    if len(sources) > 1 and (len(kernel) != len(sources) or mode == 'starts'):
+        warnings.append('Independently timed inputs: their starts do not establish simultaneity.')
+    if mode != 'starts' and len(kernel) > 1:
+        for key in ('boot_id', 'run_id'):
+            labels = {s[key] for s in kernel if s[key] is not None}
+            if len(labels) > 1:
+                raise ValueError(f'Conflicting {key} labels. Use --align-starts for a comparison.')
+        matched = all(s['boot_id'] and s['run_id'] for s in kernel)
+        result['kernel_identity'] = 'matching_labels' if matched else 'unverified'
+        if not matched:
+            warnings.append('Same boot and launch unverified. Check capture provenance before attributing delays.')
+        if mode == 'raw' and any(s['kind'] == 'p2pf' and s['reference_us'] is None for s in kernel):
+            warnings.append('Raw legacy P2PF timestamps omit any wraps before the first sample.')
+
+    if mode == 'auto' and kernel:
+        # Legacy P2PF has only the low 32 bits. Pick a congruent epoch only
+        # when all available wide references agree, and report the assumption.
+        wrap = (1 << 32) * 1000
+        wide = [s['origin_ns'] for s in kernel if s['kind'] != 'p2pf' or s['reference_us'] is not None]
+        for s in kernel:
+            if s['kind'] != 'p2pf' or s['reference_us'] is not None or len(kernel) == 1:
+                continue
+            deltas = [t - s['origin_ns'] for t in (wide or [kernel[0]['origin_ns']])]
+            epochs = {(d + wrap // 2) // wrap for d in deltas}
+            if len(epochs) != 1 or any(d % wrap == wrap // 2 for d in deltas):
+                raise ValueError('Ambiguous P2PF wrap epoch. Use --raw-timestamps or --align-starts.')
+            s['inferred_epoch_shift_ns'] = epochs.pop() * wrap
+            warnings.append(f"{s['path']}: legacy P2PF epoch inferred assuming starts within half a wrap.")
+        starts = [s['origin_ns'] + s.get('inferred_epoch_shift_ns', 0) for s in kernel]
+        result['kernel_origin_ns'] = min(starts)
+        for s, start in zip(kernel, starts):
+            s['start_delta_ns'] = start - result['kernel_origin_ns']
+        for s, (begin, end) in zip(sources, bounds):
+            builder.shift(begin, end, s.get('start_delta_ns', 0))
+        if len(kernel) > 1:
+            # Compare observed bounds, before any manual presentation offsets.
+            windows = []
+            for s, start in zip(kernel, starts):
+                if s['kind'] == 'p2pf':
+                    windows.append((start, start + s['observed_duration_us'] * 1000))
+                else:
+                    windows.append((s['anchor_start_us'] * 1000, s['anchor_end_us'] * 1000))
+            overlap = min(end for _, end in windows) - max(begin for begin, _ in windows)
+            result['common_window_ns'] = max(0, overlap)
+            if overlap <= 0:
+                warnings.append('No common interval across kernel clock anchors and sampler observations.')
+    for s in sources:
+        if s.get('complete') is False or s.get('loss_free') is False or s.get('trace_complete') is False:
+            warnings.append(f"{s['path']}: incomplete capture or data loss. Inspect the source report.")
+        if s.get('cpu_work_dropped') or s.get('native_scene_dropped') or s.get('truncated_jobs'):
+            warnings.append(f"{s['path']}: missing application records or truncated GPU jobs.")
+        if s.get('outside_anchor_jobs'):
+            warnings.append(f"{s['path']}: GPU jobs extend beyond the recorded clock anchors.")
+    if warnings:
+        track = builder.add_track('Capture warnings')
+        first = builder.first_timestamp()
+        for warning in warnings:
+            builder.add_instant(track, first, warning, category='capture')
+    result['timeline_shift_ns'] = max(0, -builder.first_timestamp())
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('inputs', nargs='*', type=Path,
@@ -1075,8 +1205,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--module', help='main module name in .p2pf (default: ELF stem)')
     parser.add_argument('--pid', type=lambda v: int(v, 0), help='filter GPU .rzlv jobs/events by PID')
     parser.add_argument('--gpu-trace', type=int, metavar='SLOT', help='replay slot index for GPU .rzr')
-    parser.add_argument('--raw-timestamps', action='store_true',
-                        help='keep original raw timestamps instead of aligning each source to t=0')
+    clocks = parser.add_mutually_exclusive_group()
+    clocks.add_argument('--raw-timestamps', dest='alignment', action='store_const', const='raw',
+                        help='retain native timestamps without inferring earlier wraps')
+    clocks.add_argument('--align-starts', dest='alignment', action='store_const', const='starts',
+                        help='compare separate runs by starting each source at zero')
+    parser.set_defaults(alignment='auto')
     parser.add_argument('--rzr-offset-ms', type=float, default=0.0, help='time offset in ms for CPU .rzr sources')
     parser.add_argument('--rzlv-offset-ms', type=float, default=0.0, help='time offset in ms for GPU .rzlv sources')
     parser.add_argument('--p2pf-offset-ms', type=float, default=0.0, help='time offset in ms for .p2pf sources')
@@ -1097,41 +1231,27 @@ def main(argv: list[str] | None = None) -> int:
     if not any(grouped.values()):
         parser.error('Provide at least one capture input')
 
-    align = not args.raw_timestamps
     builder = PftraceBuilder()
-    sources = []
+    sources, bounds = [], []
     elfs = tuple(args.elf)
-    primary_elf = elfs[0] if elfs else None
+    importers = {
+        'cpu_rzr': (import_cpu_rzr, args.rzr_offset_ms, dict(elfs=elfs)),
+        'gpu_rzlv': (import_gpu_rzlv, args.rzlv_offset_ms, dict(pid=args.pid, gpu_trace=args.gpu_trace)),
+        'p2pf': (import_p2pf, args.p2pf_offset_ms, dict(elf=elfs[0] if elfs else None, module=args.module)),
+        'battery': (import_battery, args.battery_offset_ms, {}),
+        'events': (import_events, args.events_offset_ms, {}),
+    }
+    for kind, paths in grouped.items():
+        importer, offset_ms, options = importers[kind]
+        for path in paths:
+            begin = builder.event_count
+            source = importer(builder, path, offset_ns=round(offset_ms * 1e6), rank=10 * len(sources),
+                              align_start=args.alignment != 'raw', **options)
+            source['offset_ms'] = offset_ms
+            sources.append(source)
+            bounds.append((begin, builder.event_count))
 
-    rank = 0
-    for path in grouped['cpu_rzr']:
-        sources.append(import_cpu_rzr(
-            builder, path, offset_ns=round(args.rzr_offset_ms * 1e6), align_start=align, elfs=elfs, rank=rank,
-        ))
-        rank += 10
-    for path in grouped['gpu_rzlv']:
-        sources.append(import_gpu_rzlv(
-            builder, path, offset_ns=round(args.rzlv_offset_ms * 1e6), align_start=align,
-            pid=args.pid, gpu_trace=args.gpu_trace, rank=rank,
-        ))
-        rank += 10
-    for path in grouped['p2pf']:
-        sources.append(import_p2pf(
-            builder, path, offset_ns=round(args.p2pf_offset_ms * 1e6), align_start=align,
-            elf=primary_elf, module=args.module, rank=rank,
-        ))
-        rank += 10
-    for path in grouped['battery']:
-        sources.append(import_battery(
-            builder, path, offset_ns=round(args.battery_offset_ms * 1e6), align_start=align, rank=rank,
-        ))
-        rank += 10
-    for path in grouped['events']:
-        sources.append(import_events(
-            builder, path, offset_ns=round(args.events_offset_ms * 1e6), align_start=align, rank=rank,
-        ))
-        rank += 10
-
+    alignment = align_sources(builder, sources, bounds, args.alignment)
     blob = builder.build()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(blob)
@@ -1140,6 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
         bytes=len(blob),
         tracks=builder.track_count,
         events=builder.event_count,
+        alignment=alignment,
         sources=sources,
     ), indent=2))
     return 0

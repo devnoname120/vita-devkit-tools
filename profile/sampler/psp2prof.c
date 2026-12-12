@@ -18,6 +18,8 @@
 //
 // Capture file, little endian: "P2PF", version 1, hz, core mask, DBGAUTHSTATUS, 3 reserved
 // words; then records of a 4-byte tag, a u32 size and the payload padded to 4 bytes:
+//   PCLK  u64 kernel us before sampler start, u32 ticks per wait read (0 disabled),
+//         u32 sampler core, u32 boot ID and u32 run ID (caller labels, 0 unknown)
 //   SMPL  samples (Sample below), in the order the cores were read
 //   DROP  u32: samples lost to a full ring
 //   THRD  u32 thid, u32 pid, char name[32]: each thread the samples name
@@ -1267,7 +1269,7 @@ static void note_text(SceUID fd, uint32_t pid, const SceKernelModuleInfo *info, 
 
 static void capture(uint32_t seconds, uint32_t hz, uint32_t cores, uint32_t stack,
                     uint32_t stack_hz, uint32_t stack_cores, uint32_t waits, uint32_t waits_hz,
-                    uint32_t pmu_cores, const char *name) {
+                    uint32_t pmu_cores, const char *name, uint32_t boot_id, uint32_t run_id) {
     char part[96], done[96];
     snprintf(part, sizeof(part), DIR "%s.part", name);
     snprintf(done, sizeof(done), DIR "%s.p2pf", name);
@@ -1284,6 +1286,8 @@ static void capture(uint32_t seconds, uint32_t hz, uint32_t cores, uint32_t stac
         nktext = 0;
         each_segment(-1, KERNEL_PID, note_text);
     }
+    // Capture once outside the sampling loop. SMPL, WAIT and STAK keep their low words.
+    const uint64_t reference_us = ksceKernelGetSystemTimeWide();
     const int auth =
         start_sampler(hz, cores, stack, stack_hz, stack_cores, waits, waits_hz, pmu_cores);
     const uint32_t header[8] = {0x46503250, 1, hz, cores, (uint32_t)auth, 0, 0, 0}; // P2PF
@@ -1291,6 +1295,9 @@ static void capture(uint32_t seconds, uint32_t hz, uint32_t cores, uint32_t stac
     out_len = window_bytes = 0;
     out_failed = 0;
     emit(fd, header, sizeof(header));
+    const uint32_t clock_info[6] = {(uint32_t)reference_us, (uint32_t)(reference_us >> 32),
+                                    waits ? wait_every : 0, sampler_core, boot_id, run_id};
+    put(fd, "PCLK", clock_info, sizeof(clock_info));
     if (pmu_nevents) {
         uint32_t pmuc[PMU_EVENTS + 2] = {pmu_nevents};
         for (uint32_t n = 0; n < PMU_EVENTS; n++) {
@@ -1430,6 +1437,7 @@ static uint32_t number(const char *text) {
 static void request(char *text) {
     uint32_t seconds = 4, hz = 1000, cores = 0x7, stack = 0, stack_hz = 100, stack_cores = 0;
     uint32_t waits = 0, waits_hz = 200, pmu_cores = 0, core = 3;
+    uint32_t boot_id = 0, run_id = 0;
     char name[48] = "capture";
     pmu_nevents = 0;
     pmu_pid = 0;
@@ -1439,6 +1447,10 @@ static void request(char *text) {
         }
         if (!strncmp(p, "seconds=", 8)) {
             seconds = number(p + 8);
+        } else if (!strncmp(p, "bootid=", 7)) {
+            boot_id = number(p + 7);
+        } else if (!strncmp(p, "runid=", 6)) {
+            run_id = number(p + 6);
         } else if (!strncmp(p, "hz=", 3)) {
             hz = number(p + 3);
         } else if (!strncmp(p, "cores=", 6)) {
@@ -1521,7 +1533,8 @@ static void request(char *text) {
             ksceKernelPrintf("[psp2prof] the events in process 0x%X's threads\n", pmu_pid);
         }
     }
-    capture(seconds, hz, cores, stack, stack_hz, stack_cores, waits, waits_hz, pmu_cores, name);
+    capture(seconds, hz, cores, stack, stack_hz, stack_cores, waits, waits_hz, pmu_cores, name,
+            boot_id, run_id);
 }
 
 static int control(SceSize args, void *argp) {
@@ -1538,7 +1551,7 @@ static int control(SceSize args, void *argp) {
     while (!unloading) {
         const SceUID fd = ksceIoOpen(DIR "request", SCE_O_RDONLY, 0);
         if (fd >= 0) {
-            char text[160];
+            char text[320];
             const int n = ksceIoRead(fd, text, sizeof(text) - 1);
             ksceIoClose(fd);
             ksceIoRemove(DIR "request");

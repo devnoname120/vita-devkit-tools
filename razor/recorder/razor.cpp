@@ -120,6 +120,7 @@ struct State {
   const char* livePath = nullptr;
   unsigned captureFrame = 120, liveStartFrame = 120, liveFrames = 120;
   unsigned frame = 0, group = 1, sequence = 0;
+  unsigned bootId = 0, runId = 0;
   bool traceGroup = false;
   unsigned sampleUs = 40;
   bool cpuTrace = false;
@@ -157,7 +158,7 @@ struct Options {
       bool known = false;
 
       for (const std::string_view k : {"live", "group", "trace-group", "sample-us", "start", "frames", "trace-mib",
-                                       "capture", "capture-frame", "capture-native-frame", "salvage"})
+                                       "capture", "capture-frame", "capture-native-frame", "salvage", "boot-id", "run-id"})
         known |= equals != std::string_view::npos && name == k;
 
       for (const std::string_view k : {"scenes", "cpu"})
@@ -357,8 +358,8 @@ bool begin_live() {
   char metadata[1024];
   const int length =
       std::snprintf(metadata, sizeof(metadata),
-                    "pid=0x%08x\ngroup=%u\nsource=Performance Analyzer GPU trace (pamgr)\nclock=PA ticks; CLCK anchors kernel microseconds at each heartbeat\ncollection=in device memory; written after the window\ncpu_processing=%s\ncpu_scope=%s\nscene_records=%s\nscene_frame=completed heartbeats at scene begin; ordinal is not assumed to equal PA sceneId\nscene_clock=kernel microseconds at scene begin\n",
-                    unsigned(sceKernelGetProcessId()), state.group, state.cpuTrace ? "kernel microseconds; CPUX native game/render owner pre-presentation wall intervals" : "disabled",
+                    "boot_id=%u\nrun_id=%u\npid=0x%08x\ngroup=%u\nsource=Performance Analyzer GPU trace (pamgr)\nclock=PA ticks; CLCK anchors kernel microseconds at each heartbeat\ncollection=in device memory; PA buffer written after the window\ncpu_processing=%s\ncpu_scope=%s\nscene_records=%s\nscene_frame=completed heartbeats at scene begin; ordinal is not assumed to equal PA sceneId\nscene_clock=kernel microseconds at scene begin\n",
+                    state.bootId, state.runId, unsigned(sceKernelGetProcessId()), state.group, state.cpuTrace ? "kernel microseconds; CPUX native game/render owner pre-presentation wall intervals" : "disabled",
                     state.cpuTrace ? "native-owner-prepresent" : "disabled", state.sceneTrace ? "application draws; excludes driver internal work" : "disabled");
   record("META", metadata, unsigned(length));
 
@@ -529,7 +530,10 @@ void initialize(const char* text) noexcept {
     return;
 
   state.initialized = true;
-  static const Options options(text); // its paths stay valid
+  static Options options(nullptr); // paths must stay valid until terminate()
+  options = Options(text);
+  state.bootId = options.number("boot-id", 0, UINT32_MAX);
+  state.runId = options.number("run-id", 0, UINT32_MAX);
   state.capturePath = options.option("capture");
   state.livePath = options.option("live");
   state.cpuTrace = state.livePath && options.flag("cpu");

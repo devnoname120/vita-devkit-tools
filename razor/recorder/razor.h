@@ -26,6 +26,7 @@
 //
 // Options, comma-separated:
 //   live=PATH        .rzlv output; enables live metrics (host0:/gpu.rzlv)
+//   boot-id=N,run-id=N  optional shared psp2prof boot and launch labels (u32, 0 unknown)
 //   group=N          the PA counter selects of the HUD's metrics group: 0 parameter buffer,
 //                    1 USSE/texture activity (default), 2 primitive/vertex/pixel counts,
 //                    3 TA/ISP memory bytes; every group carries the TA/3D busy counters

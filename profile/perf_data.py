@@ -200,13 +200,23 @@ def read_p2pf(path: Path):
                    modules=collections.defaultdict(list), complete=False, waits=[],
                    wait_dropped=0, watched=0, wait_objects={}, pmu_events=[], pmu_cores=0,
                    pmu=[], pmu_dropped=0, pmu_failed=0, pmu_pid=0, pmu_threads=[],
-                   pmu_refused=0, pmu_type_writes=0, pmu_enable_writes=0, snapshots=[])
+                   pmu_refused=0, pmu_type_writes=0, pmu_enable_writes=0, snapshots=[],
+                   stack_dropped=0, stack_skipped={}, reference_us=None, wait_stride=None,
+                   sampler_core=None, boot_id=None, run_id=None)
     at = 32
     while at + 8 <= len(data):
         tag, size = struct.unpack_from('<4sI', data, at)
+        if at + 8 + size > len(data):
+            raise ValueError(f'{path}: truncated {tag!r} record at offset {at}')
         payload = data[at + 8:at + 8 + size]
         at += 8 + size + (-size % 4)
-        if tag == b'SMPL':
+        if tag == b'PCLK':
+            if size != 24 or capture['reference_us'] is not None:
+                raise ValueError(f'{path}: invalid or duplicate PCLK')
+            reference, stride, core, boot_id, run_id = struct.unpack('<Q4I', payload)
+            capture.update(reference_us=reference, wait_stride=stride, sampler_core=core,
+                           boot_id=boot_id or None, run_id=run_id or None)
+        elif tag == b'SMPL':
             capture['samples'].extend(P2PF_SAMPLE.iter_unpack(payload))
         elif tag == b'DROP':
             capture['dropped'] += struct.unpack_from('<I', payload)[0]
@@ -235,6 +245,9 @@ def read_p2pf(path: Path):
             # the snapshot's time and core (unwind_snapshots.py reads the rest)
             when, _, _, cpu = struct.unpack_from('<4I', payload)
             capture['snapshots'].append((when, cpu & 3))
+        elif tag == b'SDRP':
+            capture['stack_dropped'], *skipped = struct.unpack_from('<5I', payload)
+            capture['stack_skipped'] = dict(zip(('privileged', 'busy', 'halt_timeout', 'step_timeout'), skipped))
         elif tag == b'PDRP':
             capture['pmu_dropped'], capture['pmu_failed'] = struct.unpack_from('<2I', payload)
         elif tag == b'PMUT':

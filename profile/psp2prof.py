@@ -59,6 +59,8 @@ def main():
                         help='core the sampler thread runs on (default 3); leave it out of --cores, e.g. '
                              '--sampler-core 0 --cores 0xE to see core 3')
     parser.add_argument('--name', default='capture', help='[A-Za-z0-9._-] only')
+    parser.add_argument('--boot-id', type=lambda v: int(v, 0), help='numeric boot label shared with Razor')
+    parser.add_argument('--run-id', type=lambda v: int(v, 0), help='numeric launch label shared with Razor')
     parser.add_argument('--stack', type=int, default=0,
                         help='stack bytes a snapshot, 256..16384 in 256s (default 0: no stacks)')
     parser.add_argument('--stack-hz', type=int, default=100, help='snapshots a second per core')
@@ -77,6 +79,12 @@ def main():
     parser.add_argument('--timeout', type=float, default=30.0,
                         help='seconds past the capture to wait for its file')
     args = parser.parse_args()
+    labels = ''
+    for key, value in (('bootid', args.boot_id), ('runid', args.run_id)):
+        if value is not None:
+            if not 1 <= value <= 0xffffffff:
+                parser.error('boot and run IDs must be in 1..0xffffffff')
+            labels += f' {key}={value}'
     directory = args.host0 / 'psp2prof'
     directory.mkdir(exist_ok=True)
     done = directory / f'{args.name}.p2pf'
@@ -96,7 +104,7 @@ def main():
            + (f' pmupid={args.pmu_pid:#x}' if args.pmu_pid else '') if events else '')
     core = f' samplercore={args.sampler_core}' if args.sampler_core != 3 else ''
     pending.write_text(f'seconds={args.seconds} hz={args.hz} cores={args.cores:#x}{core}{stack}{waits}'
-                       f'{pmu} name={args.name}\n')
+                       f'{pmu} name={args.name}{labels}\n')
     pending.rename(request)
     end = time.monotonic() + args.seconds + args.timeout
     while time.monotonic() < end:
