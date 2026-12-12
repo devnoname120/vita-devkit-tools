@@ -12,6 +12,8 @@ words on TTYP7.
     vita-retail reset            Syscon cold reset; wait until the Vita returns on USB
                                  and its next boot's retail-cp report is complete
     vita-retail word WORD...     send any retail-cp power word (memory, threads, reboot...)
+    vita-retail doctor --device  inspect boot results and registered services over USB
+    vita-retail doctor --report FILE  inspect a downloaded cp.txt without USB
     vita-retail uninstall        remove retail-cp from taiHEN config.txt, clear dev/debug
                                  mode in Syscon, delete retail-cp's files, and restart
     vita-retail stop             stop the managed background deci4p_host.py instance
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import shutil
@@ -44,6 +47,68 @@ _WIN_STILL_ACTIVE = 259
 
 class RetailVitaError(RuntimeError):
     """Raised when a retail-cp operation cannot complete."""
+
+
+# Service names match retail-cp/services.c. TTYP7 carries the retail control words.
+SERVICE_PROTOCOLS = {
+    'syslibtrace': None, 'pamgr': None, 'dbgusb': None, 'dfmgr': None,
+    'ttyp': 0x80030007, 'userp': None, 'ctrlp': 0x2c000, 'loadp': 0x24000,
+    'drfp': 0x11100, 'rdrfp': 0x12000, 'dbgp': 0x20000, 'dtracep': 0x29000, 'vcp': 0x2b000,
+}
+
+
+def diagnose_boot(text: str, protocols: set[int] | None = None) -> dict:
+    """Read the decimal stage records in order. A load writes a UID, then a
+    start result under the same key, then an unqualified module-start-status.
+    """
+    records = {}
+    starts = {}
+    previous = ''
+    for line in text.splitlines():
+        key, _, raw = line.partition('=')
+        try:
+            value = int(raw)
+        except ValueError:
+            value = None
+        if key == 'module-start-status' and previous.endswith('-load'):
+            starts[previous] = value
+        records.setdefault(key, []).append(value)
+        previous = key
+
+    def last(key):
+        return records.get(key, [None])[-1]
+
+    issues = []
+    boot = {key: last(key) for key in ('complete', 'service-failures', 'report-io-error')}
+    for key, value in boot.items():
+        if value != 0 or len(records[key]) != 1:
+            issues.append(f'{key}={value}' if value is not None else f'Missing or invalid {key}')
+    services = {}
+    for name, protocol in SERVICE_PROTOCOLS.items():
+        key = name + '-load'
+        values = records.get(key, [])
+        loaded = values[0] if values else None
+        started = values[1] if len(values) > 1 else None
+        result = starts.get(key)
+        if any(v is not None and v < 0 for v in (loaded, started)) or result not in (None, 0):
+            state = 'failed'
+        elif len(values) == 2 and loaded is not None and started is not None and result == 0:
+            state = 'started'
+        else:
+            state = 'unknown'
+        registered = None if protocols is None or protocol is None else protocol in protocols
+        services[name] = dict(boot=state, load=loaded, start=started, module_status=result,
+                              protocol=protocol, registered=registered)
+        if state == 'failed' or (values and state == 'unknown'):
+            issues.append(f'{name} boot {state}')
+        if registered is False:
+            issues.append(f'{name} protocol absent')
+    for name in ('dbgusb', 'dfmgr', 'ttyp', 'drfp'):
+        if not records.get(name + '-load'):
+            issues.append(f'Missing {name} boot records')
+    return dict(ok=not issues, source='saved' if protocols is None else 'device',
+                version=last('version'), boot=boot, services=services, issues=issues,
+                kd_free_bytes=last('services-kd-free'), kd_largest_block_bytes=last('services-kd-block'))
 
 
 def default_work_dir() -> Path:
@@ -386,6 +451,23 @@ class RetailVitaClient:
         self.ensure_host()
         return self._send_cmd(self.sock, 'power', *words)
 
+    def diagnose(self) -> dict:
+        if not self.alive() and not self._usb_present():
+            raise RetailVitaError('No retail Vita on USB (054c:04cd)')
+        self.ensure_host()
+        # A diagnostic read must not overwrite a previously downloaded cp.txt.
+        with tempfile.TemporaryDirectory(dir=self.host0, prefix='doctor-') as directory:
+            target = Path(directory) / 'cp.txt'
+            self.copy(REPORT_PATH, f'host0:/{target.parent.name}/cp.txt', quiet=True)
+            report = target.read_text(encoding='utf-8', errors='replace')
+        reply = self._send_cmd(self.sock, 'target-protocols')
+        if not reply.startswith('ok '):
+            raise RetailVitaError('Unable to query the managed host for protocol registrations')
+        registered = json.loads(reply[3:])
+        if not isinstance(registered, list) or not all(type(p) is int for p in registered):
+            raise RetailVitaError('Invalid protocol list from the managed host')
+        return diagnose_boot(report, set(registered))
+
     def reset(self) -> int:
         self.ensure_host()
         self._send_cmd(self.sock, 'power', 'reset')
@@ -443,6 +525,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Directory served as host0: (default: $HOST0 or WORK/host0)')
     sub = parser.add_subparsers(dest='command', metavar='COMMAND')
 
+    doctor = sub.add_parser('doctor', help='Inspect retail-cp service readiness',
+                            description='Use vita-retail doctor [--usb] for host dependency checks alone.')
+    source = doctor.add_mutually_exclusive_group(required=True)
+    source.add_argument('--device', action='store_true', help='read cp.txt and query the managed USB host')
+    source.add_argument('--report', type=Path, help='read a saved cp.txt without opening USB')
+    doctor.add_argument('--json', action='store_true', help='print machine-readable findings')
+
     p_get = sub.add_parser('get', help='Copy a file off the Vita into HOST0')
     p_get.add_argument('path', help='Source Vita path (e.g. ur0:data/retail-debug/cp.txt)')
 
@@ -472,7 +561,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     client = RetailVitaClient(work=args.work, host0=args.host0)
     try:
-        if args.command == 'get':
+        if args.command == 'doctor':
+            try:
+                result = (client.diagnose() if args.device else
+                          diagnose_boot(args.report.read_text(encoding='utf-8', errors='replace')))
+            except (OSError, ValueError, RetailVitaError) as error:
+                result = dict(ok=False, source='device' if args.device else 'saved', issues=[str(error)])
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print('Retail service check', result['source'], 'OK' if result['ok'] else 'FAILED')
+                for name, info in result.get('services', {}).items():
+                    live = {True: 'registered', False: 'absent', None: 'unchecked'}[info['registered']]
+                    print(f"{name:12s} boot {info['boot']:8s} protocol {live}")
+                for issue in result['issues']:
+                    print(issue)
+            return 0 if result['ok'] else 1
+        elif args.command == 'get':
             print(client.get(args.path))
         elif args.command == 'put':
             client.put(args.file, args.path)

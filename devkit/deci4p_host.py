@@ -2205,6 +2205,9 @@ class TargetManager:
         if not word or word[0].startswith('#'):
             return ''
         try:
+            if word == ['target-protocols']:
+                # A passive snapshot of the latest DCMP registrations. Never open a pipe.
+                return 'ok ' + json.dumps(sorted(p for p, flags in self.announced.items() if flags & 1))
             if word in (['target-session'], ['target-session', 'details'], ['target-session', 'transport']):
                 link = self.stream.sock
                 session = link.session_info() if isinstance(link, NetworkLink) else None

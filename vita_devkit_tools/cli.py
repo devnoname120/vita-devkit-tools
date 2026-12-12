@@ -593,6 +593,8 @@ def print_retail_usage() -> None:
         "See also: `vita-devkit` for DevKits, `vita-analyze` for offline capture/core analysis.\n"
         "\nBuilt-in commands:\n"
         "  doctor [--usb]     Check Python packages, libusb backend, and visible USB devices\n"
+        "  doctor --device [--json]       Check boot report and current service registrations\n"
+        "  doctor --report FILE [--json]  Inspect a saved retail-cp boot report offline\n"
         "  tools              Show this command list"
     )
     _print_groups(RETAIL_GROUPS)
@@ -680,12 +682,12 @@ def main_retail(argv: list[str] | None = None) -> None:
         print_retail_usage()
         return
     command, rest = args[idx], args[idx + 1:]
-    if command in RETAIL_DIRECT_VERBS:
+    if command in RETAIL_DIRECT_VERBS or (command == "doctor" and rest and rest != ["--usb"]):
         subcmd = "list" if command == "ls" else command
         run_script("devkit/retail_vita.py", [*leading_opts, subcmd, *rest])
         return
     if leading_opts:
-        raise SystemExit(f"vita-retail: {' '.join(leading_opts)} only applies to retail-cp commands (get/put/list/reset/word/uninstall/stop)")
+        raise SystemExit(f"vita-retail: {' '.join(leading_opts)} only applies to managed retail-cp commands")
     if command == "doctor":
         raise SystemExit(_run_doctor_command(rest, "vita-retail"))
     if command == "power":

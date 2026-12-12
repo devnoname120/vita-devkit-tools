@@ -6,6 +6,11 @@ Ensō and taiHEN**. This is the only supported retail configuration. The
 DevKit modules and [persistent changes](README.md#what-changes-on-the-vita).
 Review [uninstall](README.md#uninstall) before installing.
 
+**OLED PCH-1000 on 3.65 remains unverified.** The [display code](retail-cp/power.c)
+accounts for OLED and LCD panels. This alone establishes neither USB
+enumeration nor successful boot, recovery or profiling on the OLED model.
+See [open hardware checks](TODO.md#retail-hardware-verification).
+
 ## How the USB link works
 
 The PC runs `deci4p_host.py --usb`. It uses the vendor bulk interface on the
@@ -117,6 +122,7 @@ run these commands in Bash.
 ```sh
 vita-retail doctor --usb
 WORK_DIR="${TMPDIR:-/tmp}/vita-check"
+vita-retail --work "$WORK_DIR" doctor --device --json
 vita-retail --work "$WORK_DIR" get ur0:data/retail-debug/cp.txt
 vita-retail --work "$WORK_DIR" word memory
 # Check the report at the printed download path and the reply in "$WORK_DIR/tty.log".
@@ -127,6 +133,13 @@ vita-retail --work "$WORK_DIR" stop
   to claim the vendor interface. The file and `word` commands start or reuse a
   managed host. `--work` selects its socket and logs, while `--host0` selects
   the served directory. Place these options before the managed command.
+- `doctor --device` uses the managed host to read a temporary copy of the
+  current boot report and query its current DECI4p registrations. Stop a
+  managed host from an older installation before using this command.
+  `vita-retail doctor --report /path/to/cp.txt --json` checks a saved report
+  without opening USB. A null `registered` field means unchecked. A successful
+  boot or registration check cannot establish that an actual capture works.
+  Check the exit code and `issues` array for failures.
 - Check `complete=0`, `service-failures`, `report-io-error` and the load/start
   records for the services you need in `cp.txt`. A completed setup can have
   optional service failures. `vita-retail reset` reports elapsed time even if
@@ -211,8 +224,12 @@ logs confirming DTrace's heap. All table values are in KiB.
   block before choosing a trace size. The [sampler](profile/sampler/psp2prof.c)
   allocates 2 MiB each for the PC, wait and PMU rings when requested, plus
   about 1 MiB for stack snapshots. Allocated rings persist until the module stops.
-- **Allocated at boot even when unused:** DTrace's 4-MiB heap and VCP's 2-MiB frame, about
-  three quarters of the total. retail-cp's setup thread keeps its 36-KiB stack after it ends.
+- **Allocated at boot even when unused.** DTrace's 4 MiB heap and VCP's
+  2 MiB screenshot buffer account for about
+  three quarters of the measured total. VCP uses this target-side buffer to
+  hold framebuffer data for screenshots. It is separate from the application's
+  render targets and from the Razor trace buffer. The retail-cp setup thread
+  retains its 36 KiB stack after it ends.
 - **Profiling** (`vita_prof.py`, the call-stacks settings): about 320 KiB more PhyCont while
   sampling (two more DTrace threads and threadmgr's 128-KiB DTrace heap, created on the first
   attach). The 128 KiB stays until the next boot; samples go to the 4-MiB heap. That heap
