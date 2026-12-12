@@ -1519,6 +1519,11 @@ the read happens at the start breakpoint. The directory contains the
 code and a `run.json` manifest that identifies the PID, runtime addresses,
 read failures and SHA-256 digests.
 
+For manually loaded Mach-O and Android shared libraries, follow the
+[guest profiling runbook](../docs/guest-profiling.md). Check whether the
+guest actually appears in the manifest and whether the instruction trace
+uses a different execution address from the readable backing mapping.
+
 ```sh
 python3 razor/pamp.py --socket "$SOCK" --mode pft --pid "$PID" \
     --runtime-maps pft-maps run.raw

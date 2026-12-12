@@ -19,6 +19,8 @@ captures on a PC. Start with the command for your target.
 type](docs/performance.md), [follow a worked investigation](docs/performance-cookbook.md),
 [use the readers from Python](docs/analysis-api.md) or [train a release build
 with profile-guided optimization](pgo/README.md).
+For ports that load an iOS executable or Android shared library, see
+[profiling the loader and guest together](docs/guest-profiling.md).
 
 For a first run, see the [Linux session guide](AGENTS.md), [worked examples](examples/),
 [CPU profiling](#profile), [GPU recording and analysis](razor/README.md) and

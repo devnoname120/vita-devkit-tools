@@ -10,6 +10,9 @@ and audio capture need a capture card, `ffmpeg` and `arecord` on the DevKit host
 - [Find the command by question or capture type](docs/performance.md).
   Check the saved files before starting another device run. Verify the PID,
   scene and output freshness. Keep release timing separate from profiler runs.
+- For [mach-o-vita and .so loaders](docs/guest-profiling.md), identify the
+  loader and guest execution ranges separately. Check guest hit coverage
+  before ranking functions. The module list can omit a manually loaded image.
 - [Follow a worked investigation](docs/performance-cookbook.md) for slow
   frames, CPU hotspots, waits, GPU load or a build comparison. For a CPU
   RZR, start with `vita-analyze occam capture.rzr --summary`. Reuse the

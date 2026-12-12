@@ -182,9 +182,9 @@ vita-analyze flamegraph sys.p2pf --speedscope sys.speedscope.json > samples.json
 
 Add `--elf APP.elf` for symbols and `--module NAME` if the recorded module
 name differs from the file stem. A loader ELF may cover only the loader.
-Keep guest PCs separate until you have the corresponding guest image and
-runtime map. Grouping every unmapped PC under the loader can reverse the
-diagnosis.
+For [mach-o-vita and soloader](guest-profiling.md), check the actual
+guest ranges before grouping PCs. An unmapped PC could also belong to a
+stub, another module or generated code.
 
 If you have an Occam PC sampling export with `HitCount` and function
 metadata, rank functions directly. This is a capture-wide ranking.
@@ -210,8 +210,8 @@ vita-analyze rzr-write samples.raw samples.rzr --mode pc-sample --pid "$PID" --n
 vita-analyze occam samples.rzr --summary --sqlite samples.db > capture.json
 ```
 
-Use the matching `--elf` and `--macho` images with `rzr-write` where the
-host loader and guest code occupy separate address ranges. Keep PC counts
+If the port loads a guest, [supply both images when writing the RZR](guest-profiling.md#record-and-map-pc-samples).
+Use `--macho` for Mach-O or repeat `--elf` for an Android shared library. Keep PC counts
 separate from scheduler bars. An aggregate hit count cannot identify
 which frame contained those hits.
 

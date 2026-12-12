@@ -1,11 +1,13 @@
 """Run the offline examples from the performance guides on synthetic captures."""
 
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import shlex
 import struct
+from string import Template
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,8 @@ import unittest
 from test_open_exporters import REPO_ROOT, _make_sample_occam_xml, occam, perf_data
 from test_gpu_trace import activity, counted, fixture, native_context, setup_group
 from test_pa import block
+from pc_samples import ASYNC
+from runtime_maps import bind_capture
 from rzlv import encoded_record
 
 
@@ -80,15 +84,82 @@ def gpu_input(path, *, full=True):
     path.write_bytes(fixture(config, entries))
 
 
+def arm_elf(kind, base, name):
+    """One executable PT_LOAD and one sized ARM function, without a cross compiler."""
+    labels = b'\0.text\0.symtab\0.strtab\0.shstrtab\0'
+    strings = b'\0' + name + b'\0'
+    symbols = bytes(16) + struct.pack('<IIIBBH', 1, base, 32, 0x12, 0, 1)
+    header = struct.pack('<16sHHIIIIIHHHHHH', b'\x7fELF\1\1\1', kind, 40, 1, base,
+                         52, 256, 0, 52, 32, 1, 40, 5, 4)
+    segment = struct.pack('<8I', 1, 96, base, base, 32, 32, 5, 4)
+    sections = [
+        (labels.index(b'.text'), 1, 6, base, 96, 32, 0, 0, 4, 0),
+        (labels.index(b'.symtab'), 2, 0, 0, 128, len(symbols), 3, 1, 4, 16),
+        (labels.index(b'.strtab'), 3, 0, 0, 160, len(strings), 0, 0, 1, 0),
+        (labels.index(b'.shstrtab'), 3, 0, 0, 160 + len(strings), len(labels), 0, 0, 1, 0),
+    ]
+    data = (header + segment).ljust(128, b'\0') + symbols + strings + labels
+    return data.ljust(256, b'\0') + bytes(40) + b''.join(struct.pack('<10I', *row) for row in sections)
+
+
+def arm_macho():
+    """Linked at 0x4000, executed at 0x2000 in the example."""
+    text = 0x4000
+    names = b'\0ios_guest\0'
+    symbol = struct.pack('<IBBHI', 1, 0x0f, 1, 0, text)
+    offset = 28 + 124 + 24
+    commands = (struct.pack('<II16s8I', 1, 124, b'__TEXT', text, 32, offset, 32, 5, 5, 1, 0)
+                + struct.pack('<16s16s9I', b'__text', b'__TEXT', text, 32, offset, 2, 0, 0, 0x80000000, 0, 0)
+                + struct.pack('<6I', 2, 24, offset + 32, 1, offset + 32 + len(symbol), len(names)))
+    header = struct.pack('<7I', 0xfeedface, 12, 9, 2, 2, len(commands), 0)
+    return header + commands + bytes(32) + symbol + names
+
+
+def guest_inputs(root, kind):
+    """The manifest deliberately contains just the loader, while both images have hits."""
+    pid, loader, guest = 0x10009, 0x81000000, 0x2000 if kind == 'macho' else 0x98002000
+    (root / 'loader.elf').write_bytes(arm_elf(2, loader, b'loader'))
+    filename = 'Game executable' if kind == 'macho' else 'libgame.so'
+    (root / filename).write_bytes(arm_macho() if kind == 'macho' else arm_elf(3, 0x2000, b'so_guest'))
+
+    def sample(pc):
+        frame = bytearray(16)
+        frame[0] = 3  # CoreSight source 1
+        for i, value in enumerate(ASYNC + struct.pack('<BIB', 8, pc | 1, 0x20), 1):
+            frame[i] = value
+            if i % 2 == 0:
+                frame[i] &= 0xfe
+                frame[15] |= (value & 1) << (i // 2)
+        return 0x1000, bytes(frame)
+
+    (root / 'pc.raw').write_bytes(block(0, [sample(loader), sample(guest + 16)]))
+    maps = root / 'pc-maps'
+    maps.mkdir()
+    text = bytes(32)
+    (maps / 'text.bin').write_bytes(text)
+    region = dict(module='loader', address=loader, bytes=len(text), file='text.bin',
+                  sha256=sha256(text).hexdigest())
+    with (root / 'pc.raw').open('rb') as stream:
+        bind_capture(maps, dict(pid=pid, executable=[region]), stream)
+    # Include a Thumb PC, the exclusive upper bound, another PID and an unavailable PC.
+    rows = [(loader, pid), (guest + 17, pid), (guest + 32, pid), (guest, pid + 1), (0xffffffff, pid)]
+    samples = b''.join(perf_data.P2PF_SAMPLE.pack(i * 1000, pc, 9, owner, i << 2, 0, 0, 0)
+                       for i, (pc, owner) in enumerate(rows))
+    (root / 'sys.p2pf').write_bytes(struct.pack('<4sIIII12x', b'P2PF', 1, 1000, 1, 0)
+                                    + encoded_record(b'SMPL', samples) + encoded_record(b'END ', bytes(4)))
+    return dict(PID=hex(pid), LOADER='loader.elf', LOADER_TEXT=hex(loader),
+                GUEST=filename, GUEST_TEXT=hex(guest), GUEST_FORMAT=kind)
+
+
 class PerformanceDocsTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def python(self, code, *args, success=True):
+    def python(self, code, *args, success=True, env=None):
         proc = subprocess.run([sys.executable, '-B', '-c', code, *args], cwd=self.root,
-                              env=dict(os.environ, TOOLS=str(REPO_ROOT), PYTHONPATH=str(REPO_ROOT)),
+                              env=dict(os.environ, TOOLS=str(REPO_ROOT), PYTHONPATH=str(REPO_ROOT), **(env or {})),
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode == 0, success, (args, proc.stderr))
         return proc
@@ -97,7 +168,8 @@ class PerformanceDocsTests(unittest.TestCase):
         # Exercise the installed command's dispatcher without a shell or PATH dependency.
         command, *args = shlex.split(line)
         self.assertEqual(command, 'vita-analyze')
-        self.assertIn(args[0], ('occam', 'cpu-trace', 'pmu', 'waits', 'flamegraph', 'rzlv'))
+        self.assertIn(args[0], ('occam', 'cpu-trace', 'pmu', 'waits', 'flamegraph', 'rzlv',
+                                'rzr-write', 'rzr', 'pc-samples'))
         output = None
         if '>' in args:
             self.assertEqual(args[-2], '>')
@@ -116,7 +188,8 @@ class PerformanceDocsTests(unittest.TestCase):
     def test_devkit_pipeline_options_without_opening_usb(self):
         # Only ask for help. Never run the live capture pipeline in CI.
         pipeline, = snippets('performance-cookbook.md', 'bash')
-        for line in pipeline.splitlines():
+        sampling, pft = snippets('guest-profiling.md', 'bash')
+        for line in (pipeline + sampling + pft).replace('\\\n', ' ').splitlines():
             binary, verb, *args = shlex.split(line)
             entry = {'vita-devkit': 'main', 'vita-analyze': 'main_analyze'}[binary]
             help_text = self.python(f'from vita_devkit_tools.cli import {entry}; {entry}()',
@@ -124,6 +197,48 @@ class PerformanceDocsTests(unittest.TestCase):
             for option in args:
                 if option.startswith('--'):
                     self.assertIn(option, help_text, line)
+
+    def check_guest(self, kind, *, omit=False, wrong_base=False):
+        variables = guest_inputs(self.root, kind)
+        macho, elf, verify = snippets('guest-profiling.md', 'sh')
+        writer = macho if kind == 'macho' else elf
+        if omit:
+            writer = writer.rsplit(' --macho ' if kind == 'macho' else ' --elf ', 1)[0]
+        if wrong_base:
+            variables['GUEST_TEXT'] = '0x98000000'  # load bias, missing the executable's 0x2000
+        self.command(Template(writer.replace('\\\n', ' ')).substitute(variables))
+        for line in verify.splitlines():
+            self.command(line)
+        audit, p2pf = snippets('guest-profiling.md', 'python')
+        result = json.loads(self.python(audit).stdout)
+        self.assertEqual(result['ambiguous'], 0)
+        mapped = not (omit or wrong_base)
+        self.assertEqual(result['unmapped'], int(not mapped))
+        self.assertEqual({row['name']: row['hits'] for row in result['images']},
+                         {'loader.elf': 1} if omit else {'loader.elf': 1, variables['GUEST']: int(mapped)})
+        ranking = self.read('ranked.json')['function_ranking']
+        self.assertEqual(ranking['total_sample_hits'], 2)
+        expected = {'loader': (0x81000000, 1)}
+        if mapped:
+            expected['ios_guest' if kind == 'macho' else 'so_guest'] = (int(variables['GUEST_TEXT'], 0), 1)
+        self.assertEqual({f['FunctionName']: (f['FunctionAddress'], f['HitCount'])
+                          for f in ranking['functions']}, expected)
+        counts = json.loads(self.python(p2pf, env=variables).stdout)
+        self.assertEqual((counts['valid_pid_samples'], counts['guest_range_samples']), (3, int(not wrong_base)))
+        if not wrong_base:
+            self.assertEqual(counts['top'][0]['pc'], hex(int(variables['GUEST_TEXT'], 0) + 16))
+
+    def test_macho_guest_runbook(self):
+        self.check_guest('macho')
+
+    def test_shared_elf_guest_runbook(self):
+        self.check_guest('elf')
+
+    def test_loader_only_archive_can_silently_omit_guest_symbols(self):
+        self.check_guest('macho', omit=True)
+
+    def test_shared_library_load_bias_is_not_its_text_base(self):
+        self.check_guest('elf', wrong_base=True)
 
     def test_cookbook_and_reader_examples(self):
         cpu_inputs(self.root)

@@ -19,6 +19,7 @@
 
 | Symptom or decision | First comparison |
 |---|---|
+| A mach-o-vita or soloader report shows only the loader or unknown PCs | [Map the guest and check hit coverage](guest-profiling.md) before treating the ranking as representative. |
 | Steady FPS, uneven motion or sluggish controls | [Compare game time, flip intervals and input age](performance-cookbook.md#check-motion-and-input-latency) on the same camera move. |
 | A rare hitch hidden by averages | [Trace one slow packet](performance-cookbook.md#catch-a-first-use-stall) from the request through first use. Compare a repeat visit and a low-logging control. |
 | Network, audio or display delays after moving work | [Observe core 3](performance-cookbook.md#check-system-core-contention) and retest the affected service with the original thread layout. |
@@ -34,6 +35,12 @@ In a checkout with `uv sync`, prefix them with `uv run`. Use
 for one reader's options and `vita-devkit list` for live tools.
 
 ## CPU and waits
+
+**Multiple images.** For a manually loaded guest, keep the loader's
+`--elf` and add [`--macho FILE=TEXT_BASE`](guest-profiling.md#mach-o-vita)
+or [a second `--elf FILE=TEXT_BASE`](guest-profiling.md#android-so-loaders)
+to `vita-analyze rzr-write`. Use the execution address for each image.
+For `.p2pf`, see [guest attribution and limits](guest-profiling.md#psp2prof-and-dtrace).
 
 For whole-system sampling, launch `PSP2PROF0` once per boot and use the
 [session's host directory](../AGENTS.md#5-profile-the-cpu). The basic request
