@@ -89,6 +89,8 @@ class MockHostServer:
         self.exit_code = exit_code
         self.launch_ok = launch_ok
         self.spawn_ok = spawn_ok
+        self.launch_payloads: list[list] = []
+        self.promoter_log_text: str | None = None
         self.ops: dict[str, dict] = {}
         self.subscribers: list = []
         self.sock_path = Path(tempfile.gettempdir()) / f'vpk-test-{os.getpid()}-{id(self) & 0xffff:04x}.sock'
@@ -145,6 +147,7 @@ class MockHostServer:
                 op = payload[1]
                 token = f'op-{len(self.ops) + 1}'
                 if op == 'launch':
+                    self.launch_payloads.append(payload)
                     # Verify staged files are actually present when LOADP launches promoter.bin.
                     self.staged_snapshot = {
                         'promoter': (self.root / 'promoter.bin').is_file(),
@@ -152,6 +155,8 @@ class MockHostServer:
                         'sfo': (self.root / 'package' / 'sce_sys' / 'param.sfo').is_file(),
                         'head': (self.root / 'package' / 'sce_sys' / 'package' / 'head.bin').is_file(),
                     }
+                    if self.promoter_log_text is not None:
+                        (self.root / 'promoter.log').write_text(self.promoter_log_text, encoding='utf-8')
                     if self.launch_ok:
                         self.ops[token] = {'id': token, 'done': True, 'success': True, 'pid': 0x52001}
                         threading.Thread(target=self._run_promoter_events, daemon=True).start()
@@ -345,6 +350,234 @@ class VpkPromoterTests(unittest.TestCase):
                 self.assertEqual(result['exit_code'], 0)
             finally:
                 mock_quiet.close()
+
+            # Console-less failure reads host0:/promoter.log fallback for status codes and error hint.
+            mock_log = MockHostServer(orig_host0, promoter_lines=[], exit_code=1)
+            mock_log.promoter_log_text = (
+                '[vpk-promoter] copying package: host0:/package -> ux0:data/vpk-promoter-package\n'
+                '[vpk-promoter] copy: 0x80010002 (0 files)\n'
+                '[vpk-promoter] finished\n'
+            )
+            try:
+                result = vpk_promote.promote_on_socket(mock_log.sock_path, vpk, promoter=promoter)
+                self.assertFalse(result['success'])
+                self.assertEqual(result['copy_result'], 0x80010002)
+                self.assertIn('missing or empty', result['error'])
+            finally:
+                mock_log.close()
+
+    def test_promote_on_socket_via_rdrfp_uploads_tree_and_replaces_stale_target(self):
+        import errno as _errno
+        import stat as _stat
+        import app_data
+        import deci4p_client
+
+        class FakeRdrfpPipe:
+            """In-memory RDRFP responder backed by a real temporary directory."""
+
+            def __init__(self, ux0_root: Path):
+                self.ux0_root = ux0_root
+                self.timeout = 5.0
+                self.replies: list[bytes] = []
+                self.files: dict[int, tuple[Path, bytearray]] = {}
+                self.dirs: dict[int, tuple[Path, list[Path] | None]] = {}
+                self.next_handle = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def _resolve(self, vita_path: str) -> Path:
+                drive, _, rest = vita_path.partition(':')
+                assert drive == 'ux0', f'unexpected drive in {vita_path!r}'
+                parts = [p for p in rest.split('/') if p]
+                return self.ux0_root.joinpath(*parts)
+
+            @staticmethod
+            def _decode_str(data: bytes, offset: int) -> tuple[str, int]:
+                length, = struct.unpack_from('<I', data, offset)
+                raw = data[offset + 4:offset + 4 + length]
+                return raw.rstrip(b'\0').decode('utf-8'), offset + 4 + ((length + 3) & ~3)
+
+            @staticmethod
+            def _stat_blob(path: Path) -> bytes:
+                st = path.stat()
+                mode = _stat.S_IFDIR | 0o777 if path.is_dir() else _stat.S_IFREG | 0o666
+                return app_data.FILE_STAT.pack(mode, 0, 0, 0 if path.is_dir() else st.st_size, 0, 0, 0)
+
+            def _reply(self, opcode: int, tag: int, result: int = 0, body: bytes = b'') -> None:
+                self.replies.append(struct.pack('<III', opcode + 1, tag, result) + body)
+
+            def send(self, packet: bytes) -> None:
+                opcode, tag = struct.unpack_from('<II', packet)
+                body = packet[8:]
+                if opcode == app_data.OPTIONS:
+                    opt = struct.pack('<III', app_data.FS_OPT_MAX_CONCURRENT, 4, 1)
+                    self._reply(opcode, tag, 0, struct.pack('<I', 1) + opt)
+                elif opcode == app_data.MKDIR:
+                    path_text, _ = self._decode_str(body, 4)
+                    target = self._resolve(path_text)
+                    if target.exists():
+                        self._reply(opcode, tag, app_data.RDRFP + _errno.EEXIST)
+                    else:
+                        target.mkdir()
+                        self._reply(opcode, tag, 0)
+                elif opcode == app_data.OPENDIR:
+                    path_text, _ = self._decode_str(body, 0)
+                    target = self._resolve(path_text)
+                    if not target.exists():
+                        self._reply(opcode, tag, app_data.RDRFP + _errno.ENOENT)
+                    elif not target.is_dir():
+                        self._reply(opcode, tag, app_data.RDRFP + _errno.ENOTDIR)
+                    else:
+                        handle = self.next_handle
+                        self.next_handle += 1
+                        self.dirs[handle] = (target, sorted(target.iterdir()))
+                        self._reply(opcode, tag, 0, struct.pack('<I', handle))
+                elif opcode == app_data.READDIR:
+                    handle, _, _ = struct.unpack_from('<III', body)
+                    target, pending = self.dirs[handle]
+                    if not pending:
+                        payload = struct.pack('<I', 0) + self._stat_blob(target) + struct.pack('<II', 0, 0)
+                        self._reply(opcode, tag, 0, payload)
+                    else:
+                        rows = bytearray()
+                        for entry in pending:
+                            raw_name = entry.name.encode('utf-8') + b'\0'
+                            row = self._stat_blob(entry) + struct.pack('<I', len(raw_name)) + raw_name
+                            rows.extend(row.ljust((len(row) + 7) & ~7, b'\0'))
+                        self.dirs[handle] = (target, [])
+                        payload = (struct.pack('<I', 0) + self._stat_blob(target)
+                                   + struct.pack('<II', len(pending), len(rows)) + bytes(rows))
+                        self._reply(opcode, tag, 0, payload)
+                elif opcode == app_data.CLOSEDIR:
+                    handle, = struct.unpack_from('<I', body)
+                    self.dirs.pop(handle)
+                    self._reply(opcode, tag, 0)
+                elif opcode == app_data.UNLINK:
+                    path_text, _ = self._decode_str(body, 0)
+                    target = self._resolve(path_text)
+                    if not target.exists():
+                        self._reply(opcode, tag, app_data.RDRFP + _errno.ENOENT)
+                    else:
+                        target.unlink()
+                        self._reply(opcode, tag, 0)
+                elif opcode == app_data.RMDIR:
+                    path_text, _ = self._decode_str(body, 0)
+                    target = self._resolve(path_text)
+                    target.rmdir()
+                    self._reply(opcode, tag, 0)
+                elif opcode == app_data.OPEN:
+                    flags, _mode = struct.unpack_from('<II', body)
+                    path_text, _ = self._decode_str(body, 8)
+                    target = self._resolve(path_text)
+                    if (flags & app_data.EXCLUSIVE) and target.exists():
+                        self._reply(opcode, tag, app_data.RDRFP + _errno.EEXIST)
+                    else:
+                        target.write_bytes(b'')
+                        handle = self.next_handle
+                        self.next_handle += 1
+                        self.files[handle] = (target, bytearray())
+                        self._reply(opcode, tag, 0, struct.pack('<I', handle) + self._stat_blob(target))
+                elif opcode == app_data.WRITE:
+                    handle, _flags, offset, length = struct.unpack_from('<IIQI', body)
+                    chunk = body[20:20 + length]
+                    target, buf = self.files[handle]
+                    if len(buf) < offset + len(chunk):
+                        buf.extend(b'\0' * (offset + len(chunk) - len(buf)))
+                    buf[offset:offset + len(chunk)] = chunk
+                    self._reply(opcode, tag, 0, struct.pack('<I', len(chunk)))
+                elif opcode == app_data.CLOSE:
+                    handle, = struct.unpack_from('<I', body)
+                    target, buf = self.files.pop(handle)
+                    target.write_bytes(bytes(buf))
+                    self._reply(opcode, tag, 0)
+                else:
+                    raise AssertionError(f'unexpected RDRFP opcode {opcode:#x}')
+
+            def receive(self, _deadline: float) -> bytes:
+                return self.replies.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig_host0 = root / 'orig_host0'
+            orig_host0.mkdir()
+            ux0_root = root / 'ux0'
+            vpk = make_vpk(root / 'rdrfp.vpk', 'RDRF00001', extra_files={'assets/data.bin': b'HELLO_VITA'})
+            promoter = root / 'promoter.bin'
+            promoter.write_bytes(b'SCE\0promoter')
+
+            for case_name, setup_stale in (
+                ('stale_dir', lambda pkg: (pkg.mkdir(parents=True), (pkg / 'old.txt').write_bytes(b'stale'))),
+                ('stale_file', lambda pkg: (pkg.parent.mkdir(parents=True, exist_ok=True), pkg.write_bytes(b'file'))),
+            ):
+                with self.subTest(case=case_name):
+                    ux0_case = ux0_root / case_name
+                    pkg_dest = ux0_case / 'data' / 'vpk-promoter-package'
+                    setup_stale(pkg_dest)
+                    mock = MockHostServer(
+                        orig_host0,
+                        promoter_lines=[
+                            '[vpk-promoter] using package: ux0:data/vpk-promoter-package',
+                            '[vpk-promoter] promote: 0x00000000',
+                            '[vpk-promoter] result query: 0x00000000 operation: 0x00000000',
+                            '[vpk-promoter] finished',
+                        ],
+                        exit_code=0,
+                    )
+                    try:
+                        with patch.object(deci4p_client, 'Pipe', return_value=FakeRdrfpPipe(ux0_case)):
+                            result = vpk_promote.promote_on_socket(
+                                mock.sock_path, vpk, promoter=promoter, via_rdrfp=True
+                            )
+                        self.assertTrue(result['success'], result)
+                        self.assertEqual(mock.launch_payloads,
+                                         [[None, 'launch', 'host0:/promoter.bin', 'ux0:data/vpk-promoter-package']])
+                        self.assertFalse((pkg_dest / 'old.txt').exists())
+                        self.assertEqual((pkg_dest / 'assets' / 'data.bin').read_bytes(), b'HELLO_VITA')
+                        self.assertEqual((pkg_dest / 'eboot.bin').read_bytes(), b'SCE\0' + bytes(60))
+                        self.assertEqual((pkg_dest / 'sce_sys' / 'package' / 'head.bin').read_bytes(),
+                                         stage.build_head_bin('RDRF00001'))
+                    finally:
+                        mock.close()
+
+    def test_find_or_build_promoter_invalidates_stale_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'cache'
+            cache.mkdir()
+            stale_bin = cache / 'promoter.bin'
+            stale_bin.write_bytes(b'OLD_BINARY')
+            src_dir = root / 'src'
+            src_dir.mkdir()
+            (src_dir / 'main.c').write_text('int main(void) { return 0; }\n', encoding='utf-8')
+            (src_dir / 'CMakeLists.txt').write_text('project(p)\n', encoding='utf-8')
+
+            builds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                builds.append(cmd)
+                if '--build' in cmd:
+                    build_dir = Path(cmd[cmd.index('--build') + 1])
+                    (build_dir / 'promoter.bin').write_bytes(b'NEW_BINARY')
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            with patch.object(vpk_promote, 'promoter_cache_dir', return_value=cache), \
+                 patch.object(vpk_promote, 'PROMOTER_SRC_DIR', src_dir), \
+                 patch.object(vpk_promote, 'vitasdk_root', return_value=root / 'sdk'), \
+                 patch.object(vpk_promote.shutil, 'which', return_value='/usr/bin/cmake'), \
+                 patch.object(vpk_promote.subprocess, 'run', side_effect=fake_run), \
+                 patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('VITA_VPK_PROMOTER', None)
+                rebuilt = vpk_promote.find_or_build_promoter()
+                self.assertEqual(rebuilt.read_bytes(), b'NEW_BINARY')
+                self.assertEqual(len(builds), 2)
+                # Second call reuses the freshly stamped cache without rebuilding.
+                reused = vpk_promote.find_or_build_promoter()
+                self.assertEqual(reused, rebuilt)
+                self.assertEqual(len(builds), 2)
 
     def test_cli_stage_only_and_dispatcher_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:

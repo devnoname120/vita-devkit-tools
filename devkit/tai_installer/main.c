@@ -9,6 +9,33 @@
 #define SCE_ERR_ENOENT ((int)0x80010002u)
 #define SCE_ERR_EEXIST ((int)0x80010011u)
 
+static char g_copy_buffer[16384];
+
+/* VitaOS LOADP puts the executable path first in argp, while VitaSDK's crt0
+ * hardcodes argv[0] = "" and places argp strings into argv[1..]. Skip that
+ * runtime executable slot (and any -titleid pair) before reading user args. */
+static int first_user_arg(int argc, char *argv[])
+{
+    int first = argc > 0 ? 1 : 0;
+    if (argc > first && (!argv[0] || argv[0][0] == '\0'))
+        ++first;
+    if (argc - first >= 2 && argv[first] && strcmp(argv[first], "-titleid") == 0)
+        first += 2;
+    return first;
+}
+
+static void write_status_file(int result)
+{
+    SceUID fd = sceIoOpen("host0:/tai_status.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0)
+        return;
+    char text[32];
+    int len = snprintf(text, sizeof(text), "0x%08X\n", (unsigned)result);
+    if (len > 0 && len < (int)sizeof(text))
+        sceIoWrite(fd, text, (SceSize)len);
+    sceIoClose(fd);
+}
+
 static int copy_file_raw(const char *source, const char *destination)
 {
     SceUID input = sceIoOpen(source, SCE_O_RDONLY, 0);
@@ -20,13 +47,12 @@ static int copy_file_raw(const char *source, const char *destination)
         return output;
     }
 
-    char buffer[8192];
     int read_res = 0;
     int write_err = 0;
-    while ((read_res = sceIoRead(input, buffer, sizeof(buffer))) > 0) {
+    while ((read_res = sceIoRead(input, g_copy_buffer, sizeof(g_copy_buffer))) > 0) {
         int written = 0;
         while (written < read_res) {
-            int count = sceIoWrite(output, buffer + written, read_res - written);
+            int count = sceIoWrite(output, g_copy_buffer + written, read_res - written);
             if (count <= 0) {
                 write_err = count < 0 ? count : -1;
                 break;
@@ -171,17 +197,21 @@ static int apply_manifest(const char *manifest_path)
 
 int main(int argc, char *argv[])
 {
+    int first = first_user_arg(argc, argv);
+    int rem = argc - first;
     int result = -1;
-    if (argc >= 4 && strcmp(argv[1], "read") == 0) {
-        result = copy_file_raw(argv[2], argv[3]);
-        sceClibPrintf("[tai-installer] read %s -> %s: 0x%08X\n", argv[2], argv[3], (unsigned)result);
-    } else if (argc >= 3 && strcmp(argv[1], "apply") == 0) {
-        result = apply_manifest(argv[2]);
+    if (rem >= 3 && argv[first] && strcmp(argv[first], "read") == 0) {
+        result = copy_file_raw(argv[first + 1], argv[first + 2]);
+        sceClibPrintf("[tai-installer] read %s -> %s: 0x%08X\n",
+                      argv[first + 1], argv[first + 2], (unsigned)result);
+    } else if (rem >= 2 && argv[first] && strcmp(argv[first], "apply") == 0) {
+        result = apply_manifest(argv[first + 1]);
     } else {
         sceClibPrintf("[tai-installer] usage: read SRC DST | apply MANIFEST\n");
         result = -1;
     }
 
+    write_status_file(result);
     sceClibPrintf("[tai-installer] done: 0x%08X\n", (unsigned)result);
     sceKernelExitProcess(result < 0 ? 1 : 0);
     return result < 0 ? 1 : 0;

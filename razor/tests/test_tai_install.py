@@ -1,11 +1,16 @@
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'devkit'))
 
+from host_compat import local_socket
 import tai_install as ti
 
 
@@ -203,6 +208,166 @@ class TaiSocketWorkflowTests(unittest.TestCase):
             self.assertTrue(res['config_changed'])
             # Missing config.txt should NOT schedule a backup copy of a nonexistent file.
             self.assertFalse(any(op[0] == 'COPY' and op[2].endswith('.bak') for op in res['operations']))
+
+    def test_execute_on_socket_real_run_operation_and_consoleless_status_file(self):
+        """Exercise real _run_helper -> run_operation over a loopback control socket."""
+        class MockTaiHost:
+            def __init__(self, initial_root: Path, *, on_launch):
+                self.root = initial_root
+                self.root_history: list[str] = []
+                self.launch_payloads: list[list] = []
+                self.on_launch = on_launch
+                self.ops: dict[str, dict] = {}
+                self.subscribers: list = []
+                self.sock_path = Path(tempfile.gettempdir()) / f'tai-test-{os.getpid()}-{id(self) & 0xffff:04x}.sock'
+                if self.sock_path.exists():
+                    self.sock_path.unlink()
+                self.server = local_socket()
+                self.server.bind(str(self.sock_path))
+                self.server.listen(16)
+                self.server.settimeout(0.2)
+                self.stop_event = threading.Event()
+                self.thread = threading.Thread(target=self._serve, daemon=True)
+                self.thread.start()
+
+            def emit_run(self, event: dict) -> None:
+                payload = (json.dumps(event) + '\n').encode('utf-8')
+                for sub in list(self.subscribers):
+                    try:
+                        sub.sendall(payload)
+                    except OSError:
+                        pass
+
+            def _serve(self) -> None:
+                while not self.stop_event.is_set():
+                    try:
+                        conn, _ = self.server.accept()
+                    except OSError:
+                        continue
+                    threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+            def _handle(self, conn) -> None:
+                try:
+                    data = b''
+                    while b'\n' not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        data += chunk
+                    line = data.split(b'\n', 1)[0].decode('utf-8').strip()
+                    if line == 'events run':
+                        conn.sendall(b'ok events run\n')
+                        self.subscribers.append(conn)
+                        self.stop_event.wait(10)
+                        return
+                    if line == 'file-serving-root':
+                        conn.sendall(f'ok {self.root}\n'.encode('utf-8'))
+                    elif line.startswith('file-serving-root '):
+                        new_root = line.split(' ', 1)[1].strip()
+                        self.root = Path(new_root)
+                        self.root_history.append(new_root)
+                        conn.sendall(f'ok {self.root}\n'.encode('utf-8'))
+                    elif line.startswith('target-submit '):
+                        payload = json.loads(line.split(' ', 1)[1])
+                        self.launch_payloads.append(payload)
+                        token = f'op-{len(self.ops) + 1}'
+                        self.ops[token] = {'id': token, 'done': True, 'success': True, 'pid': 0x71001}
+                        threading.Thread(target=self.on_launch, args=(self, payload), daemon=True).start()
+                        conn.sendall(f'ok {token}\n'.encode('utf-8'))
+                    elif line.startswith('title-operation-status '):
+                        token = line.split(' ', 1)[1].strip()
+                        conn.sendall(f'ok {json.dumps(self.ops[token])}\n'.encode('utf-8'))
+                    else:
+                        conn.sendall(b'error unsupported\n')
+                finally:
+                    if conn not in self.subscribers:
+                        conn.close()
+
+            def close(self) -> None:
+                self.stop_event.set()
+                for sub in list(self.subscribers):
+                    try:
+                        sub.close()
+                    except OSError:
+                        pass
+                self.server.close()
+                self.thread.join(timeout=2)
+                if self.sock_path.exists():
+                    self.sock_path.unlink()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            helper = tmp / 'tai_installer.bin'
+            helper.write_bytes(b'SCE\0helper')
+            orig_root = tmp / 'orig_host0'
+            orig_root.mkdir()
+
+            # 1) Normal show with console output
+            def on_show_console(host: MockTaiHost, _payload: list) -> None:
+                (host.root / 'config.orig.txt').write_text('*KERNEL\nur0:tai/deci4p_unlock.skprx\n', encoding='utf-8')
+                host.emit_run({'kind': 'console_output', 'port': 0, 'pid': 0x71001,
+                               'text': '[tai-installer] done: 0x00000000\n'})
+                host.emit_run({'kind': 'process_exit', 'pid': 0x71001, 'exit_code': 0})
+
+            host = MockTaiHost(orig_root, on_launch=on_show_console)
+            try:
+                res = ti.execute_on_socket(host.sock_path, action='show', helper=helper)
+                self.assertEqual(host.launch_payloads, [[
+                    None, 'launch', 'host0:/tai_installer.bin',
+                    'read', 'ur0:tai/config.txt', 'host0:/config.orig.txt',
+                ]])
+                self.assertTrue(res['exists'])
+                self.assertIn('deci4p_unlock.skprx', res['content'])
+                self.assertEqual(Path(host.root_history[-1]).resolve(), orig_root.resolve())
+            finally:
+                host.close()
+
+            # 2) Console-less ENOENT resolved via host0:/tai_status.txt
+            def on_show_enoent(host: MockTaiHost, _payload: list) -> None:
+                (host.root / 'tai_status.txt').write_text('0x80010002\n', encoding='utf-8')
+                host.emit_run({'kind': 'process_exit', 'pid': 0x71001, 'exit_code': 1})
+
+            host_enoent = MockTaiHost(orig_root, on_launch=on_show_enoent)
+            try:
+                res = ti.execute_on_socket(host_enoent.sock_path, action='show', helper=helper)
+                self.assertFalse(res['exists'])
+                self.assertEqual(res['content'], '')
+            finally:
+                host_enoent.close()
+
+    def test_find_or_build_helper_invalidates_stale_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'cache'
+            cache.mkdir()
+            (cache / 'tai_installer.bin').write_bytes(b'OLD_HELPER')
+            src_dir = root / 'src'
+            src_dir.mkdir()
+            (src_dir / 'main.c').write_text('int main(void) { return 0; }\n', encoding='utf-8')
+            (src_dir / 'CMakeLists.txt').write_text('project(h)\n', encoding='utf-8')
+
+            builds: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                builds.append(cmd)
+                if '--build' in cmd:
+                    build_dir = Path(cmd[cmd.index('--build') + 1])
+                    build_dir.mkdir(parents=True, exist_ok=True)
+                    (build_dir / 'tai_installer.bin').write_bytes(b'NEW_HELPER')
+                return subprocess.CompletedProcess(cmd, 0, '', '')
+
+            with patch.object(ti, 'promoter_cache_dir', return_value=cache), \
+                 patch.object(ti, 'HELPER_SRC_DIR', src_dir), \
+                 patch.object(ti, 'vitasdk_root', return_value=root / 'sdk'), \
+                 patch.object(ti.shutil, 'which', return_value='/usr/bin/cmake'), \
+                 patch.object(ti.subprocess, 'run', side_effect=fake_run):
+                os.environ.pop('VITA_TAI_INSTALLER', None)
+                rebuilt = ti.find_or_build_helper()
+                self.assertEqual(rebuilt.read_bytes(), b'NEW_HELPER')
+                self.assertEqual(len(builds), 2)
+                reused = ti.find_or_build_helper()
+                self.assertEqual(reused, rebuilt)
+                self.assertEqual(len(builds), 2)
 
 
 if __name__ == '__main__':

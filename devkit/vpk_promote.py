@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import suppress
+import hashlib
 import json
 import math
 import os
@@ -39,12 +40,47 @@ from title_lifecycle import command, run_operation  # noqa: E402
 
 PROMOTER_HEX_RE = re.compile(r'0x([0-9a-fA-F]+)')
 PROMOTER_ERROR_HINTS = {
+    0x80010002: 'source package directory was missing or empty',
+    0x80010014: 'package path is not a directory (ENOTDIR)',
     0x8010111c: 'missing or rejected sce_sys/package/head.bin',
     0x80871003: 'invalid package header (head.bin rejected by SceNpDrm/ScePromoterUtil)',
     0x80101144: 'invalid or malformed sce_sys/param.sfo',
     0x8001001c: 'insufficient free space on ux0:',
     0x80101105: 'SceShell promoter is busy or not yet booted (wait longer after power-on)',
 }
+
+
+def _source_fingerprint(src_dir: Path, names: tuple[str, ...] = ('main.c', 'CMakeLists.txt')) -> str | None:
+    """Compute a SHA-256 fingerprint of helper C sources for binary cache invalidation."""
+    digest = hashlib.sha256()
+    found = False
+    for name in names:
+        path = src_dir / name
+        if path.is_file():
+            found = True
+            digest.update(name.encode('utf-8'))
+            digest.update(b'\0')
+            digest.update(path.read_bytes())
+            digest.update(b'\0')
+    return digest.hexdigest() if found else None
+
+
+def _binary_is_fresh(candidate: Path, src_dir: Path, *, stamp_file: Path | None = None,
+                     names: tuple[str, ...] = ('main.c', 'CMakeLists.txt')) -> bool:
+    """Return True if candidate matches current sources (or no source check applies)."""
+    expected = _source_fingerprint(src_dir, names)
+    if expected is None:
+        return True
+    if stamp_file is not None:
+        if not stamp_file.is_file():
+            return False
+        return stamp_file.read_text(encoding='utf-8', errors='replace').strip() == expected
+    try:
+        bin_mtime = candidate.stat().st_mtime
+        src_mtimes = [(src_dir / name).stat().st_mtime for name in names if (src_dir / name).is_file()]
+    except OSError:
+        return True
+    return not src_mtimes or bin_mtime >= max(src_mtimes)
 
 
 def promoter_cache_dir() -> Path:
@@ -82,42 +118,56 @@ def find_or_build_promoter(explicit: Path | None = None, *, auto_build: bool = T
             return resolved
 
     cache_dir = promoter_cache_dir()
-    search_paths = (
-        PROMOTER_SRC_DIR / 'build' / 'promoter.bin',
-        PROMOTER_SRC_DIR / 'promoter.bin',
-        cache_dir / 'promoter.bin',
-    )
-    for candidate in search_paths:
-        if candidate.is_file():
-            return candidate.resolve()
+    cached = cache_dir / 'promoter.bin'
+    cached_stamp = cache_dir / 'promoter.bin.src-sha256'
+    sdk = vitasdk_root() if auto_build else None
+    cmake = shutil.which('cmake') if auto_build else None
+    can_build = bool(auto_build and sdk is not None and cmake is not None
+                     and (PROMOTER_SRC_DIR / 'CMakeLists.txt').is_file())
 
-    if auto_build:
-        sdk = vitasdk_root()
-        cmake = shutil.which('cmake')
-        if sdk is not None and cmake is not None and (PROMOTER_SRC_DIR / 'CMakeLists.txt').is_file():
-            build_dir = cache_dir / 'vpk-promoter-build'
-            build_dir.mkdir(parents=True, exist_ok=True)
-            env = dict(os.environ, VITASDK=str(sdk))
-            cfg = subprocess.run(
-                [cmake, '-S', str(PROMOTER_SRC_DIR), '-B', str(build_dir)],
-                env=env, capture_output=True, text=True,
+    search_paths = (
+        (PROMOTER_SRC_DIR / 'build' / 'promoter.bin', None),
+        (PROMOTER_SRC_DIR / 'promoter.bin', None),
+        (cached, cached_stamp),
+    )
+    stale_fallback: Path | None = None
+    for candidate, stamp in search_paths:
+        if not candidate.is_file():
+            continue
+        if not can_build or _binary_is_fresh(candidate, PROMOTER_SRC_DIR, stamp_file=stamp):
+            return candidate.resolve()
+        if stale_fallback is None:
+            stale_fallback = candidate.resolve()
+
+    if can_build:
+        assert sdk is not None and cmake is not None
+        build_dir = cache_dir / 'vpk-promoter-build'
+        build_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, VITASDK=str(sdk))
+        cfg = subprocess.run(
+            [cmake, '-S', str(PROMOTER_SRC_DIR), '-B', str(build_dir)],
+            env=env, capture_output=True, text=True,
+        )
+        if cfg.returncode != 0:
+            raise RuntimeError(
+                f'Failed to configure vpk_promoter with CMake/VitaSDK:\n{cfg.stderr or cfg.stdout}'
             )
-            if cfg.returncode != 0:
-                raise RuntimeError(
-                    f'Failed to configure vpk_promoter with CMake/VitaSDK:\n{cfg.stderr or cfg.stdout}'
-                )
-            bld = subprocess.run(
-                [cmake, '--build', str(build_dir)],
-                env=env, capture_output=True, text=True,
+        bld = subprocess.run(
+            [cmake, '--build', str(build_dir)],
+            env=env, capture_output=True, text=True,
+        )
+        built = build_dir / 'promoter.bin'
+        if bld.returncode != 0 or not built.is_file():
+            raise RuntimeError(
+                f'Failed to build promoter.bin with VitaSDK:\n{bld.stderr or bld.stdout}'
             )
-            built = build_dir / 'promoter.bin'
-            if bld.returncode != 0 or not built.is_file():
-                raise RuntimeError(
-                    f'Failed to build promoter.bin with VitaSDK:\n{bld.stderr or bld.stdout}'
-                )
-            cached = cache_dir / 'promoter.bin'
-            shutil.copy2(built, cached)
-            return cached.resolve()
+        shutil.copy2(built, cached)
+        if fingerprint := _source_fingerprint(PROMOTER_SRC_DIR):
+            cached_stamp.write_text(fingerprint + '\n', encoding='utf-8')
+        return cached.resolve()
+
+    if stale_fallback is not None:
+        return stale_fallback
 
     raise FileNotFoundError(
         'Could not locate promoter.bin (and VitaSDK/cmake were not found to auto-build it). '
@@ -297,7 +347,7 @@ def promote_on_socket(
         try:
             launch_args: list[str] = ['host0:/promoter.bin']
             if via_rdrfp:
-                from app_data import AppData, RDRFP, RdrfpError
+                from app_data import AppData, RDRFP, RdrfpError, remove_files, upload_file
                 from deci4p_client import Pipe
 
                 rdrfp_target = 'ux0:data/vpk-promoter-package'
@@ -306,8 +356,11 @@ def promote_on_socket(
                     app = AppData(pipe)
                     with suppress(RdrfpError):
                         app.mkdir('ux0:data')
-                    with suppress(RdrfpError):
-                        app.rm(rdrfp_target, recursive=True)
+                    try:
+                        remove_files(app, rdrfp_target, recursive=True)
+                    except RdrfpError:
+                        with suppress(RdrfpError):
+                            app.unlink(rdrfp_target)
                     app.mkdir(rdrfp_target)
                     for item in sorted(pkg_dir.rglob('*')):
                         rel = item.relative_to(pkg_dir).as_posix()
@@ -316,7 +369,7 @@ def promote_on_socket(
                             with suppress(RdrfpError):
                                 app.mkdir(remote)
                         else:
-                            app.put(item, remote, replace=True)
+                            upload_file(app, item, remote, False)
                 launch_args.append(rdrfp_target)
 
             with subscribe(socket_path, 'run', min(10.0, timeout)) as events_sock:
@@ -336,6 +389,14 @@ def promote_on_socket(
                     }
                 promoter_pid = int(launch['pid'])
                 outcome = _wait_for_promoter_events(events_sock, promoter_pid, timeout, on_message=on_message)
+                if not outcome['messages']:
+                    log_file = staging / 'promoter.log'
+                    if log_file.is_file():
+                        for line in log_file.read_text(encoding='utf-8', errors='replace').splitlines():
+                            before = len(outcome['messages'])
+                            parse_promoter_line(line, outcome)
+                            if on_message is not None and len(outcome['messages']) > before:
+                                on_message(outcome['messages'][-1])
         finally:
             if previous_root is not None:
                 with suppress(OSError, ValueError):

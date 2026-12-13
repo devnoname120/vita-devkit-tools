@@ -32,9 +32,11 @@ if str(DEVKIT_DIR) not in sys.path:
 from deci4p_client import subscribe  # noqa: E402
 from title_lifecycle import command, run_operation  # noqa: E402
 from vpk_promote import (  # noqa: E402
+    _binary_is_fresh,
     _devkit_power,
     _devkit_state,
     _short_socket_path,
+    _source_fingerprint,
     _usb_present,
     promoter_cache_dir,
     vitasdk_root,
@@ -189,23 +191,36 @@ def find_or_build_helper(explicit: Path | None = None, *, auto_build: bool = Tru
             return resolved
 
     cache_dir = promoter_cache_dir()
-    search_paths = (
-        HELPER_SRC_DIR / 'build' / 'tai_installer.bin',
-        HELPER_SRC_DIR / 'tai_installer.bin',
-        cache_dir / 'tai_installer.bin',
-    )
-    for candidate in search_paths:
-        if candidate.is_file():
-            return candidate
+    cached = cache_dir / 'tai_installer.bin'
+    cached_stamp = cache_dir / 'tai_installer.bin.src-sha256'
+    sdk = vitasdk_root() if auto_build else None
+    cmake = shutil.which('cmake') if auto_build else None
+    can_build = bool(auto_build and sdk is not None and cmake is not None
+                     and (HELPER_SRC_DIR / 'CMakeLists.txt').is_file())
 
-    sdk = vitasdk_root()
-    cmake = shutil.which('cmake')
-    if not auto_build or sdk is None or cmake is None:
+    search_paths = (
+        (HELPER_SRC_DIR / 'build' / 'tai_installer.bin', None),
+        (HELPER_SRC_DIR / 'tai_installer.bin', None),
+        (cached, cached_stamp),
+    )
+    stale_fallback: Path | None = None
+    for candidate, stamp in search_paths:
+        if not candidate.is_file():
+            continue
+        if not can_build or _binary_is_fresh(candidate, HELPER_SRC_DIR, stamp_file=stamp):
+            return candidate.resolve()
+        if stale_fallback is None:
+            stale_fallback = candidate.resolve()
+
+    if not can_build:
+        if stale_fallback is not None:
+            return stale_fallback
         raise FileNotFoundError(
             'Could not find tai_installer.bin and cannot auto-build it (VitaSDK or CMake not found). '
             'Build devkit/tai_installer/ with VitaSDK and pass --helper PATH or set VITA_TAI_INSTALLER.'
         )
 
+    assert sdk is not None and cmake is not None
     cache_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='vita_tai_build_') as tmp:
         build_dir = Path(tmp) / 'build'
@@ -229,9 +244,20 @@ def find_or_build_helper(explicit: Path | None = None, *, auto_build: bool = Tru
         built = build_dir / 'tai_installer.bin'
         if not built.is_file():
             raise FileNotFoundError(f'CMake build finished without producing {built}')
-        cached = cache_dir / 'tai_installer.bin'
         shutil.copy2(built, cached)
-        return cached
+        if fingerprint := _source_fingerprint(HELPER_SRC_DIR):
+            cached_stamp.write_text(fingerprint + '\n', encoding='utf-8')
+        return cached.resolve()
+
+
+def _read_status_file(path: Path) -> int | None:
+    """Read a hex status code written to host0:/tai_status.txt by tai_installer.bin."""
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding='utf-8', errors='replace').strip()
+    if m := re.search(r'0x([0-9a-fA-F]+)', text):
+        return int(m.group(1), 16)
+    return None
 
 
 def _run_helper(
@@ -248,12 +274,8 @@ def _run_helper(
     line_buffers: dict[tuple[int, int], str] = {}
 
     with subscribe(sock, 'run', timeout=max(10.0, timeout)) as events_sock:
-        launch_result = run_operation(
-            sock,
-            'launch',
-            ['host0:/tai_installer.bin', *helper_args],
-            timeout=min(30.0, timeout),
-        )
+        request = 'target-submit ' + json.dumps([None, 'launch', 'host0:/tai_installer.bin', *helper_args])
+        launch_result = run_operation(sock, request, None, min(30.0, timeout), False, announce=False)
         if not launch_result.get('success'):
             raise RuntimeError(f'Failed to launch host0:/tai_installer.bin: {launch_result}')
         helper_pid = int(launch_result['pid'])
@@ -314,6 +336,8 @@ def _run_helper(
                 elif kind == 'process_kill' and event.get('pid') == helper_pid:
                     break
 
+    if done_code is None and exit_code == 0:
+        done_code = 0
     return done_code, messages
 
 
@@ -336,12 +360,16 @@ def execute_on_socket(
 ) -> dict[str, object]:
     """Run show/install/remove on a running deci4p_host.py control socket."""
     helper_bin = find_or_build_helper(helper)
-    previous_root = command(sock, 'file-serving-root')
+    previous_root: str | None = None
+    current_root = command(sock, 'file-serving-root')
+    if current_root and current_root != 'None' and Path(current_root).is_dir():
+        previous_root = current_root
     with tempfile.TemporaryDirectory(prefix='vita_tai_stage_') as tmpdir:
         stage = Path(tmpdir)
+        status_file = stage / 'tai_status.txt'
         shutil.copy2(helper_bin, stage / 'tai_installer.bin')
 
-        confirmed = command(sock, f'file-serving-root {stage}/.')
+        confirmed = command(sock, f'file-serving-root {stage.resolve()}')
         if Path(confirmed).resolve() != stage.resolve():
             raise RuntimeError(f'Host did not switch host0: to {stage} (got {confirmed})')
         try:
@@ -349,9 +377,12 @@ def execute_on_socket(
             config_exists = False
             orig_text = ''
             if action == 'show' or not no_config:
+                status_file.unlink(missing_ok=True)
                 code, _ = _run_helper(
                     sock, ['read', config_path, 'host0:/config.orig.txt'], timeout, on_message=on_message
                 )
+                if code is None:
+                    code = _read_status_file(status_file)
                 if code == 0 and orig_host.is_file():
                     config_exists = True
                     orig_text = orig_host.read_text(encoding='utf-8', errors='replace')
@@ -436,17 +467,21 @@ def execute_on_socket(
                 return result
 
             (stage / 'tai_plan.txt').write_text(build_manifest(ops), encoding='utf-8')
+            status_file.unlink(missing_ok=True)
             apply_code, messages = _run_helper(
                 sock, ['apply', 'host0:/tai_plan.txt'], timeout, on_message=on_message
             )
+            if apply_code is None:
+                apply_code = _read_status_file(status_file)
             result['messages'] = messages
             result['status'] = apply_code
             if apply_code != 0:
                 raise RuntimeError(f'tai_installer apply failed with status {apply_code!r}')
             return result
         finally:
-            with suppress(OSError, ValueError):
-                command(sock, f'file-serving-root {previous_root}/.')
+            if previous_root is not None:
+                with suppress(OSError, ValueError):
+                    command(sock, f'file-serving-root {previous_root}')
 
 
 def execute_standalone(
@@ -509,6 +544,8 @@ def execute_standalone(
             host_cmd = [sys.executable, str(DEVKIT_DIR / 'deci4p_host.py')]
             if transport == 'usb':
                 host_cmd.append('--usb')
+                if not retail and _usb_present(0x0432):
+                    host_cmd.extend(['--cp-title-status', '--cp-console'])
             elif transport == 'cp-usb':
                 host_cmd.append('--cp-usb')
             elif transport == 'target':
