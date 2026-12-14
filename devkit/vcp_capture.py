@@ -50,9 +50,13 @@ class UsbVcp:
         if not self.link.ok:
             raise RuntimeError(f'USB device 054c:{product:04x} is not attached (or is in use)')
         self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
         self.buffer = bytearray()
         self.link.write(dcmp(self.node, 0, 0))
         self.link.write(dcmp(self.node, 0, 4, struct.pack('<I', PROTOCOL_VCP)))
+
+    def start_deadline(self, timeout=None):
+        self.deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
 
     def send(self, payload):
         packet = HEADER.pack(HEADER_MAGIC << 24 | (HEADER.size + len(payload)),
@@ -60,10 +64,15 @@ class UsbVcp:
         self.link.write(packet)
 
     def reply(self, op):
-        end = time.monotonic() + self.timeout
+        end = getattr(self, 'deadline', None)
+        if end is None:
+            end = time.monotonic() + self.timeout
         while True:
             for source, _, protocol, data in packets(self.buffer):
                 if protocol == PROTOCOL_VCP and source == self.node:
+                    if op == 0x10 and len(data) >= 4 and struct.unpack_from('<I', data)[0] in (0x15, 0x17):
+                        # Discard leftover strip/stream replies from a previously aborted capture.
+                        continue
                     return check(op, data)
             remaining = end - time.monotonic()
             if remaining <= 0:
@@ -86,34 +95,66 @@ class SocketVcp:
     """VCP through deci4p_host.py's control socket: length-prefixed frames over a pipe."""
 
     def __init__(self, path, timeout):
+        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
         self.sock = local_socket()
-        self.sock.settimeout(timeout)
-        self.sock.connect(str(path))
-        self.sock.sendall(b'pipe 0x2b000\n')
-        response = b''
-        while not response.endswith(b'\n'):
-            response += self.receive(1)
+        self.sock.settimeout(self._remaining())
+        try:
+            self.sock.connect(str(path))
+            self.sock.sendall(b'pipe 0x2b000\n')
+            response = b''
+            while not response.endswith(b'\n'):
+                response += self.receive(1)
+        except socket.timeout:
+            self.sock.close()
+            raise TimeoutError(f'VCP timed out after {self.timeout:g} s') from None
+        except Exception:
+            self.sock.close()
+            raise
         if not response.startswith(b'ok'):
+            self.sock.close()
             raise RuntimeError(response.decode().strip())
+
+    def start_deadline(self, timeout=None):
+        self.deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+
+    def _remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'VCP timed out after {self.timeout:g} s')
+        return remaining
 
     def receive(self, size):
         data = bytearray()
         while len(data) < size:
-            part = self.sock.recv(size - len(data))
+            self.sock.settimeout(self._remaining())
+            try:
+                part = self.sock.recv(size - len(data))
+            except socket.timeout:
+                raise TimeoutError(f'VCP timed out after {self.timeout:g} s') from None
             if not part:
                 raise RuntimeError('deci4p_host disconnected')
             data.extend(part)
         return bytes(data)
 
     def send(self, payload):
-        self.sock.sendall(struct.pack('<I', len(payload)) + payload)
+        self.sock.settimeout(self._remaining())
+        try:
+            self.sock.sendall(struct.pack('<I', len(payload)) + payload)
+        except socket.timeout:
+            raise TimeoutError(f'VCP timed out after {self.timeout:g} s') from None
 
     def reply(self, op):
-        size = struct.unpack('<I', self.receive(4))[0]
-        maximum = PACKET_MAX - HEADER.size if op == 0x16 else 1280 * 8 * 4 + 28
-        if not 8 <= size <= maximum:
-            raise RuntimeError(f'invalid VCP response size {size}')
-        return check(op, self.receive(size))
+        maximum = PACKET_MAX - HEADER.size if op in (0x10, 0x16) else 1280 * 8 * 4 + 28
+        while True:
+            size = struct.unpack('<I', self.receive(4))[0]
+            if not 8 <= size <= maximum:
+                raise RuntimeError(f'invalid VCP response size {size}')
+            data = self.receive(size)
+            if op == 0x10 and struct.unpack_from('<I', data)[0] in (0x15, 0x17):
+                # Discard leftover strip/stream replies from a previously aborted capture.
+                continue
+            return check(op, data)
 
     def request(self, op, first=0, second=0):
         self.send(struct.pack('<III', op, first, second))
@@ -121,6 +162,9 @@ class SocketVcp:
 
     def close(self):
         self.sock.close()
+
+
+_VCP_CLIENTS = (UsbVcp, SocketVcp)
 
 
 def stream_pixels(vcp, size):
@@ -155,11 +199,21 @@ def stream_pixels(vcp, size):
 
 
 def frame_with_metadata(vcp, selectors, *, stream=False):
+    if isinstance(vcp, _VCP_CLIENTS):
+        vcp.start_deadline()
     for selector in selectors:
         try:
             info = vcp.request(0x10, 1 | selector << 16)
             break
-        except RuntimeError:
+        except RuntimeError as error:
+            if 'VCP_RESULT_BUSY' in str(error) or '0x2b011' in str(error):
+                # A previous aborted screenshot can leave the capture lock held; clear once and retry.
+                try:
+                    vcp.request(0x10, selector << 16)
+                    info = vcp.request(0x10, 1 | selector << 16)
+                    break
+                except RuntimeError:
+                    pass
             if selector == selectors[-1]:
                 raise
     complete = False
@@ -184,9 +238,11 @@ def frame_with_metadata(vcp, selectors, *, stream=False):
         complete = True
     finally:
         # Stock clears the capture flag on the same display after readback.
+        if not complete and isinstance(vcp, _VCP_CLIENTS):
+            vcp.start_deadline(min(1.5, vcp.timeout))
         try:
             vcp.request(0x10, selector << 16)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, TimeoutError, ValueError, RuntimeError):
             if complete:
                 raise
     report = dict(selector=selector, process_id=pid, vcount=vcount, width=width, height=height,

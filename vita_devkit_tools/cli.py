@@ -284,6 +284,42 @@ def ensure_submodule_paths(base: Path | None = None) -> None:
                 sys.path.insert(0, text)
 
 
+def _silence_broken_pipe() -> None:
+    """Redirect stdout to os.devnull so Python shutdown does not emit a BrokenPipeError noise line."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+    except OSError:
+        pass
+
+
+def _flush_stdout_ignoring_broken_pipe() -> bool:
+    """Flush buffered stdout; silence BrokenPipeError and return True when the pipe is closed."""
+    try:
+        if not getattr(sys.stdout, "closed", False):
+            sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return True
+    except ValueError:
+        return False
+    return False
+
+
+def _run_guarded(action) -> None:
+    """Run a CLI entrypoint while turning BrokenPipeError (mid-write or on buffered flush) into exit 0."""
+    try:
+        action()
+        _flush_stdout_ignoring_broken_pipe()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+    except SystemExit as exc:
+        if _flush_stdout_ignoring_broken_pipe() and exc.code in (None, 0):
+            return
+        raise
+
+
 def run_module(spec: str, argv: list[str] | None = None) -> None:
     """Execute a packaged or submoduled Python CLI entrypoint (`pkg.mod:func`)."""
     _configure_stdio()
@@ -301,8 +337,14 @@ def run_module(spec: str, argv: list[str] | None = None) -> None:
     entry = getattr(module, func_name)
     try:
         code = entry(args)
+        _flush_stdout_ignoring_broken_pipe()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return
     except SystemExit as exc:
         code = exc.code
+        if _flush_stdout_ignoring_broken_pipe() and code in (None, 0):
+            return
         if isinstance(code, int):
             raise SystemExit(code & 0xFF if code < 0 else code) from None
         raise
@@ -329,8 +371,14 @@ def run_script(relative_path: str, argv: list[str] | None = None) -> None:
     sys.argv = [str(script), *args]
     try:
         runpy.run_path(str(script), run_name="__main__")
+        _flush_stdout_ignoring_broken_pipe()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return
     except SystemExit as exc:
         code = exc.code
+        if _flush_stdout_ignoring_broken_pipe() and code in (None, 0):
+            return
         if isinstance(code, int):
             raise SystemExit(code & 0xFF if code < 0 else code) from None
         raise
@@ -555,11 +603,10 @@ def translate_power_args(rest: list[str], *, retail: bool = False) -> list[str] 
     if action in valid:
         if not retail and action == "off":
             no_wait = "--no-wait" in tail
-            filtered = [arg for arg in tail if arg != "--no-wait"]
-            has_wait = any(arg in ("--wait", "--follow") or arg.startswith("--wait=") for arg in filtered)
+            has_wait = any(arg in ("--wait", "--follow") or arg.startswith("--wait=") for arg in tail)
             if not no_wait and not has_wait:
-                return [*prefix, "--power", action, "--wait", "off", *filtered]
-            return [*prefix, "--power", action, *filtered]
+                return [*prefix, "--power", action, "--wait", "off", *tail]
+            return [*prefix, "--power", action, *tail]
         return [*prefix, "--power", action, *tail]
     if retail and action in ("on", "cycle", "force-off"):
         raise SystemExit(
@@ -641,107 +688,119 @@ def _run_doctor_command(rest: list[str], prog: str) -> int:
 def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] in ("-h", "--help", "help"):
-        print_devkit_usage()
-        return
-    command, rest = args[0], args[1:]
-    if command == "list":
-        raise SystemExit(cmd_list())
-    if command == "doctor":
-        raise SystemExit(_run_doctor_command(rest, "vita-devkit"))
-    if command == "power":
-        translated = translate_power_args(rest, retail=False)
-        if translated is not None:
-            run_script("devkit/devkit_console.py", translated)
-        return
-    target = resolve_tool(command, aliases=ALIASES, prog="vita-devkit")
-    rel = target.relative_to(runtime_root()).as_posix()
-    run_script(rel, rest)
+
+    def _run() -> None:
+        if not args or args[0] in ("-h", "--help", "help"):
+            print_devkit_usage()
+            return
+        command, rest = args[0], args[1:]
+        if command == "list":
+            raise SystemExit(cmd_list())
+        if command == "doctor":
+            raise SystemExit(_run_doctor_command(rest, "vita-devkit"))
+        if command == "power":
+            translated = translate_power_args(rest, retail=False)
+            if translated is not None:
+                run_script("devkit/devkit_console.py", translated)
+            return
+        target = resolve_tool(command, aliases=ALIASES, prog="vita-devkit")
+        rel = target.relative_to(runtime_root()).as_posix()
+        run_script(rel, rest)
+
+    _run_guarded(_run)
 
 
 def main_retail(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] in ("-h", "--help", "help", "tools"):
-        print_retail_usage()
-        return
-    # Preserve leading --work / --host0 options for retail_vita.py subcommands.
-    leading_opts: list[str] = []
-    idx = 0
-    while idx < len(args) and args[idx].startswith("-"):
-        opt = args[idx]
-        if opt in ("--work", "--host0") and idx + 1 < len(args):
-            leading_opts.extend((opt, args[idx + 1]))
-            idx += 2
-        elif opt.startswith(("--work=", "--host0=")):
-            leading_opts.append(opt)
-            idx += 1
-        else:
-            break
-    if idx >= len(args):
-        print_retail_usage()
-        return
-    command, rest = args[idx], args[idx + 1:]
-    if command in RETAIL_DIRECT_VERBS or (command == "doctor" and rest and rest != ["--usb"]):
-        subcmd = "list" if command == "ls" else command
-        run_script("devkit/retail_vita.py", [*leading_opts, subcmd, *rest])
-        return
-    if leading_opts:
-        raise SystemExit(f"vita-retail: {' '.join(leading_opts)} only applies to managed retail-cp commands")
-    if command == "doctor":
-        raise SystemExit(_run_doctor_command(rest, "vita-retail"))
-    if command == "power":
-        translated = translate_power_args(rest, retail=True)
-        if translated is not None:
-            run_script("devkit/devkit_console.py", translated)
-        return
-    if command == "console":
-        injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
-        run_script("devkit/devkit_console.py", injected)
-        return
-    if command in ("host", "deci4p"):
-        injected = ["--usb", *rest] if not any(flag in rest for flag in ("--usb", "--tcp", "-h", "--help")) else rest
-        run_script("devkit/deci4p_host.py", injected)
-        return
-    if command in ("promote", "vpk-install", "vpk-promote"):
-        injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
-        run_script("devkit/vpk_promote.py", injected)
-        return
-    if command in RETAIL_ALIASES:
-        run_script(RETAIL_ALIASES[command], rest)
-        return
-    if command in ANALYZE_ALIASES:
-        raise SystemExit(
-            f"vita-retail: {command!r} is an offline analysis command; run `vita-analyze {command} ...` instead."
-        )
-    if command in ALIASES:
-        raise SystemExit(
-            f"vita-retail: {command!r} is DevKit-only; run `vita-devkit {command} ...` instead."
-        )
-    raise SystemExit(f"vita-retail: unknown command {command!r}. Run 'vita-retail --help' to see available commands.")
+
+    def _run() -> None:
+        if not args or args[0] in ("-h", "--help", "help", "tools"):
+            print_retail_usage()
+            return
+        # Preserve leading --work / --host0 options for retail_vita.py subcommands.
+        leading_opts: list[str] = []
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            opt = args[idx]
+            if opt in ("--work", "--host0") and idx + 1 < len(args):
+                leading_opts.extend((opt, args[idx + 1]))
+                idx += 2
+            elif opt.startswith(("--work=", "--host0=")):
+                leading_opts.append(opt)
+                idx += 1
+            else:
+                break
+        if idx >= len(args):
+            print_retail_usage()
+            return
+        command, rest = args[idx], args[idx + 1:]
+        if command in RETAIL_DIRECT_VERBS or (command == "doctor" and rest and rest != ["--usb"]):
+            subcmd = "list" if command == "ls" else command
+            run_script("devkit/retail_vita.py", [*leading_opts, subcmd, *rest])
+            return
+        if leading_opts:
+            raise SystemExit(f"vita-retail: {' '.join(leading_opts)} only applies to managed retail-cp commands")
+        if command == "doctor":
+            raise SystemExit(_run_doctor_command(rest, "vita-retail"))
+        if command == "power":
+            translated = translate_power_args(rest, retail=True)
+            if translated is not None:
+                run_script("devkit/devkit_console.py", translated)
+            return
+        if command == "console":
+            injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
+            run_script("devkit/devkit_console.py", injected)
+            return
+        if command in ("host", "deci4p"):
+            injected = ["--usb", *rest] if not any(flag in rest for flag in ("--usb", "--tcp", "-h", "--help")) else rest
+            run_script("devkit/deci4p_host.py", injected)
+            return
+        if command in ("promote", "vpk-install", "vpk-promote"):
+            injected = ["--retail", *rest] if not any(flag in rest for flag in ("--retail", "-h", "--help")) else rest
+            run_script("devkit/vpk_promote.py", injected)
+            return
+        if command in RETAIL_ALIASES:
+            run_script(RETAIL_ALIASES[command], rest)
+            return
+        if command in ANALYZE_ALIASES:
+            raise SystemExit(
+                f"vita-retail: {command!r} is an offline analysis command; run `vita-analyze {command} ...` instead."
+            )
+        if command in ALIASES:
+            raise SystemExit(
+                f"vita-retail: {command!r} is DevKit-only; run `vita-devkit {command} ...` instead."
+            )
+        raise SystemExit(f"vita-retail: unknown command {command!r}. Run 'vita-retail --help' to see available commands.")
+
+    _run_guarded(_run)
 
 
 def main_analyze(argv: list[str] | None = None) -> None:
     _configure_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] in ("-h", "--help", "help", "list"):
-        print_analyze_usage()
-        return
-    command, rest = args[0], args[1:]
-    if command in ANALYZE_ALIASES:
-        run_script(ANALYZE_ALIASES[command], rest)
-        return
-    if command in RETAIL_DIRECT_VERBS:
-        raise SystemExit(
-            f"vita-analyze: {command!r} is a live retail Vita command; run `vita-retail {command} ...` instead."
-        )
-    if command in ALIASES and command not in ANALYZE_ALIASES:
-        raise SystemExit(
-            f"vita-analyze: {command!r} is a live DevKit command; run `vita-devkit {command} ...` instead."
-        )
-    target = resolve_tool(command, aliases=ANALYZE_ALIASES, prog="vita-analyze")
-    rel = target.relative_to(runtime_root()).as_posix()
-    run_script(rel, rest)
+
+    def _run() -> None:
+        if not args or args[0] in ("-h", "--help", "help", "list"):
+            print_analyze_usage()
+            return
+        command, rest = args[0], args[1:]
+        if command in ANALYZE_ALIASES:
+            run_script(ANALYZE_ALIASES[command], rest)
+            return
+        if command in RETAIL_DIRECT_VERBS:
+            raise SystemExit(
+                f"vita-analyze: {command!r} is a live retail Vita command; run `vita-retail {command} ...` instead."
+            )
+        if command in ALIASES and command not in ANALYZE_ALIASES:
+            raise SystemExit(
+                f"vita-analyze: {command!r} is a live DevKit command; run `vita-devkit {command} ...` instead."
+            )
+        target = resolve_tool(command, aliases=ANALYZE_ALIASES, prog="vita-analyze")
+        rel = target.relative_to(runtime_root()).as_posix()
+        run_script(rel, rest)
+
+    _run_guarded(_run)
 
 
 def run_devkit_console() -> None:

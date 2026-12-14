@@ -3,7 +3,7 @@
 import argparse
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 from contextlib import contextmanager
-from errno import EEXIST, ENOENT, EOVERFLOW
+from errno import EACCES, EEXIST, EINVAL, ENOENT, EOVERFLOW
 from io import TextIOWrapper
 import json
 import os
@@ -148,6 +148,22 @@ class RdrfpError(ValueError):
             label = error_name(result, rdrfp=True)
             detail = f' ({label})' if label else ''
         super().__init__(f'RDRFP command {format_command(opcode)} failed with result {result:#010x}{detail}')
+
+
+def rdrfp_error_hint(error):
+    """Return an actionable hint for common stock SceDeci4pRDrfp rejections, or None."""
+    if error.result == RDRFP + EINVAL and error.opcode in (OPEN, MKDIR, CHSTAT, FCHSTAT, RENAME, UNLINK, RMDIR):
+        return (
+            'hint: stock SceDeci4pRDrfp rejects restricted paths or create modes (e.g. ux0:data/ '
+            'or non-whitelisted partitions) with EINVAL; install deci4p_unlock.skprx '
+            '(vita-devkit plugin install) or use a Memory Card:/... path if supported'
+        )
+    if error.result == RDRFP + EACCES:
+        return (
+            'hint: stock SceDeci4pRDrfp blocks protected partitions (such as ur0:, os0:, vs0:, or tai/); '
+            'install deci4p_unlock.skprx (vita-devkit plugin install) to unlock full RDRFP access'
+        )
+    return None
 
 
 class NoMatchingFiles(RdrfpError):
@@ -906,5 +922,8 @@ if __name__ == '__main__':
     configure_utf8_stdio()
     try:
         main()
+    except RdrfpError as error:
+        hint = rdrfp_error_hint(error)
+        sys.exit(f'app_data: {error}' + (f'\napp_data: {hint}' if hint else ''))
     except (OSError, ValueError, struct.error) as error:
         sys.exit(f'app_data: {error}')

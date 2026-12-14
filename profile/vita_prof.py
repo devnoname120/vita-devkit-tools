@@ -26,6 +26,7 @@ import collections
 import hashlib
 import json
 import re
+import shutil
 import socket
 import struct
 import os
@@ -1033,8 +1034,45 @@ def loadp_launch(log_path):
     return pid, base
 
 
+_ARM_MAPPING_RE = re.compile(r'^\$[atd](?:\.|$)')
+
+
+def _demangle_names(names):
+    """Best-effort batch C++ demangling via host c++filt when available."""
+    cxxfilt = shutil.which('c++filt')
+    mangled_indices = [i for i, name in enumerate(names) if name.startswith('_Z')]
+    if not cxxfilt or not mangled_indices:
+        return names
+    batch = '\n'.join(names[i] for i in mangled_indices) + '\n'
+    try:
+        res = subprocess.run([cxxfilt], input=batch, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return names
+    if res.returncode != 0:
+        return names
+    demangled = res.stdout.splitlines()
+    if len(demangled) != len(mangled_indices):
+        return names
+    result = list(names)
+    for idx, text in zip(mangled_indices, demangled):
+        if text:
+            result[idx] = text
+    return result
+
+
 class Symbols:
-    def __init__(self, elf, nm=os.environ.get('VITASDK', '/usr/local/vitasdk') + '/bin/arm-vita-eabi-nm'):
+    def __init__(self, elf, nm=None):
+        if nm is None:
+            default_nm = os.environ.get('VITASDK', '/usr/local/vitasdk') + '/bin/arm-vita-eabi-nm'
+            nm = (default_nm if os.path.isfile(default_nm)
+                  else shutil.which('arm-vita-eabi-nm') or shutil.which('arm-none-eabi-nm'))
+        readelf = (nm[:-2] + 'readelf') if nm and nm.endswith('nm') else None
+        if nm and readelf and (os.path.isfile(nm) or shutil.which(nm)) and (os.path.isfile(readelf) or shutil.which(readelf)):
+            self._load_with_binutils(elf, nm, readelf)
+        else:
+            self._load_with_pyelftools(elf)
+
+    def _load_with_binutils(self, elf, nm, readelf):
         out = subprocess.run([nm, '-nC', '--defined-only', str(elf)], capture_output=True,
                              text=True, check=True).stdout
         self.addrs, self.names = [], []
@@ -1043,11 +1081,59 @@ class Symbols:
             if len(parts) == 3 and parts[1] in 'tTwW':
                 self.addrs.append(int(parts[0], 16) & ~1)
                 self.names.append(parts[2])
-        text = subprocess.run([nm.removesuffix('nm') + 'readelf', '-lW', str(elf)],
+        text = subprocess.run([readelf, '-lW', str(elf)],
                               capture_output=True, text=True, check=True).stdout
         load = [line.split() for line in text.splitlines() if line.strip().startswith('LOAD')]
+        if not load:
+            raise ValueError(f'{elf}: no PT_LOAD segments')
         self.link_base = int(load[0][2], 16)
         self.end = self.link_base + int(load[0][4], 16)
+
+    def _load_with_pyelftools(self, elf):
+        try:
+            from elftools.common.exceptions import ELFError
+            from elftools.elf.elffile import ELFFile
+            from elftools.elf.sections import SymbolTableSection
+        except ImportError as error:
+            raise OSError('arm-vita-eabi-nm and pyelftools are both unavailable') from error
+
+        try:
+            with open(elf, 'rb') as stream:
+                ef = ELFFile(stream)
+                loads = [seg for seg in ef.iter_segments() if seg['p_type'] == 'PT_LOAD']
+                if not loads:
+                    raise ValueError(f'{elf}: no PT_LOAD segments')
+                self.link_base = int(loads[0]['p_vaddr'])
+                self.end = self.link_base + int(loads[0]['p_memsz'])
+
+                exec_sections = {
+                    idx for idx, sec in enumerate(ef.iter_sections())
+                    if sec['sh_flags'] & 0x4  # SHF_EXECINSTR
+                }
+                tables = [sec for sec in ef.iter_sections() if isinstance(sec, SymbolTableSection)]
+                # Prefer .symtab over .dynsym when present.
+                tables.sort(key=lambda sec: 0 if sec.name == '.symtab' else 1)
+                entries = []
+                for table in tables:
+                    for sym in table.iter_symbols():
+                        name = sym.name
+                        if not name or _ARM_MAPPING_RE.match(name):
+                            continue
+                        shndx = sym['st_shndx']
+                        if not isinstance(shndx, int):
+                            continue
+                        sym_type = sym['st_info']['type']
+                        if sym_type == 'STT_FUNC' or shndx in exec_sections:
+                            if sym_type not in ('STT_SECTION', 'STT_FILE'):
+                                entries.append((int(sym['st_value']) & ~1, name))
+                    if entries:
+                        break
+        except ELFError as error:
+            raise ValueError(f'{elf}: invalid ELF ({error})') from error
+
+        entries.sort(key=lambda item: (item[0], item[1]))
+        self.addrs = [addr for addr, _ in entries]
+        self.names = _demangle_names([name for _, name in entries])
 
     def lookup(self, address):
         i = bisect.bisect_right(self.addrs, address) - 1
@@ -1216,7 +1302,13 @@ def summarize(samples, names, args, base):
     total = len(samples)
     if not total:
         return 'no samples'
-    symbols = Symbols(args.elf) if args.elf else None
+    symbols = None
+    if args.elf:
+        try:
+            symbols = Symbols(args.elf)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            print(f'warning: could not load symbols from {args.elf} ({error}); '
+                  'continuing without live symbolization', file=sys.stderr)
     offset = (base - symbols.link_base) if symbols and base is not None else 0
 
     def where(s):

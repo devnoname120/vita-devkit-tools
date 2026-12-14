@@ -25,6 +25,8 @@ from devkit_console import (
     PROTOCOL_DCMP,
     Steps,
     TTY_LEN,
+    normalize_power_steps,
+    packets as console_packets,
     power_step,
     run_via_control_socket,
 )
@@ -430,3 +432,18 @@ class PowerSequenceTests(unittest.TestCase):
                 worker.join(2)
                 server.close()
             self.assertFalse(sock_path.exists())
+
+    def test_normalize_power_steps_appends_wait_off_and_console_packets_resync(self):
+        off = ('power', POWER_CODES['off'])
+        self.assertEqual(normalize_power_steps([off]), [off, ('wait', 'off')])
+        self.assertEqual(normalize_power_steps([off], no_wait=True), [off])
+        self.assertEqual(normalize_power_steps([off], follow=True), [off])
+        self.assertEqual(normalize_power_steps([off], retail=True), [off])
+        self.assertEqual(normalize_power_steps([off, ('wait', 'off')]), [off, ('wait', 'off')])
+
+        # Console packets() skips stale residue even when it contains 0x40 ('@').
+        real = make_packet(NODE_CP, NODE_PC, PROTOCOL_DCMP, b'\x02\x04\x00\x00\x00\x01\x00\x00')
+        buf = bytearray(b'96 0 0 0 0 0 0 3 @@@ \x20\x00\x00\x40junk_not_deci4p!' + real)
+        decoded = list(console_packets(buf))
+        self.assertEqual(decoded, [(NODE_CP, NODE_PC, PROTOCOL_DCMP, b'\x02\x04\x00\x00\x00\x01\x00\x00')])
+        self.assertEqual(bytes(buf), b'')

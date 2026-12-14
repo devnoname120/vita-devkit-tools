@@ -173,10 +173,16 @@ def packets(buffer):
     while len(buffer) >= HEADER.size:
         word, src, dst, protocol, _ = HEADER.unpack_from(buffer)
         size = word & 0xFFFFFF
-        if word >> 24 != HEADER_MAGIC or size < HEADER.size or size > PACKET_MAX:
+        valid = (word >> 24 == HEADER_MAGIC and HEADER.size <= size <= PACKET_MAX
+                 and protocol != 0
+                 and (src != 0 or dst != 0)
+                 and all(n in (0, NODE_PC, NODE_CP) or (0xA000 <= n <= 0xAFFF and (n & 0xFF) == 0)
+                         for n in (src, dst)))
+        if not valid:
             # Lost framing (a partial packet from before this tool started): skip
             # to the next plausible header.
-            del buffer[:1]
+            pos = buffer.find(bytes([HEADER_MAGIC]), 4)
+            del buffer[:pos - 3 if pos >= 4 else max(len(buffer) - 3, 1)]
             continue
         if len(buffer) < size:
             return
@@ -1140,6 +1146,15 @@ def drain(console, link):
         pass
 
 
+def normalize_power_steps(steps, *, retail=False, follow=False, no_wait=False):
+    """Append ('wait', 'off') after a trailing DevKit --power off so force-off fallback runs."""
+    items = list(steps or ())
+    if (not retail and not follow and not no_wait
+            and items and items[-1] == ('power', POWER_CODES['off'])):
+        items.append(('wait', 'off'))
+    return items
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__.split('\n\n')[0],
@@ -1175,6 +1190,8 @@ def main():
                         help='poll the power state until it is on, off or standby')
     parser.add_argument('--timeout', type=float, default=30.0, metavar='SECONDS',
                         help='give up on a step after this long without progress (default 30)')
+    parser.add_argument('--no-wait', action='store_true',
+                        help='do not implicitly wait for state off (with force-off fallback) after --power off')
     parser.add_argument('--no-force-fallback', action='store_true',
                         help='do not fall back from off/reboot to force-off/cycle when VitaOS '
                              'rejects suspending or the wait times out')
@@ -1193,13 +1210,14 @@ def main():
             control_mode = parse_octal_mode(args.control_mode)
         except ValueError as error:
             parser.error(f'--control-mode: {error}')
+    steps = normalize_power_steps(args.steps, retail=args.retail, follow=args.follow, no_wait=args.no_wait)
     if args.socket:
-        if not args.steps:
+        if not steps:
             parser.error('--socket requires --power, --state, or --wait')
         if args.follow:
             parser.error('--socket cannot be combined with --follow')
         return run_via_control_socket(
-            args.socket, args.steps, args.timeout,
+            args.socket, steps, args.timeout,
             force_fallback=not args.no_force_fallback, retail=args.retail,
         )
 
@@ -1213,8 +1231,8 @@ def main():
     if args.control:
         args.follow = True
         signal.signal(signal.SIGTERM, _stop_on_sigterm)
-    power = (RetailSteps(args.steps, args.timeout) if args.retail
-             else Steps(args.steps, args.timeout, force_fallback=not args.no_force_fallback)) if args.steps else None
+    power = (RetailSteps(steps, args.timeout) if args.retail
+             else Steps(steps, args.timeout, force_fallback=not args.no_force_fallback)) if steps else None
     control = ControlServer(args.control, retail=args.retail, mode=control_mode) if args.control else None
     announced = False
     try:

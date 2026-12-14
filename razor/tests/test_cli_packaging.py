@@ -209,9 +209,9 @@ class CliPackagingTests(unittest.TestCase):
         self.assertEqual(cli.translate_power_args(['off']), ['--power', 'off', '--wait', 'off'])
         self.assertEqual(cli.translate_power_args(['off', '--timeout', '15']),
                          ['--power', 'off', '--wait', 'off', '--timeout', '15'])
-        self.assertEqual(cli.translate_power_args(['off', '--no-wait']), ['--power', 'off'])
+        self.assertEqual(cli.translate_power_args(['off', '--no-wait']), ['--power', 'off', '--no-wait'])
         self.assertEqual(cli.translate_power_args(['off', '--no-wait', '--timeout', '5']),
-                         ['--power', 'off', '--timeout', '5'])
+                         ['--power', 'off', '--no-wait', '--timeout', '5'])
         self.assertEqual(cli.translate_power_args(['off', '--wait', 'off']),
                          ['--power', 'off', '--wait', 'off'])
         self.assertEqual(cli.translate_power_args(['off', '--follow']), ['--power', 'off', '--follow'])
@@ -220,7 +220,7 @@ class CliPackagingTests(unittest.TestCase):
         self.assertEqual(cli.translate_power_args(['--control', '/tmp/cp.sock', 'state']),
                          ['--state', '--socket', '/tmp/cp.sock'])
         self.assertEqual(cli.translate_power_args(['off', '--control=/tmp/cp.sock', '--no-wait']),
-                         ['--power', 'off', '--socket=/tmp/cp.sock'])
+                         ['--power', 'off', '--socket=/tmp/cp.sock', '--no-wait'])
         self.assertEqual(cli.translate_power_args(['--power', 'cycle', '--timeout', '5']),
                          ['--power', 'cycle', '--timeout', '5'])
         self.assertEqual(cli.translate_power_args(['cycle', '--timeout', '5']), ['--power', 'cycle', '--timeout', '5'])
@@ -352,6 +352,37 @@ class CliPackagingTests(unittest.TestCase):
                     cli.main_analyze([verb, '--version'])
             self.assertEqual(cm.exception.code, 0)
             self.assertIn(expected, buf.getvalue())
+
+
+    def test_cli_exits_cleanly_on_broken_pipe(self):
+        import os
+        import subprocess
+        # Simulate `vita-devkit doctor | grep -q ...` under `set -o pipefail`: closing stdout early
+        # (both unbuffered and default block-buffered pipe) must exit 0 with no BrokenPipeError.
+        repo = str(Path(__file__).resolve().parents[2])
+        for unbuffered in ('1', '0'):
+            env = dict(os.environ)
+            if unbuffered == '1':
+                env['PYTHONUNBUFFERED'] = '1'
+            else:
+                env.pop('PYTHONUNBUFFERED', None)
+            proc = subprocess.Popen(
+                [sys.executable, '-c', 'from vita_devkit_tools.cli import main; main(["doctor"])'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=repo,
+                env=env,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            if unbuffered == '1':
+                first_line = proc.stdout.readline()
+                self.assertTrue(first_line)
+            proc.stdout.close()
+            stderr = proc.stderr.read().decode('utf-8', errors='replace')
+            proc.stderr.close()
+            rc = proc.wait(timeout=10)
+            self.assertEqual(rc, 0, stderr)
+            self.assertNotIn('BrokenPipeError', stderr)
 
 
 if __name__ == '__main__':

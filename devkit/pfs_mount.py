@@ -456,8 +456,17 @@ class Filesystem:
 def mount_fuse(filesystem, mountpoint, read_only):
     try:
         from mfusepy import FUSE, fuse_version_major
-    except ImportError as error:
-        raise ValueError('Install mfusepy 3.x and libfuse3 to mount PFS') from error
+    except (ImportError, OSError) as error:
+        if sys.platform == 'darwin':
+            hint = ('on macOS omit --backend fuse (or pass --backend nfs) to use the built-in '
+                    'NFSv3 backend instead, or install mfusepy 3.x and libfuse3')
+        elif sys.platform == 'win32':
+            hint = ('PFS mounting is not supported natively on Windows; '
+                    'use `vita-devkit files` (`devkit/app_data.py`), or mount inside WSL')
+        else:
+            hint = ('install mfusepy 3.x and libfuse3 '
+                    '(on Debian/Ubuntu: sudo apt install fuse3; or run ./install.sh --fuse)')
+        raise ValueError(f'FUSE3 unavailable ({error}); {hint}') from error
     if fuse_version_major != 3:
         raise ValueError('PFS uses libfuse3. Select it with FUSE_LIBRARY_NAME=fuse3')
 
@@ -500,7 +509,10 @@ def mount_fuse(filesystem, mountpoint, read_only):
 def mount(filesystem, mountpoint, read_only, backend='auto'):
     if backend == 'auto':
         if sys.platform == 'win32':
-            raise ValueError('PFS filesystem mounting requires Linux (FUSE) or macOS (NFSv3)')
+            raise ValueError(
+                'PFS filesystem mounting requires Linux (FUSE) or macOS (NFSv3); '
+                'on Windows use `vita-devkit files` (`devkit/app_data.py`), or mount inside WSL'
+            )
         backend = 'nfs' if sys.platform == 'darwin' else 'fuse'
     if backend == 'nfs':
         from pfs_nfs import mount_nfs

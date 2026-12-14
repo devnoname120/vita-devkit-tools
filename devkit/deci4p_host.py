@@ -45,6 +45,7 @@ import socket
 import sqlite3
 import struct
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -91,6 +92,23 @@ EVENT_QUEUE_LIMIT = 1 << 20
 POWER_WORDS = ('reset', 'reboot', 'off', 'suspend', 'wake', 'qaf', 'scratch', 'threads', 'memory', 'debugmem',
                'uninstall')
 
+def plausible_deci4p_header(word, src, dst, protocol, _reserved=0):
+    """True when a 16-byte DECI4p header has plausible framing, node, and protocol fields."""
+    size = word & 0xFFFFFF
+    if word >> 24 != HEADER_MAGIC or not HEADER.size <= size <= PACKET_MAX:
+        return False
+    if protocol == 0:
+        return False
+    for node in (src, dst):
+        if node not in (0, NODE_PC, NODE_CP) and not (0xA000 <= node <= 0xAFFF and (node & 0xFF) == 0):
+            return False
+    return src != 0 or dst != 0
+
+
+class UsbLinkLost(OSError):
+    """Raised when an active USB link drops or resets and needs to reattach."""
+
+
 class Deci4pStream:
     """Splits the byte stream into DECI4p packets and frames replies."""
 
@@ -106,6 +124,8 @@ class Deci4pStream:
         self.buffer = bytearray()
         self.started = time.monotonic()
         self.synced = False
+        self._skip_bytes = 0
+        self._skip_sample = b''
 
     def note(self, text):
         if self.log is None:
@@ -219,20 +239,36 @@ class Deci4pStream:
         while len(self.buffer) >= HEADER.size:
             word, src, dst, protocol, reserved = HEADER.unpack_from(self.buffer)
             size = word & 0xFFFFFF
-            if word >> 24 != HEADER_MAGIC or size < HEADER.size or size > PACKET_MAX:
-                if self.synced:
-                    raise ValueError(f'bad DECI4p header {bytes(self.buffer[:16]).hex()}')
-                # A link killed mid-transfer can leave the rest of a packet in the Vita's IN
-                # endpoint (zeros): skip to the next
-                # byte that could start a header (the magic is the word's top byte).
-                skip = self.buffer.find(bytes([HEADER_MAGIC]), 4) - 3
-                skip = skip if skip > 0 else max(len(self.buffer) - 3, 1)
-                self.note(f'skipped {skip} stale bytes before the first packet: '
-                          f'{bytes(self.buffer[:16]).hex()}')
-                del self.buffer[:skip]
-                continue
+            valid_basic = word >> 24 == HEADER_MAGIC and HEADER.size <= size <= PACKET_MAX
+            if self.synced:
+                if not valid_basic:
+                    self.note(f'framing lost (bad DECI4p header {bytes(self.buffer[:16]).hex()}); resyncing')
+                    self.synced = False
+                    self._skip_bytes = 0
+                    self._skip_sample = bytes(self.buffer[:16])
+                    continue
+            else:
+                plausible = valid_basic and plausible_deci4p_header(word, src, dst, protocol, reserved)
+                if plausible and len(self.buffer) >= size + HEADER.size:
+                    if not plausible_deci4p_header(*HEADER.unpack_from(self.buffer, size)):
+                        plausible = False
+                if not plausible:
+                    # A link dropped mid-transfer can leave stale payload bytes in the Vita's IN
+                    # endpoint: scan forward to the next candidate header (magic sits at byte +3).
+                    if not self._skip_bytes:
+                        self._skip_sample = bytes(self.buffer[:16])
+                    pos = self.buffer.find(bytes([HEADER_MAGIC]), 4)
+                    skip = pos - 3 if pos >= 4 else max(len(self.buffer) - 3, 1)
+                    self._skip_bytes += skip
+                    del self.buffer[:skip]
+                    continue
             if len(self.buffer) < size:
                 return
+            if self._skip_bytes:
+                self.note(f'skipped {self._skip_bytes} stale bytes before sync: '
+                          f'{self._skip_sample.hex()}')
+                self._skip_bytes = 0
+                self._skip_sample = b''
             payload = bytes(self.buffer[HEADER.size:size])
             del self.buffer[:size]
             self.synced = True
@@ -2792,7 +2828,7 @@ class UsbLink:
     a transfer that does not end on a short packet from being lost to a timeout.
     """
 
-    def __init__(self, timeout=1000, product=USB_PRODUCT, *, device=None):
+    def __init__(self, timeout=1000, product=USB_PRODUCT, *, device=None, drain=False):
         import usb.core
         import usb.util
         from host_compat import usb_find
@@ -2841,10 +2877,47 @@ class UsbLink:
                 format_usb_error(USB_VENDOR, product, error),
             ) from None
         self.packet = self.writer_endpoint.wMaxPacketSize
+        self.read_error = None
+        self.drained_bytes = self._drain_stale_in() if drain else 0
         self.host, self.worker = socket.socketpair()
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.read_endpoint, daemon=True)
         self.thread.start()
+
+    def _drain_stale_in(self, max_bytes=2 * 1024 * 1024, max_seconds=2.0, max_halts=32):
+        """Drain finite stale residue left in the bulk IN FIFO from a prior unclean disconnect."""
+        import usb.core
+
+        read_fn = getattr(self.reader_endpoint, 'read', None)
+        if not callable(read_fn):
+            return 0
+        clear_halt = getattr(self.device, 'clear_halt', None)
+        drained = 0
+        halts = 0
+        empty_reads = 0
+        deadline = time.monotonic() + max_seconds
+        while drained < max_bytes and time.monotonic() < deadline:
+            try:
+                chunk = read_fn(self.packet, 20)
+            except usb.core.USBTimeoutError:
+                break
+            except usb.core.USBError:
+                if not callable(clear_halt) or halts >= max_halts:
+                    break
+                halts += 1
+                try:
+                    clear_halt(self.reader_endpoint)
+                except Exception:
+                    break
+                continue
+            if not chunk:
+                empty_reads += 1
+                if empty_reads > 8:
+                    break
+                continue
+            empty_reads = 0
+            drained += len(chunk)
+        return drained
 
     def describe(self):
         return (f'attached to {USB_VENDOR:04x}:{self.product:04x} on bus {self.device.bus} '
@@ -2870,10 +2943,15 @@ class UsbLink:
         except usb.core.USBTimeoutError:
             # dbgusb takes no OUT transfer while one of its IN transfers waits for a PC that
             # is gone (a host killed mid-link): the link stays stuck,
-            # whatever is sent. A port reset restarts the device's endpoints; the next host
-            # connects as after a replug.
-            self.device.reset()
-            raise RuntimeError('the Vita took no USB write: its port was reset, start the host again')
+            # whatever is sent. A port reset restarts the device's endpoints so the host can
+            # reattach cleanly.
+            self.stopping.set()
+            with suppress(Exception):
+                self.device.reset()
+            raise UsbLinkLost('the Vita took no USB write: its port was reset') from None
+        except usb.core.USBError as error:
+            self.stopping.set()
+            raise UsbLinkLost(f'USB write: {error}') from None
 
     def read_endpoint(self):
         import usb.core
@@ -2884,6 +2962,7 @@ class UsbLink:
             except usb.core.USBTimeoutError:
                 continue
             except usb.core.USBError as error:
+                self.read_error = error
                 print(f'USB read: {error}', file=sys.stderr, flush=True)
                 break
             try:
@@ -2891,15 +2970,18 @@ class UsbLink:
                     self.worker.sendall(bytes(data))
             except OSError:
                 break
-        self.worker.close()
+        with suppress(OSError):
+            self.worker.close()
 
     def close(self):
         import usb.util
 
         self.stopping.set()
-        self.host.close()
+        with suppress(OSError):
+            self.host.close()
         self.thread.join(timeout=2 * self.timeout / 1000)
-        usb.util.dispose_resources(self.device)
+        with suppress(Exception):
+            usb.util.dispose_resources(self.device)
 
 
 def local_peer_uid(client):
@@ -2948,233 +3030,253 @@ def serve_link(sock, control, stream, manager, cp_status=None, *, cp_console=Non
                 or manager.loadp.queue or manager.dbgp.job is not None or manager.launch
                 or manager.release_at is not None)
 
-    while True:
-        for client, (_, queue) in list(stream.subscribers.items()):
-            if len(queue) > EVENT_QUEUE_LIMIT:
-                stream.note('control: disconnecting an event subscriber that fell behind')
+    def close_cp_status(readable=()):
+        nonlocal cp_status, cp_console
+        if cp_console is not None:
+            stream.note('CP console link closed')
+            client = manager.tty_input_pipe.client
+            if client in clients:
+                if client in readable:
+                    readable.remove(client)
                 disconnect_client(client)
-        pending = getattr(sock, 'pending', None)
-        if pending:
-            for frame in pending:
-                for packet in stream.packets(frame, skip_console=cp_console is not None):
-                    manager.receive(*packet)
-            pending.clear()
-        sources = [sock, *clients] + ([control] if control is not None else [])
-        if cp_status is not None:
-            sources.append(cp_status)
-        writers = [client for client, (_, queue) in stream.subscribers.items() if queue or client in histories]
-        readable, writable, _ = select.select(sources, writers, [], manager.next_timeout())
-        manager.run_timers()
-        if cp_status is not None and cp_status in readable:
-            readable.remove(cp_status)
-            data = cp_status.recv(0x10000)
-            if not data:
-                if cp_console is not None:
-                    stream.note('CP console link closed')
-                    client = manager.tty_input_pipe.client
-                    if client in clients:
-                        if client in readable:
-                            readable.remove(client)
-                        disconnect_client(client)
-                    else:
-                        manager.tty_input_pipe.detach()
-                    manager.cp_console = cp_console = None
-                else:
-                    stream.note('CP title status link closed')
-                if manager.cp_tmcp_active:
-                    manager.tmcp.reset()
-                manager.cp_tmcp_active = False
-                manager.cp_status = None
-                cp_status = None
             else:
-                for packet in cp_stream.packets(data):
-                    src, dst, protocol, reserved, payload = packet
-                    if protocol == PROTOCOL_DCMP and (payload.startswith(SYSTEM_ERROR_NOTICE)
-                                                      or payload[:2] in (b'\x02\x01', b'\x02\x04')):
-                        stream.record('<<', src, dst, protocol, payload)
-                    if protocol == PROTOCOL_DCMP and src >= NODE_VITA_SDIO:
-                        if manager.title_operations.receive_dcmp(payload):
-                            stream.note(f'CP DCMP title status {src:#06x}: {payload.hex(" ")}')
-                        if cp_console is not None:
-                            cp_console.receive_dcmp(src, payload)
-                        if (len(payload) >= 0x18 and payload[:2] == b'\x02\x01'
-                                and struct.unpack_from('<I', payload, 4)[0] == PROTOCOL_TMCP):
-                            status = payload[0x14]
-                            manager.announced[PROTOCOL_TMCP] = status
+                manager.tty_input_pipe.detach()
+            manager.cp_console = cp_console = None
+        else:
+            stream.note('CP title status link closed')
+        if manager.cp_tmcp_active:
+            manager.tmcp.reset()
+        manager.cp_tmcp_active = False
+        manager.cp_status = None
+        cp_status = None
+
+    returned_client = None
+    try:
+        while True:
+            for client, (_, queue) in list(stream.subscribers.items()):
+                if len(queue) > EVENT_QUEUE_LIMIT:
+                    stream.note('control: disconnecting an event subscriber that fell behind')
+                    disconnect_client(client)
+            pending = getattr(sock, 'pending', None)
+            if pending:
+                for frame in pending:
+                    for packet in stream.packets(frame, skip_console=cp_console is not None):
+                        manager.receive(*packet)
+                pending.clear()
+            sources = [sock, *clients] + ([control] if control is not None else [])
+            if cp_status is not None:
+                sources.append(cp_status)
+            writers = [client for client, (_, queue) in stream.subscribers.items() if queue or client in histories]
+            readable, writable, _ = select.select(sources, writers, [], manager.next_timeout())
+            manager.run_timers()
+            if cp_status is not None and cp_status in readable:
+                readable.remove(cp_status)
+                try:
+                    data = cp_status.recv(0x10000)
+                except OSError:
+                    data = b''
+                if not data:
+                    close_cp_status(readable)
+                else:
+                    for packet in cp_stream.packets(data):
+                        src, dst, protocol, reserved, payload = packet
+                        if protocol == PROTOCOL_DCMP and (payload.startswith(SYSTEM_ERROR_NOTICE)
+                                                          or payload[:2] in (b'\x02\x01', b'\x02\x04')):
+                            stream.record('<<', src, dst, protocol, payload)
+                        if protocol == PROTOCOL_DCMP and src >= NODE_VITA_SDIO:
+                            if manager.title_operations.receive_dcmp(payload):
+                                stream.note(f'CP DCMP title status {src:#06x}: {payload.hex(" ")}')
+                            if cp_console is not None:
+                                try:
+                                    cp_console.receive_dcmp(src, payload)
+                                except UsbLinkLost:
+                                    close_cp_status(readable)
+                                    break
+                            if (len(payload) >= 0x18 and payload[:2] == b'\x02\x01'
+                                    and struct.unpack_from('<I', payload, 4)[0] == PROTOCOL_TMCP):
+                                status = payload[0x14]
+                                manager.announced[PROTOCOL_TMCP] = status
+                                manager.cp_tmcp_active = True
+                                manager.tmcp_node = NODE_VITA_SDIO
+                                if status & 1 and not status & 2:
+                                    open_body = struct.pack('<BBHI', 0, 4, 0, PROTOCOL_TMCP)
+                                    stream.record('>>', NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body)
+                                    try:
+                                        cp_status.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body))
+                                    except OSError:
+                                        close_cp_status(readable)
+                                        break
+                                manager.tmcp.on_protocol_status(status)
+                            elif len(payload) >= 4 and payload[:2] == b'\x02\x00':
+                                if len(payload) < 5 or payload[4] == 0:
+                                    manager.tmcp.reset()
+                            elif len(payload) >= 0x14 and payload[:2] == b'\x03\x02':
+                                word, _, _, bounced_proto, _ = HEADER.unpack_from(payload, 0x04)
+                                if bounced_proto == PROTOCOL_TMCP:
+                                    orig_len = word & 0xffffff
+                                    orig_end = 0x04 + orig_len if HEADER.size <= orig_len <= len(payload) - 4 else len(payload)
+                                    manager.tmcp.on_no_protocol(payload[0x14:orig_end])
+                        elif protocol == PROTOCOL_TMCP and src >= NODE_VITA_SDIO:
+                            stream.record('<<', src, dst, protocol, payload)
                             manager.cp_tmcp_active = True
-                            manager.tmcp_node = NODE_VITA_SDIO
-                            if status & 1 and not status & 2:
-                                open_body = struct.pack('<BBHI', 0, 4, 0, PROTOCOL_TMCP)
-                                stream.record('>>', NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body)
-                                cp_status.sendall(encode_packet(NODE_PC, NODE_VITA_SDIO, PROTOCOL_DCMP, open_body))
-                            manager.tmcp.on_protocol_status(status)
-                        elif len(payload) >= 4 and payload[:2] == b'\x02\x00':
-                            if len(payload) < 5 or payload[4] == 0:
-                                manager.tmcp.reset()
-                        elif len(payload) >= 0x14 and payload[:2] == b'\x03\x02':
-                            word, _, _, bounced_proto, _ = HEADER.unpack_from(payload, 0x04)
-                            if bounced_proto == PROTOCOL_TMCP:
-                                orig_len = word & 0xffffff
-                                orig_end = 0x04 + orig_len if HEADER.size <= orig_len <= len(payload) - 4 else len(payload)
-                                manager.tmcp.on_no_protocol(payload[0x14:orig_end])
-                    elif protocol == PROTOCOL_TMCP and src >= NODE_VITA_SDIO:
-                        stream.record('<<', src, dst, protocol, payload)
-                        manager.cp_tmcp_active = True
-                        manager.tmcp_node = src
-                        manager.receive(*packet)
-                    elif cp_console is not None and console_channel(protocol) is not None:
-                        stream.record('<<', src, dst, protocol, payload)
-                        manager.receive(*packet)
-        if control is not None and control in readable:
-            readable.remove(control)
-            client, _ = control.accept()
-            clients[client] = b''
-        if sock in readable:
-            readable.remove(sock)
-            try:
-                data = sock.recv(0x10000)
-            except ConnectionResetError:
-                data = b''
-            if not data:
-                for client in clients:
-                    client.close()
-                stream.subscribers.clear()
-                return
-            for packet in stream.packets(data, skip_console=cp_console is not None):
-                manager.receive(*packet)
-        if release_client in readable:
-            # The launcher closes its other pipes first. Process their EOF before release.
-            readable.remove(release_client)
-            readable.append(release_client)
-        for client in readable:
-            try:
-                data = client.recv(0x10000)
-            except BlockingIOError:
-                continue
-            except ConnectionResetError:
-                data = b''
-            if not data or client in stream.subscribers:
-                disconnect_client(client)
-                continue
-            if client in pipes:
-                pipes[client].from_client(data)
-                continue
-            data = clients[client] + data
-            while b'\n' in data:
-                head, _, data = data.partition(b'\n')
-                line = head.decode('utf-8', 'replace')
-                words = line.split()
-                if client is release_client:
-                    if words != ['release-session'] or data:
-                        reply = 'error expected release-session on the dedicated connection'
-                    elif release_busy():
-                        reply = 'error the registered host still has another client or a pending operation'
-                    else:
-                        del clients[client]
-                        return client  # The caller answers after the two native release ACKs.
-                elif words == ['prepare-session-release']:
-                    from host_compat import same_local_user
-                    if data or not allow_control_release or not same_local_user(client, local_peer_uid):
-                        reply = 'error session release requires an opted-in local registered host owned by this user'
-                    elif release_busy():
-                        reply = 'error the registered host still has another client or a pending operation'
-                    else:
-                        release_client = client
-                        reply = 'ok session-release ready'
-                elif words == ['release-session']:
-                    reply = 'error session release requires the dedicated prepared connection'
-                elif words and words[0] == 'events':
-                    lifecycle = words[1:2] == ['monitor'] and words[-1] == 'lifecycle'
-                    if lifecycle:
-                        words = words[:-1]
-                    event_viewer = words == ['events', 'monitor', 'event-viewer']
-                    if len(words) == 4 and words[1:3] == ['console', 'from'] and not data:
+                            manager.tmcp_node = src
+                            manager.receive(*packet)
+                        elif cp_console is not None and console_channel(protocol) is not None:
+                            stream.record('<<', src, dst, protocol, payload)
+                            manager.receive(*packet)
+            if control is not None and control in readable:
+                readable.remove(control)
+                client, _ = control.accept()
+                clients[client] = b''
+            if sock in readable:
+                readable.remove(sock)
+                try:
+                    data = sock.recv(0x10000)
+                except ConnectionResetError:
+                    data = b''
+                if not data:
+                    return
+                for packet in stream.packets(data, skip_console=cp_console is not None):
+                    manager.receive(*packet)
+            if release_client in readable:
+                # The launcher closes its other pipes first. Process their EOF before release.
+                readable.remove(release_client)
+                readable.append(release_client)
+            for client in readable:
+                try:
+                    data = client.recv(0x10000)
+                except BlockingIOError:
+                    continue
+                except ConnectionResetError:
+                    data = b''
+                if not data or client in stream.subscribers:
+                    disconnect_client(client)
+                    continue
+                if client in pipes:
+                    pipes[client].from_client(data)
+                    continue
+                data = clients[client] + data
+                while b'\n' in data:
+                    head, _, data = data.partition(b'\n')
+                    line = head.decode('utf-8', 'replace')
+                    words = line.split()
+                    if client is release_client:
+                        if words != ['release-session'] or data:
+                            reply = 'error expected release-session on the dedicated connection'
+                        elif release_busy():
+                            reply = 'error the registered host still has another client or a pending operation'
+                        else:
+                            del clients[client]
+                            returned_client = client
+                            return client  # The caller answers after the two native release ACKs.
+                    elif words == ['prepare-session-release']:
+                        from host_compat import same_local_user
+                        if data or not allow_control_release or not same_local_user(client, local_peer_uid):
+                            reply = 'error session release requires an opted-in local registered host owned by this user'
+                        elif release_busy():
+                            reply = 'error the registered host still has another client or a pending operation'
+                        else:
+                            release_client = client
+                            reply = 'ok session-release ready'
+                    elif words == ['release-session']:
+                        reply = 'error session release requires the dedicated prepared connection'
+                    elif words and words[0] == 'events':
+                        lifecycle = words[1:2] == ['monitor'] and words[-1] == 'lifecycle'
+                        if lifecycle:
+                            words = words[:-1]
+                        event_viewer = words == ['events', 'monitor', 'event-viewer']
+                        if len(words) == 4 and words[1:3] == ['console', 'from'] and not data:
+                            try:
+                                boundary, cached = manager.console_cache.history(int(words[3], 10))
+                            except ValueError as error:
+                                reply = f'error {error}'
+                            else:
+                                client.setblocking(False)
+                                stream.subscribers[client] = ('console', bytearray())
+                                records = chain((boundary,),
+                                                (dict(kind='console_output', cached=True, **row.record()) for row in cached))
+                                histories[client] = (bytearray(b'ok events console\n'), records)
+                                break
+                        elif not data and (event_viewer or len(words) == 2 and words[1] in EVENT_CHANNELS):
+                            client.setblocking(False)
+                            ack = f'ok events {words[1]}\n'.encode()
+                            queue = bytearray(ack)
+                            if words[1] == 'monitor':
+                                files = manager.servers[PROTOCOL_DRFP]
+                                current = dict(kind='file_serving_root_state', source='snapshot', root=str(files.root),
+                                               time_monotonic_ns=time.monotonic_ns())
+                                root = (json.dumps(current, separators=(',', ':')) + '\n').encode()
+                                if event_viewer:
+                                    snapshot = root + b''.join(stream.event_viewer_schemas.values())
+                                    queue = bytearray(f'ok events monitor {len(snapshot)}\n'.encode())
+                                    queue.extend(snapshot)
+                                else:
+                                    queue.extend(root)
+                            stream.subscribers[client] = (words[1], queue)
+                            if lifecycle:
+                                lifecycle_observers.add(client)
+                            break
+                        else:
+                            reply = 'error expected events ' + '|'.join(EVENT_CHANNELS) + ' on a dedicated connection'
+                    elif words and words[0] == 'pipe':
                         try:
-                            boundary, cached = manager.console_cache.history(int(words[3], 10))
+                            if len(words) < 2 or words[2:] not in ([], ['echo']):
+                                raise ValueError('Expected pipe PROTOCOL [echo]')
+                            protocol = int(words[1], 0)
+                            pipes[client] = manager.pipe(protocol, client, echo=bool(words[2:]))
+                            reply = f'ok pipe {protocol:#x}'
                         except ValueError as error:
                             reply = f'error {error}'
-                        else:
-                            client.setblocking(False)
-                            stream.subscribers[client] = ('console', bytearray())
-                            records = chain((boundary,),
-                                            (dict(kind='console_output', cached=True, **row.record()) for row in cached))
-                            histories[client] = (bytearray(b'ok events console\n'), records)
-                            break
-                    elif not data and (event_viewer or len(words) == 2 and words[1] in EVENT_CHANNELS):
-                        client.setblocking(False)
-                        ack = f'ok events {words[1]}\n'.encode()
-                        queue = bytearray(ack)
-                        if words[1] == 'monitor':
-                            files = manager.servers[PROTOCOL_DRFP]
-                            current = dict(kind='file_serving_root_state', source='snapshot', root=str(files.root),
-                                           time_monotonic_ns=time.monotonic_ns())
-                            root = (json.dumps(current, separators=(',', ':')) + '\n').encode()
-                            if event_viewer:
-                                snapshot = root + b''.join(stream.event_viewer_schemas.values())
-                                queue = bytearray(f'ok events monitor {len(snapshot)}\n'.encode())
-                                queue.extend(snapshot)
-                            else:
-                                queue.extend(root)
-                        stream.subscribers[client] = (words[1], queue)
-                        if lifecycle:
-                            lifecycle_observers.add(client)
-                        break
                     else:
-                        reply = 'error expected events ' + '|'.join(EVENT_CHANNELS) + ' on a dedicated connection'
-                elif words and words[0] == 'pipe':
-                    try:
-                        if len(words) < 2 or words[2:] not in ([], ['echo']):
-                            raise ValueError('Expected pipe PROTOCOL [echo]')
-                        protocol = int(words[1], 0)
-                        pipes[client] = manager.pipe(protocol, client, echo=bool(words[2:]))
-                        reply = f'ok pipe {protocol:#x}'
-                    except ValueError as error:
-                        reply = f'error {error}'
-                else:
-                    reply = manager.command(line)
-                if reply:
-                    stream.note(f'control: {line.strip()} -> {reply}')
-                    try:
-                        client.sendall((reply + '\n').encode())
-                    except OSError:
-                        disconnect_client(client)
+                        reply = manager.command(line)
+                    if reply:
+                        stream.note(f'control: {line.strip()} -> {reply}')
+                        try:
+                            client.sendall((reply + '\n').encode())
+                        except OSError:
+                            disconnect_client(client)
+                            break
+                    if client in pipes:
+                        if data:
+                            pipes[client].from_client(data)
+                            data = b''
                         break
-                if client in pipes:
-                    if data:
-                        pipes[client].from_client(data)
-                        data = b''
-                    break
-            if client in clients:
-                if len(data) >= 0x10000:
+                if client in clients:
+                    if len(data) >= 0x10000:
+                        disconnect_client(client)
+                    else:
+                        clients[client] = data
+            for client in writable:
+                if client not in stream.subscribers:
+                    continue
+                _, queue = stream.subscribers[client]
+                if len(queue) > EVENT_QUEUE_LIMIT:
+                    continue  # The next iteration closes it before any further delivery.
+                if client in histories:
+                    history, records = histories[client]
+                    if not history:
+                        record = next(records, None)
+                        if record is None:
+                            del histories[client]
+                        else:
+                            history.extend((json.dumps(record, separators=(',', ':')) + '\n').encode())
+                    if history:
+                        queue = history
+                if not queue:
+                    continue
+                try:
+                    sent = client.send(queue)
+                except BlockingIOError:
+                    continue
+                except OSError:
                     disconnect_client(client)
                 else:
-                    clients[client] = data
-        for client in writable:
-            if client not in stream.subscribers:
-                continue
-            _, queue = stream.subscribers[client]
-            if len(queue) > EVENT_QUEUE_LIMIT:
-                continue  # The next iteration closes it before any further delivery.
-            if client in histories:
-                history, records = histories[client]
-                if not history:
-                    record = next(records, None)
-                    if record is None:
-                        del histories[client]
-                    else:
-                        history.extend((json.dumps(record, separators=(',', ':')) + '\n').encode())
-                if history:
-                    queue = history
-            if not queue:
-                continue
-            try:
-                sent = client.send(queue)
-            except BlockingIOError:
-                continue
-            except OSError:
+                    del queue[:sent]
+    finally:
+        for client in list(clients):
+            if client is not returned_client:
                 disconnect_client(client)
-            else:
-                del queue[:sent]
+        stream.subscribers.clear()
 
 
 def listener_socket(path, backlog, mode=None):
@@ -3219,6 +3321,10 @@ def run_link(link, control, args, log, opened, transport='usb', cp_status=None):
         return serve_link(link, control, stream, manager, cp_status, cp_console=cp_console,
                           allow_control_release=allow_release)
     finally:
+        if PROTOCOL_DRFP in manager.servers:
+            drfp = manager.servers[PROTOCOL_DRFP]
+            args.host0 = drfp.root
+            args.fscase = {False: 'off', True: 'on', None: 'inherit'}[drfp.case_sensitive]
         try:
             manager.close()
         finally:
@@ -3230,6 +3336,88 @@ def run_link(link, control, args, log, opened, transport='usb', cp_status=None):
             stream.emit(dict(kind='target_disconnected', transport=transport, node=args.vita_node,
                              utc_us=time.time_ns() // 1000))
             stream.note('disconnected')
+
+
+def _wait_with_control(control, seconds, *, sleep=time.sleep):
+    """Sleep up to seconds while answering any incoming control clients with a reconnect error."""
+    if control is None:
+        sleep(seconds)
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        readable, _, _ = select.select([control], [], [], min(0.2, remaining))
+        if control in readable:
+            try:
+                client, _ = control.accept()
+            except OSError:
+                continue
+            with client:
+                with suppress(OSError):
+                    client.settimeout(0.1)
+                    with suppress(OSError):
+                        client.recv(1024)
+                    client.sendall(b'error target USB disconnected; waiting to reattach\n')
+
+
+def serve_usb(args, control, log, *, link_factory=UsbLink, sleep=time.sleep):
+    """Serve a direct USB or CP-USB link, reattaching automatically after USB drops."""
+    product = CP_USB_PRODUCT if args.cp_usb else USB_PRODUCT
+    transport_name = 'cp-usb' if args.cp_usb else 'usb'
+    cp_enabled = getattr(args, 'cp_title_status', False) or getattr(args, 'cp_console', False)
+    drain_in = not getattr(args, 'wait_for_ready', False)
+    reconnect = not getattr(args, 'no_reconnect', False)
+    attempt = 0
+    announced_wait = False
+
+    while True:
+        try:
+            link = link_factory(product=product, drain=drain_in)
+        except (RuntimeError, UsbAccessError, UsbLinkLost, OSError):
+            if attempt == 0 or not reconnect:
+                raise
+            if not announced_wait:
+                print(f'waiting to reattach {USB_VENDOR:04x}:{product:04x}...', file=sys.stderr, flush=True)
+                announced_wait = True
+            _wait_with_control(control, 0.5, sleep=sleep)
+            continue
+
+        announced_wait = False
+        desc = link.describe()
+        if attempt > 0:
+            desc = f'reattached: {desc}'
+        if getattr(link, 'drained_bytes', 0):
+            desc = f'{desc} (drained {link.drained_bytes} stale IN bytes)'
+        print(desc, flush=True)
+        try:
+            if cp_enabled:
+                try:
+                    cp_status = closing(link_factory(product=CP_USB_PRODUCT, drain=True))
+                except (RuntimeError, UsbAccessError, UsbLinkLost, OSError) as error:
+                    if attempt == 0:
+                        raise
+                    print(f'warning: CP USB unavailable on reattach ({error}); continuing without CP',
+                          file=sys.stderr, flush=True)
+                    cp_status = nullcontext()
+            else:
+                cp_status = nullcontext()
+            with cp_status as cp:
+                try:
+                    run_link(link, control, args, log, desc, transport_name, cp)
+                except UsbLinkLost as error:
+                    print(f'USB link lost: {error}', file=sys.stderr, flush=True)
+        finally:
+            link.close()
+
+        # Do not re-fire one-shot --launch on automatic USB reattach.
+        args.launch = None
+        if not reconnect:
+            return
+        attempt += 1
+        print('USB link lost; waiting to reattach', file=sys.stderr, flush=True)
+        _wait_with_control(control, 1.0, sleep=sleep)
 
 
 def serve(args):
@@ -3272,15 +3460,7 @@ def serve(args):
                         with suppress(ConnectionError):
                             release_client.sendall(b'ok session-release complete\n')
             return
-        link = UsbLink(product=CP_USB_PRODUCT if args.cp_usb else USB_PRODUCT)
-        print(link.describe(), flush=True)
-        try:
-            cp_enabled = args.cp_title_status or getattr(args, 'cp_console', False)
-            cp_status = closing(UsbLink(product=CP_USB_PRODUCT)) if cp_enabled else nullcontext()
-            with cp_status as cp:
-                run_link(link, control, args, log, link.describe(), 'cp-usb' if args.cp_usb else 'usb', cp)
-        finally:
-            link.close()
+        serve_usb(args, control, log)
 
 
 def stop_network_session(_signal, _frame):
@@ -3330,7 +3510,9 @@ def main():
     parser.add_argument('--console-log-keep', type=int, default=3, help='number of rotated files to retain per channel')
     parser.add_argument('--events', type=Path, help='write typed process, device, and file-serving events as JSON lines')
     parser.add_argument('--host0', type=Path,
-                        help='directory served as host0: (required with --usb, --socket, and --network/--target)')
+                        help='directory served as host0: (optional with --usb; defaults to an empty temporary directory)')
+    parser.add_argument('--no-reconnect', action='store_true',
+                        help='exit if the USB link drops instead of waiting to reattach')
     parser.add_argument('--fscase', choices=('off', 'on', 'inherit'), default='off',
                         help='host0: filename case sensitivity (default off: case-insensitive fallback on '
                              'case-sensitive filesystems)')
@@ -3409,11 +3591,13 @@ def main():
         signal.signal(signal.SIGTERM, stop_network_session)
     elif args.vita_node is None:
         args.vita_node = NODE_VITA_SDIO if args.cp_usb else NODE_VITA_USB
-    if args.kill_on_exit:
+    if args.kill_on_exit or args.usb or args.cp_usb:
         signal.signal(signal.SIGTERM, stop_network_session)
+    temp_host0 = None
     if args.host0 is None:
         if not args.cp_usb:
-            parser.error('--host0 is required with --usb and --socket')
+            temp_host0 = tempfile.TemporaryDirectory(prefix='deci4p-host0-')
+            args.host0 = Path(temp_host0.name)
     elif not args.host0.is_dir():
         parser.error(f'--host0 {args.host0} is not a directory')
     elif args.cp_usb:
@@ -3429,9 +3613,12 @@ def main():
     except UsbAccessError as error:
         print(f'deci4p_host: {error.strerror or error}', file=sys.stderr)
         return 1
-    except (OSError, ValueError, struct.error) as error:
+    except (OSError, ValueError, struct.error, RuntimeError) as error:
         print(f'deci4p_host: {error}', file=sys.stderr)
         return 1
+    finally:
+        if temp_host0 is not None:
+            temp_host0.cleanup()
     return 0
 
 
