@@ -63,8 +63,8 @@ from deci4p_wire import (CTRLP_BT_LINK_KEY_OFFSET, HEADER, HEADER_MAGIC, PACKET_
                          encode_packet)
 from error_names import describe, name as error_name
 from event_host import HostFileEvents
-from host_compat import (UsbAccessError, apply_socket_mode, format_usb_error, local_socket,
-                         parse_octal_mode, pread, pwrite)
+from host_compat import (AsyncUsbBulkInReader, UsbAccessError, VITA_USB_READ_SIZE, apply_socket_mode,
+                         drain_usb_in, format_usb_error, local_socket, parse_octal_mode, pread, pwrite)
 from pamp_wire import PROTOCOL as PROTOCOL_PAMP, trace_notice, unpack_packet as unpack_pamp_packet
 from process_snapshot import PROCESS_LIST_REQUEST, parse_processes
 from title_lifecycle import (INSTALLED_APP_OPCODES, LIVE_AREA, MODULE_COMMANDS, SAVE_DATA, TITLE_ID, TOOLS,
@@ -2877,8 +2877,15 @@ class UsbLink:
                 format_usb_error(USB_VENDOR, product, error),
             ) from None
         self.packet = self.writer_endpoint.wMaxPacketSize
+        # SceDbgUsb (054c:04cd) ends every bulk IN transfer with a short packet or ZLP, so larger
+        # reads complete immediately on small DECI4p packets while cutting VCP/dump USB transfers 64x.
+        self.read_size = VITA_USB_READ_SIZE if product == USB_PRODUCT else self.packet
         self.read_error = None
         self.drained_bytes = self._drain_stale_in() if drain else 0
+        self._async_reader = AsyncUsbBulkInReader.create(
+            self.device, self.reader_endpoint, self.read_size,
+            num_transfers=2 if product == USB_PRODUCT else 1,
+        )
         self.host, self.worker = socket.socketpair()
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.read_endpoint, daemon=True)
@@ -2886,38 +2893,10 @@ class UsbLink:
 
     def _drain_stale_in(self, max_bytes=2 * 1024 * 1024, max_seconds=2.0, max_halts=32):
         """Drain finite stale residue left in the bulk IN FIFO from a prior unclean disconnect."""
-        import usb.core
-
-        read_fn = getattr(self.reader_endpoint, 'read', None)
-        if not callable(read_fn):
-            return 0
-        clear_halt = getattr(self.device, 'clear_halt', None)
-        drained = 0
-        halts = 0
-        empty_reads = 0
-        deadline = time.monotonic() + max_seconds
-        while drained < max_bytes and time.monotonic() < deadline:
-            try:
-                chunk = read_fn(self.packet, 20)
-            except usb.core.USBTimeoutError:
-                break
-            except usb.core.USBError:
-                if not callable(clear_halt) or halts >= max_halts:
-                    break
-                halts += 1
-                try:
-                    clear_halt(self.reader_endpoint)
-                except Exception:
-                    break
-                continue
-            if not chunk:
-                empty_reads += 1
-                if empty_reads > 8:
-                    break
-                continue
-            empty_reads = 0
-            drained += len(chunk)
-        return drained
+        return drain_usb_in(
+            self.device, self.reader_endpoint, self.read_size,
+            max_bytes=max_bytes, max_seconds=max_seconds, max_halts=max_halts,
+        )
 
     def describe(self):
         return (f'attached to {USB_VENDOR:04x}:{self.product:04x} on bus {self.device.bus} '
@@ -2956,20 +2935,27 @@ class UsbLink:
     def read_endpoint(self):
         import usb.core
 
-        while not self.stopping.is_set():
+        if self._async_reader is not None:
             try:
-                data = self.reader_endpoint.read(self.packet, self.timeout)
-            except usb.core.USBTimeoutError:
-                continue
+                self._async_reader.run(self.worker.sendall, self.stopping)
             except usb.core.USBError as error:
                 self.read_error = error
                 print(f'USB read: {error}', file=sys.stderr, flush=True)
-                break
-            try:
-                if data:
-                    self.worker.sendall(bytes(data))
-            except OSError:
-                break
+        else:
+            while not self.stopping.is_set():
+                try:
+                    data = self.reader_endpoint.read(self.read_size, self.timeout)
+                except usb.core.USBTimeoutError:
+                    continue
+                except usb.core.USBError as error:
+                    self.read_error = error
+                    print(f'USB read: {error}', file=sys.stderr, flush=True)
+                    break
+                try:
+                    if data:
+                        self.worker.sendall(bytes(data))
+                except OSError:
+                    break
         with suppress(OSError):
             self.worker.close()
 
@@ -2977,6 +2963,8 @@ class UsbLink:
         import usb.util
 
         self.stopping.set()
+        if self._async_reader is not None:
+            self._async_reader.cancel()
         with suppress(OSError):
             self.host.close()
         self.thread.join(timeout=2 * self.timeout / 1000)

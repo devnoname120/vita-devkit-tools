@@ -1,14 +1,17 @@
 """Cross-platform host compatibility helpers for Linux, macOS, and Windows."""
 from contextlib import contextmanager
+import ctypes
 import errno
 import os
 from pathlib import Path
+import queue
 import select
 import signal
 import socket
 import socketserver
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -304,6 +307,239 @@ def usb_find(**kwargs):
         if backend is None:
             raise
         return usb.core.find(backend=backend, **kwargs)
+
+
+VITA_USB_READ_SIZE = 32768
+
+
+def drain_usb_in(device, endpoint, read_size, *, max_bytes=2 * 1024 * 1024, max_seconds=2.0, max_halts=32):
+    """Drain finite stale residue left in a bulk IN FIFO from a prior unclean disconnect."""
+    import usb.core
+
+    read_fn = getattr(endpoint, 'read', None)
+    if not callable(read_fn):
+        return 0
+    clear_halt = getattr(device, 'clear_halt', None)
+    drained = 0
+    halts = 0
+    empty_reads = 0
+    deadline = time.monotonic() + max_seconds
+    while drained < max_bytes and time.monotonic() < deadline:
+        try:
+            chunk = read_fn(read_size, 20)
+        except usb.core.USBTimeoutError:
+            break
+        except usb.core.USBError:
+            if not callable(clear_halt) or halts >= max_halts:
+                break
+            halts += 1
+            try:
+                clear_halt(endpoint)
+            except Exception:
+                break
+            continue
+        if not chunk:
+            empty_reads += 1
+            if empty_reads > 8:
+                break
+            continue
+        empty_reads = 0
+        drained += len(chunk)
+    return drained
+
+
+class _Timeval(ctypes.Structure):
+    _fields_ = [
+        ('tv_sec', ctypes.c_long),
+        ('tv_usec', ctypes.c_int32 if sys.platform == 'darwin' else ctypes.c_long),
+    ]
+
+
+class AsyncUsbBulkInReader:
+    """Async libusb1 bulk-IN reader with timeout=0 (avoids macOS AbortPipe polling timeouts)."""
+
+    def __init__(self, lib, ctx, dev_handle, endpoint_addr, read_size, num_transfers, libusb1):
+        self.lib = lib
+        self.ctx = ctx
+        self.dev_handle = dev_handle
+        self.endpoint_addr = endpoint_addr
+        self.read_size = read_size
+        self.num_transfers = max(1, int(num_transfers))
+        self.libusb1 = libusb1
+        self._lock = threading.Lock()
+        self._transfers = []
+        self._freed = False
+        self._completed = ctypes.c_int(0)
+
+    @classmethod
+    def create(cls, device, endpoint, read_size, *, num_transfers=2):
+        """Return an async reader for real pyusb libusb1 devices, or None to use sync reads."""
+        if sys.platform == 'win32' and ctypes.sizeof(ctypes.c_void_p) != 8:
+            return None
+        try:
+            import usb.backend.libusb1 as libusb1
+        except ImportError:
+            return None
+        dev_ctx = getattr(device, '_ctx', None)
+        backend = getattr(dev_ctx, 'backend', None)
+        handle_obj = getattr(dev_ctx, 'handle', None)
+        if not isinstance(backend, libusb1._LibUSB) or handle_obj is None:
+            return None
+        dev_handle = getattr(handle_obj, 'handle', None)
+        lib = getattr(backend, 'lib', None)
+        lib_ctx = getattr(backend, 'ctx', None)
+        ep_addr = getattr(endpoint, 'bEndpointAddress', None)
+        if not dev_handle or lib is None or lib_ctx is None or not isinstance(ep_addr, int):
+            return None
+        required = (
+            'libusb_alloc_transfer',
+            'libusb_submit_transfer',
+            'libusb_cancel_transfer',
+            'libusb_handle_events_timeout_completed',
+            'libusb_free_transfer',
+        )
+        if not all(hasattr(lib, name) for name in required):
+            return None
+        try:
+            lib.libusb_cancel_transfer.argtypes = [libusb1._libusb_transfer_p]
+            lib.libusb_cancel_transfer.restype = ctypes.c_int
+            lib.libusb_handle_events_timeout_completed.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_Timeval),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.libusb_handle_events_timeout_completed.restype = ctypes.c_int
+        except Exception:
+            return None
+        return cls(lib, lib_ctx, dev_handle, ep_addr, read_size, num_transfers, libusb1)
+
+    def _transfer_error(self, status):
+        import usb.core
+
+        libusb1 = self.libusb1
+        msg = libusb1._str_transfer_error.get(status, f'USB transfer failed (status {status})')
+        if status == libusb1.LIBUSB_TRANSFER_STALL:
+            err_no = errno.EPIPE
+        else:
+            err_no = libusb1._transfer_errno.get(status, errno.EIO)
+        return usb.core.USBError(msg, status, err_no)
+
+    def _submit_error(self, rc):
+        import usb.core
+
+        libusb1 = self.libusb1
+        msg = libusb1._str_error_map.get(rc, f'libusb error {rc}')
+        err_no = libusb1._libusb_errno.get(rc, errno.EIO)
+        return usb.core.USBError(msg, rc, err_no)
+
+    def cancel(self):
+        with self._lock:
+            self._completed.value = 1
+            if not self._freed:
+                for t_ptr in self._transfers:
+                    self.lib.libusb_cancel_transfer(t_ptr)
+
+    def run(self, on_data, stopping):
+        if stopping.is_set():
+            return
+        libusb1 = self.libusb1
+        ready = queue.SimpleQueue()
+        error_box = [None]
+        inflight = [0]
+        buffers = [ctypes.create_string_buffer(self.read_size) for _ in range(self.num_transfers)]
+        allocated = []
+        for _ in range(self.num_transfers):
+            t_ptr = self.lib.libusb_alloc_transfer(0)
+            if not t_ptr:
+                for existing in allocated:
+                    self.lib.libusb_free_transfer(existing)
+                raise MemoryError('libusb_alloc_transfer failed')
+            allocated.append(t_ptr)
+
+        def on_complete(t_ptr):
+            t = t_ptr.contents
+            status = t.status
+            if status == libusb1.LIBUSB_TRANSFER_COMPLETED:
+                if t.actual_length > 0:
+                    ready.put(ctypes.string_at(t.buffer, t.actual_length))
+                if not stopping.is_set():
+                    rc = self.lib.libusb_submit_transfer(t_ptr)
+                    if rc == 0:
+                        self._completed.value = 1
+                        return
+                    if error_box[0] is None:
+                        error_box[0] = self._submit_error(rc)
+                    stopping.set()
+            elif status != libusb1.LIBUSB_TRANSFER_CANCELLED:
+                if error_box[0] is None and not stopping.is_set():
+                    error_box[0] = self._transfer_error(status)
+                stopping.set()
+            inflight[0] -= 1
+            self._completed.value = 1
+
+        cb = libusb1._libusb_transfer_cb_fn_p(on_complete)
+        try:
+            for t_ptr, buf in zip(allocated, buffers):
+                t = t_ptr.contents
+                t.dev_handle = self.dev_handle
+                t.flags = 0
+                t.endpoint = self.endpoint_addr
+                t.type = libusb1._LIBUSB_TRANSFER_TYPE_BULK
+                t.timeout = 0
+                t.length = self.read_size
+                t.buffer = ctypes.addressof(buf)
+                t.callback = cb
+                with self._lock:
+                    if stopping.is_set():
+                        break
+                    rc = self.lib.libusb_submit_transfer(t_ptr)
+                    if rc != 0:
+                        if error_box[0] is None:
+                            error_box[0] = self._submit_error(rc)
+                        stopping.set()
+                        break
+                    inflight[0] += 1
+                    self._transfers.append(t_ptr)
+
+            if stopping.is_set() and inflight[0] > 0:
+                self.cancel()
+
+            def drain_ready():
+                while True:
+                    try:
+                        chunk = ready.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        on_data(chunk)
+                    except OSError:
+                        stopping.set()
+                        self.cancel()
+                        return
+
+            while inflight[0] > 0:
+                drain_ready()
+                if stopping.is_set():
+                    self.cancel()
+                if inflight[0] <= 0:
+                    break
+                if ready.empty():
+                    self._completed.value = 0
+                    tv = _Timeval(0, 50000)
+                    self.lib.libusb_handle_events_timeout_completed(
+                        self.ctx, ctypes.byref(tv), ctypes.byref(self._completed)
+                    )
+                drain_ready()
+            if not stopping.is_set():
+                drain_ready()
+        finally:
+            with self._lock:
+                self._freed = True
+                self._transfers.clear()
+                for t_ptr in allocated:
+                    self.lib.libusb_free_transfer(t_ptr)
+        if error_box[0] is not None:
+            raise error_box[0]
 
 
 LINUX_UDEV_RULES = (

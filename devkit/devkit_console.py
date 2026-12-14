@@ -78,7 +78,8 @@ import threading
 import time
 import zlib
 
-from host_compat import UsbAccessError, apply_socket_mode, format_usb_error, local_socket, parse_octal_mode
+from host_compat import (AsyncUsbBulkInReader, UsbAccessError, VITA_USB_READ_SIZE, apply_socket_mode,
+                         drain_usb_in, format_usb_error, local_socket, parse_octal_mode)
 
 HEADER = struct.Struct('<IHHII')
 HEADER_MAGIC = 0x40
@@ -737,12 +738,13 @@ class LinkLost(Exception):
 class UsbLink:
     """The DevKit's mini-USB port: the CP board's 054C:0432 gadget."""
 
-    def __init__(self, vendor, product, *, device=None):
+    def __init__(self, vendor, product, *, device=None, drain=False):
         import usb.core
         import usb.util
         from host_compat import usb_find
 
         self.usb = usb
+        self.product = product
         self.device = device if device is not None else usb_find(idVendor=vendor, idProduct=product)
         self.ok = self.device is not None
         if not self.ok:
@@ -780,6 +782,13 @@ class UsbLink:
 
         self.reader = endpoint(usb.util.ENDPOINT_IN)
         self.writer = endpoint(usb.util.ENDPOINT_OUT)
+        self.packet = self.reader.wMaxPacketSize
+        self.read_size = VITA_USB_READ_SIZE if product == RETAIL_PRODUCT else self.packet
+        self.drained_bytes = drain_usb_in(self.device, self.reader, self.read_size) if drain else 0
+        self._async_reader = AsyncUsbBulkInReader.create(
+            self.device, self.reader, self.read_size,
+            num_transfers=2 if product == RETAIL_PRODUCT else 1,
+        )
         self.name = (f'{vendor:04x}:{product:04x} on bus {self.device.bus} address '
                      f'{self.device.address}')
         # The IN endpoint is read all the time, as Target Manager does: the Vita's dbgusb
@@ -791,11 +800,16 @@ class UsbLink:
         self.thread.start()
 
     def read_endpoint(self):
-        # One USB packet per read: a larger read only completes on a short packet,
-        # and a read that times out part-way loses what it had.
+        if self._async_reader is not None:
+            try:
+                self._async_reader.run(self.received.put, self.stopping)
+            except self.usb.core.USBError as error:
+                self.received.put(error)
+            return
+        # Fallback for mocked devices or non-libusb1 backends.
         while not self.stopping.is_set():
             try:
-                data = self.reader.read(self.reader.wMaxPacketSize, timeout=250)
+                data = self.reader.read(self.read_size, timeout=250)
             except self.usb.core.USBTimeoutError:
                 continue
             except self.usb.core.USBError as error:
@@ -816,12 +830,16 @@ class UsbLink:
     def write(self, data):
         try:
             self.writer.write(data, timeout=1000)
+            if self.product == RETAIL_PRODUCT and data and len(data) % self.writer.wMaxPacketSize == 0:
+                self.writer.write(b'', timeout=1000)
         except self.usb.core.USBError as error:
             raise LinkLost(error) from None
 
     def close(self):
         self.stopping.set()
-        self.thread.join(1)
+        if self._async_reader is not None:
+            self._async_reader.cancel()
+        self.thread.join(2)
         self.usb.util.dispose_resources(self.device)
 
 

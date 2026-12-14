@@ -357,6 +357,7 @@ class StreamResyncAndUsbRecoveryTests(unittest.TestCase):
               patch.object(UsbLink, 'read_endpoint', lambda self: None)):
             link = UsbLink(device=device, drain=True)
             try:
+                self.assertEqual(link.read_size, 32768)
                 self.assertEqual(link.drained_bytes, 12)
                 self.assertEqual(halts, [0x81])
                 out_ep.fail_with = FakeUSBTimeoutError('timed out')
@@ -369,6 +370,157 @@ class StreamResyncAndUsbRecoveryTests(unittest.TestCase):
             finally:
                 link.worker.close()
                 link.close()
+
+    def test_async_usb_bulk_in_reader_and_console_usblink_sizing_and_drain(self):
+        import ctypes
+        import errno as _errno
+        import devkit_console
+        from host_compat import AsyncUsbBulkInReader, VITA_USB_READ_SIZE
+        import usb.backend.libusb1 as libusb1
+        import usb.core
+
+        # Mocked / non-libusb1 devices cleanly fall back (create returns None).
+        self.assertIsNone(AsyncUsbBulkInReader.create(SimpleNamespace(), SimpleNamespace(bEndpointAddress=0x81), 32768))
+
+        # Exercise AsyncUsbBulkInReader with real libusb1 _libusb_transfer structs + fake C functions.
+        class FakeLib:
+            def __init__(self, script):
+                self.script = list(script)
+                self.allocated = []
+                self.freed = []
+                self.submitted = []
+                self.cancelled = 0
+
+            def libusb_alloc_transfer(self, _iso):
+                t = libusb1._libusb_transfer()
+                ptr = ctypes.pointer(t)
+                self.allocated.append((t, ptr))
+                return ptr
+
+            def libusb_free_transfer(self, ptr):
+                self.freed.append(ctypes.addressof(ptr.contents))
+
+            def libusb_submit_transfer(self, ptr):
+                self.submitted.append(ptr)
+                return 0
+
+            def libusb_cancel_transfer(self, ptr):
+                self.cancelled += 1
+                return 0
+
+            def libusb_handle_events_timeout_completed(self, _ctx, _tv, _completed):
+                if not self.submitted:
+                    return 0
+                ptr = self.submitted.pop(0)
+                t = ptr.contents
+                if self.script:
+                    status, payload = self.script.pop(0)
+                else:
+                    status, payload = (libusb1.LIBUSB_TRANSFER_CANCELLED, b'')
+                t.status = status
+                t.actual_length = len(payload)
+                if payload:
+                    ctypes.memmove(t.buffer, payload, len(payload))
+                t.callback(ptr)
+                return 0
+
+        # 1) Normal multi-chunk delivery in FIFO order followed by cancel on stopping.
+        stopping = threading.Event()
+        delivered = []
+        lib1 = FakeLib([
+            (libusb1.LIBUSB_TRANSFER_COMPLETED, b'chunk-1'),
+            (libusb1.LIBUSB_TRANSFER_COMPLETED, b''),  # ZLP skipped
+            (libusb1.LIBUSB_TRANSFER_COMPLETED, b'chunk-2'),
+        ])
+        reader1 = AsyncUsbBulkInReader(lib1, 1, 2, 0x81, 1024, 2, libusb1)
+
+        def on_chunk(data):
+            delivered.append(data)
+            if len(delivered) == 2:
+                stopping.set()
+                reader1.cancel()
+
+        reader1.run(on_chunk, stopping)
+        self.assertEqual(delivered, [b'chunk-1', b'chunk-2'])
+        self.assertEqual(len(lib1.freed), 2)
+        self.assertGreaterEqual(lib1.cancelled, 1)
+
+        # 2) Transfer error raises usb.core.USBError and still frees every allocated transfer.
+        lib2 = FakeLib([
+            (libusb1.LIBUSB_TRANSFER_ERROR, b''),
+            (libusb1.LIBUSB_TRANSFER_CANCELLED, b''),
+        ])
+        reader2 = AsyncUsbBulkInReader(lib2, 1, 2, 0x81, 1024, 2, libusb1)
+        with self.assertRaises(usb.core.USBError) as ctx:
+            reader2.run(lambda _chunk: None, threading.Event())
+        self.assertEqual(ctx.exception.errno, _errno.EIO)
+        self.assertEqual(len(lib2.freed), 2)
+
+        # 3) devkit_console.UsbLink uses 32 KiB + drain + ZLP for 0x04cd, and 512 B for CP 0x0432.
+        writes = []
+        halts = []
+        stale = [b'abcd', usb.core.USBError('stall', -9, _errno.EPIPE), b'efgh']
+
+        class FakeIn:
+            bEndpointAddress = 0x81
+            bmAttributes = 2
+            wMaxPacketSize = 512
+
+            def read(self, _size, timeout=250):
+                if stale:
+                    item = stale.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+                raise usb.core.USBTimeoutError('timeout', -7, _errno.ETIMEDOUT)
+
+        class FakeOut:
+            bEndpointAddress = 0x02
+            bmAttributes = 2
+            wMaxPacketSize = 512
+
+            def write(self, data, timeout=1000):
+                writes.append(bytes(data))
+
+        in_ep, out_ep = FakeIn(), FakeOut()
+        iface = SimpleNamespace(bInterfaceNumber=0, bInterfaceClass=0xff)
+        config = {(0, 0): iface}
+        dev = SimpleNamespace(
+            bus=2, address=5,
+            get_active_configuration=lambda: config,
+            is_kernel_driver_active=lambda _i: False,
+            clear_halt=lambda ep: halts.append(ep.bEndpointAddress),
+        )
+        fake_util = SimpleNamespace(
+            find_descriptor=lambda parent, **kw: (
+                iface if parent is config else
+                next((ep for ep in (in_ep, out_ep) if kw['custom_match'](ep)), None)
+            ),
+            endpoint_direction=lambda addr: 0x80 if addr & 0x80 else 0x00,
+            endpoint_type=lambda attr: attr & 3,
+            ENDPOINT_IN=0x80, ENDPOINT_OUT=0x00, ENDPOINT_TYPE_BULK=2,
+            claim_interface=lambda _d, _i: None,
+            dispose_resources=lambda _d: None,
+        )
+        with (patch('usb.util.find_descriptor', side_effect=fake_util.find_descriptor),
+              patch('usb.util.claim_interface', side_effect=fake_util.claim_interface),
+              patch('usb.util.dispose_resources', side_effect=fake_util.dispose_resources),
+              patch.object(devkit_console.UsbLink, 'read_endpoint', lambda self: None)):
+            vita_link = devkit_console.UsbLink(0x054C, 0x04CD, device=dev, drain=True)
+            try:
+                self.assertEqual(vita_link.read_size, VITA_USB_READ_SIZE)
+                self.assertEqual(vita_link.drained_bytes, 8)
+                self.assertEqual(halts, [0x81])
+                vita_link.write(b'x' * 512)
+                self.assertEqual(writes, [b'x' * 512, b''])
+            finally:
+                vita_link.close()
+            cp_link = devkit_console.UsbLink(0x054C, 0x0432, device=dev, drain=False)
+            try:
+                self.assertEqual(cp_link.read_size, 512)
+                self.assertEqual(cp_link.drained_bytes, 0)
+            finally:
+                cp_link.close()
 
     def test_serve_usb_reattaches_after_drop_and_preserves_control_and_root(self):
         with tempfile.TemporaryDirectory() as tmp:

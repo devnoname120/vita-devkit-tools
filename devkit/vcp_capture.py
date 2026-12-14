@@ -46,7 +46,7 @@ class UsbVcp:
 
     def __init__(self, transport, timeout):
         product, self.node = TRANSPORTS[transport]
-        self.link = UsbLink(0x054C, product)
+        self.link = UsbLink(0x054C, product, drain=(transport == 'vita'))
         if not self.link.ok:
             raise RuntimeError(f'USB device 054c:{product:04x} is not attached (or is in use)')
         self.timeout = timeout
